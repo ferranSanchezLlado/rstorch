@@ -3,6 +3,15 @@
 This project is a rewrite of the 0.x crate. The 0.x releases remain available
 on [crates.io](https://crates.io/crates/rstorch), but they do not share this API.
 
+## Unreleased
+
+### Changed
+
+- Metal accumulates `index_select` and `gather` gradients with one atomic add
+  per source element instead of scanning every index per output, for every
+  dtype and layout. When an index repeats, the last bits of a float sum can now
+  differ between runs on Metal, as they already could on CUDA.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added

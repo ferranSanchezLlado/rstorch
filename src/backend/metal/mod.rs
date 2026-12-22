@@ -733,6 +733,12 @@ fn set_bytes<T>(encoder: &MetalEncoderRef, index: u64, values: &[T]) {
     }
 }
 
+/// Pass a dims or strides slice as the shader's `ulong` array.
+fn set_words(encoder: &MetalEncoderRef, index: u64, values: &[usize]) {
+    let words: Vec<u64> = values.iter().map(|&value| value as u64).collect();
+    set_bytes(encoder, index, &words);
+}
+
 fn layout_args(encoder: &MetalEncoderRef, start: u64, layout: &Layout) {
     const INLINE_RANK: usize = 8;
     if layout.rank() <= INLINE_RANK {
@@ -1566,6 +1572,80 @@ impl MetalBackend {
             Storage::Metal(next_v),
         ])
     }
+
+    /// The shared body of `index_add` and `scatter_add`: copy `x`, then let one
+    /// thread per element of the index grid `dims` add its `src` value into the
+    /// slot its index names. `F16` accumulates in an `F32` copy and narrows once.
+    ///
+    /// The additions are atomic but unordered, so when several indices name one
+    /// slot the last bits of a float sum can differ between runs. That is the
+    /// bargain CUDA's `index_add_axis0_atomic` already makes; the alternative,
+    /// scanning every index once per output row, costs `rows * indices`.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate(
+        &self,
+        op: &'static str,
+        x: View<'_>,
+        axis: usize,
+        dims: &[usize],
+        indices: View<'_>,
+        idx_strides: &[usize],
+        src: View<'_>,
+    ) -> Result<Storage> {
+        #[repr(C)]
+        struct ScatterParams {
+            idx_offset: u64,
+            src_offset: u64,
+            bound: u64,
+            len: u64,
+            rank: u32,
+            axis: u32,
+        }
+        let context = context(self.ordinal)?;
+        let dtype = x.dtype();
+        let wide = if dtype == DType::F16 {
+            self.cast(x, DType::F32)?
+        } else {
+            self.copy_strided(x)?
+        };
+        let dense = Layout::contiguous(x.layout().shape().clone())?;
+        let output = metal_storage(op, self.ordinal, View::new(&wide, &dense))?;
+        let index = metal_storage(op, self.ordinal, indices)?;
+        let source = metal_storage(op, self.ordinal, src)?;
+        let len = checked_product(op, dims.iter().copied())?;
+        encode(
+            &context,
+            &*pipeline_typed(&context, "scatter_add", dtype)?,
+            len,
+            &[&index.buffer, &source.buffer, &output.buffer],
+            |encoder| {
+                encoder.set_buffer(0, Some(&index.buffer), 0);
+                encoder.set_buffer(1, Some(&source.buffer), 0);
+                encoder.set_buffer(2, Some(&output.buffer), 0);
+                set_words(encoder, 3, dims);
+                set_words(encoder, 4, idx_strides);
+                set_words(encoder, 5, src.layout().strides());
+                set_words(encoder, 6, dense.strides());
+                set_bytes(
+                    encoder,
+                    7,
+                    &[ScatterParams {
+                        idx_offset: indices.layout().offset() as u64,
+                        src_offset: src.layout().offset() as u64,
+                        bound: x.layout().dims()[axis] as u64,
+                        len: len as u64,
+                        rank: dims.len() as u32,
+                        axis: axis as u32,
+                    }],
+                );
+            },
+        )?;
+        if dtype == DType::F16 {
+            self.cast(View::new(&wide, &dense), DType::F16)
+        } else {
+            Ok(wide)
+        }
+    }
 }
 
 impl BackendOps for MetalBackend {
@@ -2264,57 +2344,17 @@ impl BackendOps for MetalBackend {
             axis,
             x.layout().dims()[axis],
         )?;
-        let xv = metal_storage("index_add", self.ordinal, x)?;
-        let iv = metal_storage("index_add", self.ordinal, indices)?;
-        let sv = metal_storage("index_add", self.ordinal, src)?;
-        let output = output_for(&context, dtype, x.layout().num_elements())?;
-        let contiguous_axis0 = axis == 0
-            && x.layout().is_contiguous()
-            && indices.layout().is_contiguous()
-            && dtype != DType::F16;
-        let pipe = pipeline_typed(
-            &context,
-            if contiguous_axis0 {
-                "index_add_axis0"
-            } else {
-                "index_add"
-            },
-            dtype,
-        )?;
-        encode(
-            &context,
-            &pipe,
-            if contiguous_axis0 {
-                x.layout().dims()[0]
-            } else {
-                output.len
-            },
-            &[&xv.buffer, &iv.buffer, &sv.buffer, &output.buffer],
-            |encoder| {
-                encoder.set_buffer(0, Some(&xv.buffer), 0);
-                encoder.set_buffer(1, Some(&iv.buffer), 0);
-                encoder.set_buffer(2, Some(&sv.buffer), 0);
-                encoder.set_buffer(3, Some(&output.buffer), 0);
-                if contiguous_axis0 {
-                    set_bytes(encoder, 4, &[x.layout().dims()[0] as u64]);
-                    set_bytes(encoder, 5, &[indices.layout().num_elements() as u64]);
-                    set_bytes(
-                        encoder,
-                        6,
-                        &[x.layout().num_elements().div_ceil(x.layout().dims()[0]) as u64],
-                    );
-                    layout_args(encoder, 7, src.layout());
-                } else {
-                    layout_args(encoder, 4, x.layout());
-                    layout_args(encoder, 8, indices.layout());
-                    layout_args(encoder, 12, src.layout());
-                    set_bytes(encoder, 16, &[axis as u32]);
-                    set_bytes(encoder, 17, &[output.len as u64]);
-                    set_bytes(encoder, 18, &[src.layout().num_elements() as u64]);
-                }
-            },
-        )?;
-        Ok(Storage::Metal(output))
+        let mut idx_strides = vec![0; x.layout().rank()];
+        idx_strides[axis] = indices.layout().strides()[0];
+        self.accumulate(
+            "index_add",
+            x,
+            axis,
+            src.layout().dims(),
+            indices,
+            &idx_strides,
+            src,
+        )
     }
     fn gather(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
         supported_dtype("gather", x.dtype(), x.device())?;
@@ -2461,50 +2501,15 @@ impl BackendOps for MetalBackend {
             axis,
             x.layout().dims()[axis],
         )?;
-        let xv = metal_storage("scatter_add", self.ordinal, x)?;
-        let iv = metal_storage("scatter_add", self.ordinal, indices)?;
-        let sv = metal_storage("scatter_add", self.ordinal, src)?;
-        let output = output_for(&context, dtype, x.layout().num_elements())?;
-        let contiguous_last = axis + 1 == x.layout().rank()
-            && x.layout().is_contiguous()
-            && indices.layout().is_contiguous()
-            && indices.layout().dims() == src.layout().dims();
-        let pipe = pipeline_typed(
-            &context,
-            if contiguous_last {
-                "scatter_add_last"
-            } else {
-                "scatter_add"
-            },
-            dtype,
-        )?;
-        encode(
-            &context,
-            &pipe,
-            output.len,
-            &[&xv.buffer, &iv.buffer, &sv.buffer, &output.buffer],
-            |encoder| {
-                encoder.set_buffer(0, Some(&xv.buffer), 0);
-                encoder.set_buffer(1, Some(&iv.buffer), 0);
-                encoder.set_buffer(2, Some(&sv.buffer), 0);
-                encoder.set_buffer(3, Some(&output.buffer), 0);
-                if contiguous_last {
-                    set_bytes(encoder, 4, &[output.len as u64]);
-                    set_bytes(encoder, 5, &[x.layout().dims()[axis] as u64]);
-                    set_bytes(encoder, 6, &[indices.layout().dims()[axis] as u64]);
-                    layout_args(encoder, 7, src.layout());
-                } else {
-                    layout_args(encoder, 4, x.layout());
-                    layout_args(encoder, 8, indices.layout());
-                    layout_args(encoder, 12, src.layout());
-                    set_bytes(encoder, 16, &[axis as u32]);
-                    set_bytes(encoder, 17, &[output.len as u64]);
-                    // The *index grid*'s element count, not `src`'s.
-                    set_bytes(encoder, 18, &[indices.layout().num_elements() as u64]);
-                }
-            },
-        )?;
-        Ok(Storage::Metal(output))
+        self.accumulate(
+            "scatter_add",
+            x,
+            axis,
+            indices.layout().dims(),
+            indices,
+            indices.layout().strides(),
+            src,
+        )
     }
     /// No device sort kernel yet: loud
     /// [`Error::Unsupported`](crate::Error::Unsupported), never a host

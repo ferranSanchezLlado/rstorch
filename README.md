@@ -119,6 +119,10 @@ supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, and lossless I64/Bool storage. Individual operations can support
 fewer dtype combinations and return `Error::Unsupported` for the rest.
 
+Metal and CUDA accumulate the gradients of repeated indices with unordered
+atomic adds, so an embedding gradient can differ in its last bits from one run
+to the next. CPU results do not.
+
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU
 ordinals are process-local adapter indices, not stable device identities; do

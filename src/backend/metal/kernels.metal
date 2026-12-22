@@ -339,7 +339,7 @@ CAST_KERNEL(uchar,float,bool,f32,float(v!=0))
 CAST_KERNEL(long,uchar,i64,bool,uchar(v!=0))
 CAST_KERNEL(uchar,long,bool,i64,long(v!=0))
 
-#define INDEX_KERNELS(TYPE, ACC, NAME, TO_ACC, FROM_ACC) \
+#define INDEX_KERNELS(TYPE, NAME) \
 kernel void index_select_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]], \
  constant ulong* xd [[buffer(3)]],constant ulong* xs [[buffer(4)]],constant uint& xr [[buffer(5)]],constant ulong& xo [[buffer(6)]], \
  constant ulong* id [[buffer(7)]],constant ulong* is [[buffer(8)]],constant uint& ir [[buffer(9)]],constant ulong& io [[buffer(10)]], \
@@ -350,37 +350,68 @@ kernel void gather_##NAME(device const TYPE* x [[buffer(0)]],device const long* 
  constant ulong* xd [[buffer(3)]],constant ulong* xs [[buffer(4)]],constant uint& xr [[buffer(5)]],constant ulong& xo [[buffer(6)]], \
  constant ulong* id [[buffer(7)]],constant ulong* is [[buffer(8)]],constant uint& ir [[buffer(9)]],constant ulong& io [[buffer(10)]], \
  constant uint& axis [[buffer(11)]],constant ulong& len [[buffer(12)]],uint gid [[thread_position_in_grid]]){if(gid>=len)return;long raw=idx[view_offset(gid,id,is,ir,io)];if(raw<0||ulong(raw)>=xd[axis]){out[gid]=TYPE(0);return;}ulong pick=ulong(raw),base=xo; \
- for(uint a=0;a<xr;a++){ulong c=logical_coord(gid,id,ir,a);base+=(a==axis?pick:c)*xs[a];}out[gid]=x[base];} \
-kernel void index_add_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device const TYPE* src [[buffer(2)]],device TYPE* out [[buffer(3)]], \
- constant ulong* xd [[buffer(4)]],constant ulong* xs [[buffer(5)]],constant uint& xr [[buffer(6)]],constant ulong& xo [[buffer(7)]], \
- constant ulong* id [[buffer(8)]],constant ulong* is [[buffer(9)]],constant uint& ir [[buffer(10)]],constant ulong& io [[buffer(11)]], \
- constant ulong* sd [[buffer(12)]],constant ulong* ss [[buffer(13)]],constant uint& sr [[buffer(14)]],constant ulong& so [[buffer(15)]], \
- constant uint& axis [[buffer(16)]],constant ulong& out_len [[buffer(17)]],constant ulong& src_len [[buffer(18)]],uint gid [[thread_position_in_grid]]){if(gid>=out_len)return;ACC acc=TO_ACC(x[view_offset(gid,xd,xs,xr,xo)]); \
- for(ulong q=0;q<src_len;q++){bool same=true;for(uint a=0;a<xr;a++){ulong dc=logical_coord(gid,xd,xr,a),sc=logical_coord(q,sd,sr,a);if(a==axis){long raw=idx[view_offset(sc,id,is,ir,io)];if(raw<0||ulong(raw)>=xd[axis]){same=false;break;}sc=ulong(raw);}if(dc!=sc)same=false;}if(same)acc+=TO_ACC(src[view_offset(q,sd,ss,sr,so)]);}out[gid]=FROM_ACC(acc);} \
-kernel void scatter_add_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device const TYPE* src [[buffer(2)]],device TYPE* out [[buffer(3)]], \
- constant ulong* xd [[buffer(4)]],constant ulong* xs [[buffer(5)]],constant uint& xr [[buffer(6)]],constant ulong& xo [[buffer(7)]], \
- constant ulong* id [[buffer(8)]],constant ulong* is [[buffer(9)]],constant uint& ir [[buffer(10)]],constant ulong& io [[buffer(11)]], \
- constant ulong* sd [[buffer(12)]],constant ulong* ss [[buffer(13)]],constant uint& sr [[buffer(14)]],constant ulong& so [[buffer(15)]], \
- constant uint& axis [[buffer(16)]],constant ulong& out_len [[buffer(17)]],constant ulong& idx_len [[buffer(18)]],uint gid [[thread_position_in_grid]]){if(gid>=out_len)return;ACC acc=TO_ACC(x[view_offset(gid,xd,xs,xr,xo)]); \
- /* `q` walks the *index grid*, not `src`. PyTorch's rule is
-    index.size(d) <= src.size(d), so `src` may be strictly larger: walking it
-    instead would visit positions the index grid never names, and decode the
-    same flat `q` against two different shapes. `src` is then addressed at the
-    grid's own coordinates through its strides, which is identical to
-    view_offset when the two shapes agree. */ \
- for(ulong q=0;q<idx_len;q++){bool same=true;for(uint a=0;a<xr;a++){ulong dc=logical_coord(gid,xd,xr,a),sc=logical_coord(q,id,ir,a);if(a==axis){long raw=idx[view_offset(q,id,is,ir,io)];if(raw<0||ulong(raw)>=xd[axis]){same=false;break;}sc=ulong(raw);}if(dc!=sc)same=false;}if(same){ulong sb=so;for(uint a=0;a<sr;a++)sb+=logical_coord(q,id,ir,a)*ss[a];acc+=TO_ACC(src[sb]);}}out[gid]=FROM_ACC(acc);}
-INDEX_KERNELS(half,float,f16,IDENTITY_F32,FROM_F16)
-INDEX_KERNELS(float,float,f32,IDENTITY_F32,FROM_F32)
-INDEX_KERNELS(long,long,i64,IDENTITY_I64,FROM_I64)
+ for(uint a=0;a<xr;a++){ulong c=logical_coord(gid,id,ir,a);base+=(a==axis?pick:c)*xs[a];}out[gid]=x[base];}
+INDEX_KERNELS(half,f16)
+INDEX_KERNELS(float,f32)
+INDEX_KERNELS(long,i64)
 
-#define CONTIGUOUS_INDEX_KERNELS(TYPE, ACC, NAME, TO_ACC, FROM_ACC) \
+#define CONTIGUOUS_INDEX_KERNELS(TYPE, NAME) \
 kernel void index_select_axis0_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& inner [[buffer(4)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong q=gid/inner,c=gid%inner;out[gid]=x[ulong(idx[q])*inner+c];}} \
-kernel void index_add_axis0_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device const TYPE* src [[buffer(2)]],device TYPE* out [[buffer(3)]],constant ulong& rows [[buffer(4)]],constant ulong& indices [[buffer(5)]],constant ulong& inner [[buffer(6)]],constant ulong* sd [[buffer(7)]],constant ulong* ss [[buffer(8)]],constant uint& sr [[buffer(9)]],constant ulong& so [[buffer(10)]],uint row [[thread_position_in_grid]]){if(row<rows){for(ulong c=0;c<inner;c++)out[row*inner+c]=x[row*inner+c];for(ulong q=0;q<indices;q++)if(ulong(idx[q])==row)for(ulong c=0;c<inner;c++){ulong pos=row*inner+c;out[pos]=FROM_ACC(TO_ACC(out[pos])+TO_ACC(src[view_offset(q*inner+c,sd,ss,sr,so)]));}}} \
-kernel void gather_last_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& classes [[buffer(4)]],constant ulong& picks [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong row=gid/picks;out[gid]=x[row*classes+ulong(idx[gid])];}} \
-kernel void scatter_add_last_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device const TYPE* src [[buffer(2)]],device TYPE* out [[buffer(3)]],constant ulong& len [[buffer(4)]],constant ulong& classes [[buffer(5)]],constant ulong& picks [[buffer(6)]],constant ulong* sd [[buffer(7)]],constant ulong* ss [[buffer(8)]],constant uint& sr [[buffer(9)]],constant ulong& so [[buffer(10)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong row=gid/classes,c=gid%classes;ACC acc=TO_ACC(x[gid]);for(ulong q=0;q<picks;q++){ulong pos=row*picks+q;if(ulong(idx[pos])==c)acc+=TO_ACC(src[view_offset(pos,sd,ss,sr,so)]);}out[gid]=FROM_ACC(acc);}}
-CONTIGUOUS_INDEX_KERNELS(half,float,f16,IDENTITY_F32,FROM_F16)
-CONTIGUOUS_INDEX_KERNELS(float,float,f32,IDENTITY_F32,FROM_F32)
-CONTIGUOUS_INDEX_KERNELS(long,long,i64,IDENTITY_I64,FROM_I64)
+kernel void gather_last_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& classes [[buffer(4)]],constant ulong& picks [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong row=gid/picks;out[gid]=x[row*classes+ulong(idx[gid])];}}
+CONTIGUOUS_INDEX_KERNELS(half,f16)
+CONTIGUOUS_INDEX_KERNELS(float,f32)
+CONTIGUOUS_INDEX_KERNELS(long,i64)
+
+// Relaxed accumulation into a shared slot. Threads naming the same slot commute
+// up to float rounding, which is all `index_add`/`scatter_add` need.
+#if __METAL_VERSION__ >= 300
+typedef atomic_float atomic_f32_slot;
+static void accumulate(device atomic_float* slot, float value) {
+    atomic_fetch_add_explicit(slot, value, memory_order_relaxed);
+}
+#else
+typedef atomic_uint atomic_f32_slot;
+static void accumulate(device atomic_uint* slot, float value) {
+    uint seen = atomic_load_explicit(slot, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(slot, &seen,
+        as_type<uint>(as_type<float>(seen) + value), memory_order_relaxed, memory_order_relaxed)) {}
+}
+#endif
+struct atomic_i64_slot { atomic_uint low, high; };
+// There is no 64-bit atomic add. Each wrap of the low word is seen by exactly
+// one thread, so carrying it into the high word leaves the exact wrapped sum.
+static void accumulate(device atomic_i64_slot* slot, long value) {
+    uint low = uint(value), high = uint(as_type<ulong>(value) >> 32);
+    uint seen = atomic_fetch_add_explicit(&slot->low, low, memory_order_relaxed);
+    high += uint(seen + low < low);
+    if (high != 0) atomic_fetch_add_explicit(&slot->high, high, memory_order_relaxed);
+}
+
+struct ScatterParams { ulong idx_offset, src_offset, bound, len; uint rank, axis; };
+
+// One thread per *source* element: `out` already holds the values being added
+// to. `index_add` and `scatter_add` differ only in the index strides: a 1-D
+// index has stride 0 on every axis but the one it addresses. `dims` is the
+// index grid, which `src` may exceed.
+#define SCATTER_ADD_KERNEL(TYPE, SLOT, NAME) \
+kernel void scatter_add_##NAME(device const long* idx [[buffer(0)]], device const TYPE* src [[buffer(1)]], \
+    device SLOT* out [[buffer(2)]], constant ulong* dims [[buffer(3)]], constant ulong* idx_strides [[buffer(4)]], \
+    constant ulong* src_strides [[buffer(5)]], constant ulong* out_strides [[buffer(6)]], \
+    constant ScatterParams& p [[buffer(7)]], uint gid [[thread_position_in_grid]]) { \
+    if (gid >= p.len) return; \
+    ulong rest = gid, at = p.idx_offset, from = p.src_offset, to = 0; \
+    for (uint a = p.rank; a > 0; --a) { \
+        ulong c = rest % dims[a - 1]; rest /= dims[a - 1]; \
+        at += c * idx_strides[a - 1]; from += c * src_strides[a - 1]; \
+        if (a - 1 != p.axis) to += c * out_strides[a - 1]; \
+    } \
+    long pick = idx[at]; \
+    if (pick < 0 || ulong(pick) >= p.bound) return; \
+    accumulate(&out[to + ulong(pick) * out_strides[p.axis]], src[from]); \
+}
+SCATTER_ADD_KERNEL(half, atomic_f32_slot, f16)
+SCATTER_ADD_KERNEL(float, atomic_f32_slot, f32)
+SCATTER_ADD_KERNEL(long, atomic_i64_slot, i64)
 
 kernel void index_select_bool(device const uchar* x [[buffer(0)]],device const long* idx [[buffer(1)]],device uchar* out [[buffer(2)]],
  constant ulong* xd [[buffer(3)]],constant ulong* xs [[buffer(4)]],constant uint& xr [[buffer(5)]],constant ulong& xo [[buffer(6)]],

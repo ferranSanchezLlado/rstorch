@@ -837,3 +837,120 @@ fn multithreaded_streams_remain_ordered() {
         assert_eq!(handle.join().unwrap(), vec![thread as f32 + 16.0; 32]);
     }
 }
+
+/// Small integers, so every sum is exact and the backends must agree bit for
+/// bit whatever order the additions land in.
+fn small_integers(dtype: DType, dims: &[usize], device: &Device) -> Tensor {
+    let values: Vec<i64> = (0..dims.iter().product::<usize>())
+        .map(|i| (i * 7 % 13) as i64 - 6)
+        .collect();
+    Tensor::from_vec(values, dims.to_vec(), device)
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap()
+}
+
+fn host_i64s(storage: &crate::storage::Storage, dims: &[usize], device: Device) -> Vec<i64> {
+    let layout = Layout::contiguous(dims.to_vec()).unwrap();
+    let backend = dispatch::backend(device);
+    let wide = backend
+        .cast(View::new(storage, &layout), DType::I64)
+        .unwrap();
+    let crate::storage::CpuStorage::I64(values) =
+        backend.transfer_out(View::new(&wide, &layout)).unwrap()
+    else {
+        panic!("cast to i64 changed dtype")
+    };
+    values.to_vec()
+}
+
+/// Repeated indices on every axis, through strided bases and sources: the
+/// conformance table's index rows are 2×3, too small to have threads contend.
+#[test]
+fn accumulating_scatters_match_cpu_under_contention() {
+    let Some(_lane) = hardware_lane() else { return };
+    let run = |device: Device, dtype: DType, axis: usize| {
+        let backend = dispatch::backend(device);
+        let picks = 97usize;
+        let dims = [9usize, 6, 5];
+        // A transposed base, so its strides are not row-major.
+        let x = small_integers(dtype, &[5, 6, 9], &device)
+            .transpose(0, 2)
+            .unwrap();
+        let mut slab = dims;
+        slab[axis] = picks;
+        let ids: Vec<i64> = (0..picks).map(|i| (i * i % dims[axis]) as i64).collect();
+        let ids = Tensor::from_vec(ids, [picks], &device).unwrap();
+        let src = small_integers(dtype, &slab, &device);
+        let added = backend
+            .index_add(x.view(), axis, ids.view(), src.view())
+            .unwrap();
+
+        // The index grid is smaller than `src` on every axis but the picks.
+        let mut grid = slab;
+        for (other, size) in grid.iter_mut().enumerate() {
+            *size -= usize::from(other != axis);
+        }
+        let count: usize = grid.iter().product();
+        let ids: Vec<i64> = (0..count).map(|i| (i * 3 % dims[axis]) as i64).collect();
+        let ids = Tensor::from_vec(ids, grid.to_vec(), &device).unwrap();
+        let scattered = backend
+            .scatter_add(x.view(), axis, ids.view(), src.view())
+            .unwrap();
+        assert_eq!(added.dtype(), dtype);
+        assert_eq!(scattered.dtype(), dtype);
+        (
+            host_i64s(&added, &dims, device),
+            host_i64s(&scattered, &dims, device),
+        )
+    };
+    for dtype in [DType::F16, DType::F32, DType::I64] {
+        for axis in 0..3 {
+            assert_eq!(
+                run(Device::Cpu, dtype, axis),
+                run(METAL, dtype, axis),
+                "{dtype} axis {axis}"
+            );
+        }
+    }
+}
+
+/// `i64` accumulation is two 32-bit atomics; every carry between them has to
+/// be counted once, including the borrow a negative addend looks like.
+#[test]
+fn i64_scatter_carries_between_words() {
+    let Some(_lane) = hardware_lane() else { return };
+    let addends: Vec<i64> = (0..4096i64)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64))
+        .collect();
+    let want = addends.iter().fold(-5i64, |sum, &v| sum.wrapping_add(v));
+    let x = Tensor::from_vec(vec![-5i64], [1], &METAL).unwrap();
+    let ids = Tensor::zeros([4096], DType::I64, &METAL).unwrap();
+    let src = Tensor::from_vec(addends, [4096], &METAL).unwrap();
+    let out = dispatch::backend(METAL)
+        .index_add(x.view(), 0, ids.view(), src.view())
+        .unwrap();
+    assert_eq!(host_i64s(&out, &[1], METAL), vec![want]);
+}
+
+/// The shaders are compiled by whatever macOS the process runs on, so features
+/// newer than MSL 2.3 have to stay behind `__METAL_VERSION__`.
+#[test]
+fn shaders_compile_for_older_metal_language_versions() {
+    let Some(_lane) = hardware_lane() else { return };
+    let context = super::context(0).unwrap();
+    let source = objc2_foundation::NSString::from_str(super::SOURCE);
+    for version in [
+        objc2_metal::MTLLanguageVersion::Version2_3,
+        objc2_metal::MTLLanguageVersion::Version3_0,
+    ] {
+        let options = super::MTLCompileOptions::new();
+        options.setLanguageVersion(version);
+        super::MTLDevice::newLibraryWithSource_options_error(
+            &*context.raw,
+            &source,
+            Some(&options),
+        )
+        .unwrap_or_else(|error| panic!("{version:?}: {error}"));
+    }
+}
