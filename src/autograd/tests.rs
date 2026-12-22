@@ -417,6 +417,104 @@ fn tied_and_frozen_weights_agree_with_the_unskipped_rules() {
 }
 
 // ------------------------------------------------------------------
+// Custom rules and explicit cotangents
+// ------------------------------------------------------------------
+
+#[test]
+fn a_custom_rule_replaces_the_graph_of_its_value_and_sees_what_is_needed() {
+    let a = t(&[1.0, 2.0], [2]).traced().unwrap();
+    let b = t(&[3.0, 4.0], [2]);
+    // `value` carries a graph of its own; only the custom rule may run.
+    let value = a.mul(&b).unwrap();
+    let out = Tensor::with_gradient("custom", &value, &[&a, &b], |ctx, g| {
+        assert!(ctx.needs(0) && !ctx.needs(1));
+        // The entry for the unneeded input is ignored, however wrong.
+        Ok(vec![Some(g.mul_scalar(10.0)?), Some(g.sum_all()?)])
+    })
+    .unwrap();
+    assert_eq!(v(&out), v(&value));
+    let grads = out.mul_scalar(2.0).unwrap().backward().unwrap();
+    assert_eq!(grads.len(), 1);
+    assert_eq!(v(&grads.wrt_input(&a).unwrap()), vec![20.0, 20.0]);
+
+    // `None` for a needed input is an answer, not an error.
+    let cut = Tensor::with_gradient("cut", &a, &[&a], |_, _| Ok(vec![None])).unwrap();
+    assert!(cut.backward().unwrap().is_empty());
+}
+
+#[test]
+fn a_custom_rule_without_traced_inputs_records_nothing() {
+    let x = t(&[1.0], [1]);
+    let value = x.traced().unwrap();
+    let out = Tensor::with_gradient("custom", &value, &[&x], |_, _| unreachable!()).unwrap();
+    assert!(out.node().is_none());
+
+    let ints = Tensor::from_vec(vec![1i64], [1], &CPU).unwrap();
+    assert!(matches!(
+        Tensor::with_gradient("custom", &ints, &[&value], |_, _| unreachable!()),
+        Err(Error::InvalidArg { op: "custom", .. })
+    ));
+}
+
+#[test]
+fn what_a_custom_rule_returns_is_checked_and_its_errors_pass_through() {
+    let x = t(&[1.0, 2.0], [2]).traced().unwrap();
+    let fail = |rule: fn(&Tensor) -> Result<Vec<Option<Tensor>>>| {
+        let out = Tensor::with_gradient("custom", &x, &[&x], move |_, g| rule(g)).unwrap();
+        out.backward().err().expect("the rule is wrong")
+    };
+    assert!(matches!(
+        fail(|_| Ok(vec![])),
+        Error::InvalidArg { op: "custom", .. }
+    ));
+    assert!(matches!(
+        fail(|g| Ok(vec![Some(g.clone()), None])),
+        Error::InvalidArg { op: "custom", .. }
+    ));
+    assert_eq!(
+        fail(|g| Ok(vec![Some(g.reshape([2, 1])?)])).to_string(),
+        "custom: shape mismatch: lhs [2] vs rhs [2, 1]"
+    );
+    assert_eq!(
+        fail(|g| Ok(vec![Some(g.to_dtype(DType::F16)?)])).to_string(),
+        "custom: dtype mismatch: expected f32, got f16 (no implicit promotion; cast explicitly \
+         with to_dtype)"
+    );
+    assert!(matches!(
+        fail(|_| Err(Error::invalid_arg("mine", "no"))),
+        Error::InvalidArg { op: "mine", .. }
+    ));
+}
+
+#[test]
+fn an_explicit_cotangent_replaces_the_ones() {
+    let x = t(&[1.0, 2.0, 3.0], [3]).traced().unwrap();
+    let y = x.mul(&x).unwrap();
+    let seeded = |c: Tensor| y.backward_with(&BackwardOptions::new().cotangent(c));
+
+    // A traced cotangent is a constant of the walk: only `x` is a leaf.
+    let c = t(&[1.0, 0.0, -1.0], [3]).traced().unwrap();
+    let grads = seeded(c).unwrap();
+    assert_eq!(grads.len(), 1);
+    assert_eq!(v(&grads.wrt_input(&x).unwrap()), vec![2.0, 0.0, -6.0]);
+
+    assert!(matches!(
+        seeded(t(&[1.0], [1])),
+        Err(Error::ShapeMismatch {
+            op: "backward_with",
+            ..
+        })
+    ));
+    assert!(matches!(
+        seeded(Tensor::ones([3], DType::F64, &CPU).unwrap()),
+        Err(Error::DTypeMismatch {
+            op: "backward_with",
+            ..
+        })
+    ));
+}
+
+// ------------------------------------------------------------------
 // Mode / Param interaction
 // ------------------------------------------------------------------
 

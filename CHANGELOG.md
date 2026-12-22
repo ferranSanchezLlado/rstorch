@@ -10,6 +10,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `Tensor::into_backward` runs backward while consuming the loss, so each saved
   activation is freed as soon as its op is differentiated instead of living
   through the optimizer step.
+- `Tensor::with_gradient` attaches a hand-written backward rule to a value, for
+  straight-through estimators, gradient reversal and similar. The rule receives
+  a `BackwardCtx` that says which inputs need a gradient, and what it returns is
+  checked against those inputs.
+- `Tensor::backward_with` and `Tensor::into_backward_with` take
+  `BackwardOptions`, whose `cotangent` starts the backward pass from a given
+  tensor instead of ones.
 
 ### Changed
 

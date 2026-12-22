@@ -6,6 +6,7 @@
 //! parameter twice accumulates both paths.
 //!
 //! - [`record`] adds a node when an input is already traced.
+//! - [`with_gradient`] adds one whose backward rule the user supplies.
 //! - [`make_leaf`] and [`traced`] create the two kinds of leaf.
 //! - [`Grads`] is the `!Clone`, `#[must_use]` result consumed by optimizers.
 //!
@@ -44,8 +45,10 @@
 //! closure's own tensor ops record. The captures would stay detached, so the
 //! no-cycle rule above would still hold.
 
-use crate::DType;
+use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::shape::Shape;
 use crate::tensor::Tensor;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -69,9 +72,9 @@ impl GradKey {
     }
 }
 
-/// What a backward closure may ask the engine about the walk it runs in.
+/// What a backward rule may ask about the op it differentiates.
 ///
-/// Handed to every backward rule alongside the cotangent.
+/// Handed to the closure of [`Tensor::with_gradient`] alongside the cotangent.
 pub struct BackwardCtx<'a> {
     /// The node's parent slots: `None` marks an untraced input.
     parents: &'a [Option<Arc<Node>>],
@@ -207,6 +210,82 @@ where
     Tensor::from_parts_traced(output.storage().clone(), output.layout().clone(), node)
 }
 
+/// The engine half of [`Tensor::with_gradient`]: [`record`] around a rule this
+/// crate did not write, whose every answer is therefore checked against the
+/// input it is for before the engine accumulates it.
+pub(crate) fn with_gradient<F>(
+    op: &'static str,
+    value: &Tensor,
+    inputs: &[&Tensor],
+    backward: F,
+) -> Result<Tensor>
+where
+    F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+{
+    if !value.dtype().is_float() {
+        return Err(Error::InvalidArg {
+            op,
+            msg: format!(
+                "a custom gradient needs a float value, got {}",
+                value.dtype()
+            ),
+        });
+    }
+    Ok(record(op, value.detach(), inputs, |_| {
+        // Metadata only: retaining an input is the rule's own choice.
+        let expected: Vec<_> = inputs
+            .iter()
+            .map(|t| (t.shape().clone(), t.dtype(), t.device()))
+            .collect();
+        move |ctx, g| {
+            let grads = backward(ctx, g)?;
+            if grads.len() != expected.len() {
+                return Err(Error::InvalidArg {
+                    op,
+                    msg: format!(
+                        "the backward rule returned {} gradients for {} inputs",
+                        grads.len(),
+                        expected.len()
+                    ),
+                });
+            }
+            for (i, (grad, (shape, dtype, device))) in grads.iter().zip(&expected).enumerate() {
+                if let Some(grad) = grad
+                    && ctx.needs(i)
+                {
+                    require_like(op, grad, shape, *dtype, *device)?;
+                }
+            }
+            Ok(grads)
+        }
+    }))
+}
+
+/// Check that a caller-supplied cotangent has exactly the metadata of the
+/// value it belongs to.
+fn require_like(
+    op: &'static str,
+    cotangent: &Tensor,
+    shape: &Shape,
+    dtype: DType,
+    device: Device,
+) -> Result<()> {
+    if cotangent.shape() != shape {
+        return Err(Error::shape_mismatch(
+            op,
+            shape.clone(),
+            cotangent.shape().clone(),
+        ));
+    }
+    if cotangent.dtype() != dtype {
+        return Err(Error::dtype_mismatch(op, dtype, cotangent.dtype()));
+    }
+    if cotangent.device() != device {
+        return Err(Error::device_mismatch(op, device, cotangent.device()));
+    }
+    Ok(())
+}
+
 /// Build a leaf tensor: `value` with a fresh leaf [`Node`] carrying `key`, so
 /// that using it in a computation records a graph rooted at `key`. Shares
 /// `value`'s storage (no copy). Used by [`Param::get`](crate::nn::Param::get)
@@ -258,11 +337,57 @@ pub(crate) fn traced(t: &Tensor) -> Result<Tensor> {
     Ok(make_leaf(t.clone(), GradKey::fresh()))
 }
 
+/// How a backward pass runs, for
+/// [`Tensor::backward_with`](crate::Tensor::backward_with) and
+/// [`Tensor::into_backward_with`](crate::Tensor::into_backward_with).
+///
+/// The default is what [`Tensor::backward`](crate::Tensor::backward) does.
+///
+/// # Examples
+///
+/// A vector-Jacobian product: the gradient of `y` weighted by `v`, without
+/// building `sum(y · v)` first.
+///
+/// ```
+/// use rstorch::BackwardOptions;
+/// use rstorch::prelude::*;
+///
+/// let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &Device::Cpu)?.traced()?;
+/// let y = x.mul(&x)?;
+/// let v = Tensor::from_vec(vec![1.0f32, 0.0, -1.0], [3], &Device::Cpu)?;
+/// let grads = y.backward_with(&BackwardOptions::new().cotangent(v))?;
+/// assert_eq!(grads.wrt_input(&x)?.to_vec::<f32>()?, vec![2.0, 0.0, -6.0]);
+/// # Ok::<(), rstorch::Error>(())
+/// ```
+#[derive(Clone, Debug, Default)]
+#[must_use]
+pub struct BackwardOptions {
+    cotangent: Option<Tensor>,
+}
+
+impl BackwardOptions {
+    /// The defaults: start from a cotangent of ones.
+    pub fn new() -> BackwardOptions {
+        BackwardOptions::default()
+    }
+
+    /// Start the walk from `cotangent` instead of ones, so that it computes
+    /// the gradient of `sum(output · cotangent)`.
+    ///
+    /// It must have the shape, dtype and device of the tensor `backward_with`
+    /// is called on. A graph it carries is ignored.
+    pub fn cotangent(mut self, cotangent: Tensor) -> BackwardOptions {
+        self.cotangent = Some(cotangent);
+        self
+    }
+}
+
 /// Run reverse-mode autodiff from `t`, returning a fresh [`Grads`].
 ///
-/// The walk starts with a cotangent of ones shaped like `t`, so
-/// `t.backward()` differentiates `sum(t)` with respect to every leaf. For a
-/// scalar loss this is the usual gradient used by an optimizer.
+/// Unless `options` supplies one, the walk starts with a cotangent of ones
+/// shaped like `t`, so `t.backward()` differentiates `sum(t)` with respect to
+/// every leaf. For a scalar loss this is the usual gradient used by an
+/// optimizer.
 ///
 /// The graph is not mutated. The walk is iterative and can be repeated on the
 /// same graph; contributions to a leaf reached by several paths are summed.
@@ -273,15 +398,22 @@ pub(crate) fn traced(t: &Tensor) -> Result<Tensor> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::NotTraced`] naming `op` when `t` carries no graph. Errors
+/// Returns [`Error::NotTraced`] naming `op` when `t` carries no graph, and a
+/// mismatch naming it when the supplied cotangent does not fit `t`. Errors
 /// from backward closures propagate unchanged.
-pub(crate) fn backward(op: &'static str, t: Tensor) -> Result<Grads> {
+pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -> Result<Grads> {
     let root = t.node().cloned().ok_or(Error::NotTraced { op })?;
+    if let Some(cotangent) = &options.cotangent {
+        require_like(op, cotangent, t.shape(), t.dtype(), t.device())?;
+    }
     // A deferred root can outlive the guard that created it. Realize and
     // synchronize only when this root is still pending; ordinary eager or
     // already-materialized paths remain asynchronous.
     crate::lazy::flush_tensors(&[&t])?;
-    let seed = Tensor::ones(t.dims(), t.dtype(), &t.device())?;
+    let seed = match &options.cotangent {
+        Some(cotangent) => cotangent.detach(),
+        None => Tensor::ones(t.dims(), t.dtype(), &t.device())?,
+    };
 
     let mut cotangents: HashMap<usize, Accumulated> = HashMap::new();
     accumulate_wide(&mut cotangents, node_id(&root), seed)?;
