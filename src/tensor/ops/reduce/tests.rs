@@ -28,6 +28,14 @@ fn close(a: &[f32], b: &[f32], tol: f32) {
     }
 }
 
+/// The gradient of `f(x).sum_all()` with respect to `x`.
+fn grad(x: &Tensor, f: impl Fn(&Tensor) -> Result<Tensor>) -> Vec<f32> {
+    let traced = x.traced().unwrap();
+    let out = f(&traced).unwrap();
+    let grads = out.sum_all().unwrap().backward().unwrap();
+    v(&grads.wrt_input(&traced).unwrap())
+}
+
 /// Re-view `x` through `layout` — the way this file's tests build
 /// non-contiguous inputs without the public view ops.
 fn re_view(x: &Tensor, layout: Layout) -> Tensor {
@@ -942,14 +950,6 @@ fn grad_prod_matches_finite_differences_away_from_zero() {
 /// difference disagrees with. Hence values.
 #[test]
 fn grad_prod_builds_the_leave_one_out_product_at_a_zero() {
-    /// The gradient of the (scalarized) output of `f` w.r.t. `x`, flattened.
-    fn grad(x: &Tensor, f: impl Fn(&Tensor) -> Result<Tensor>) -> Vec<f32> {
-        let traced = x.traced().unwrap();
-        let out = f(&traced).unwrap();
-        let grads = out.sum_all().unwrap().backward().unwrap();
-        v(&grads.wrt_input(&traced).unwrap())
-    }
-
     // No zero: every slot receives the product of the others — 3·4, 2·4, 2·3.
     assert_eq!(
         grad(&t(&[2.0, 3.0, 4.0], [3]), |x| x.prod(0)),
@@ -998,6 +998,28 @@ fn grad_norm_flows_through_its_composition() {
     fd(|xs| xs[0].norm(0, 2.0)?.mul(&w0)?.sum_all(), &x);
     let wk = weights(&[2, 1]);
     fd(|xs| xs[0].norm_keepdim(-1, 2.0)?.mul(&wk)?.sum_all(), &x);
+}
+
+/// `√` has an infinite slope at zero, but the norm of a zero line and the
+/// spread of a constant one are minima: their (sub)gradient there is zero, and
+/// a neighbouring ordinary line is unaffected.
+#[test]
+fn grad_of_norm_and_std_is_zero_at_the_singular_point() {
+    let x = t(&[0.0, 0.0, 3.0, 4.0], [2, 2]);
+    for p in [2.0, 3.0, 0.5] {
+        let g = grad(&x, |x| x.norm(1, p));
+        assert_eq!(g[..2], [0.0, 0.0], "p = {p}");
+        assert!(g[2] > 0.0 && g[3] > 0.0, "p = {p}: {g:?}");
+    }
+    close(&grad(&x, |x| x.norm(1, 2.0)), &[0.0, 0.0, 0.6, 0.8], 1e-6);
+    let zeros = t(&[0.0; 4], [2, 2]);
+    assert_eq!(grad(&zeros, |x| x.norm_all(2.0)), vec![0.0; 4]);
+
+    let x = t(&[5.0, 5.0, 1.0, 3.0], [2, 2]);
+    let half = 0.5f32.sqrt();
+    close(&grad(&x, |x| x.std(1)), &[0.0, 0.0, -half, half], 1e-6);
+    let constant = t(&[5.0; 4], [2, 2]);
+    assert_eq!(grad(&constant, |x| x.std_all()), vec![0.0; 4]);
 }
 
 #[test]

@@ -16,6 +16,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- The gradients of `norm` at a line of zeros, `std` at a constant line, and
+  `pow(0.0)` at zero are zero instead of NaN. One all-zero row no longer turns
+  the weights into NaN behind a finite loss.
 - `to_dtype` converts between every pair of dtypes on the CPU, `F64` included,
   so `F64` classification losses can be differentiated and modules converted
   to `F64`. Accelerators have no `F64` and still return `Error::Unsupported`.

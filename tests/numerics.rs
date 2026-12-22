@@ -9,6 +9,7 @@
 //! finite-difference helper used by downstream code.
 
 use rstorch::nn::{Forward, Linear, Mode, ModuleExt, Param};
+use rstorch::optim::Sgd;
 use rstorch::testing::check_grad;
 use rstorch::{DType, Device, Error, Result, Rng, Tensor};
 
@@ -561,6 +562,34 @@ fn analytic_silu_and_softplus_and_elu_match_hand_computed_values() {
     let neg_one = t(&[-1.0], [1]);
     let want = (-1.0f32).exp() - 1.0;
     assert!((v(&neg_one.elu(1.0).unwrap())[0] - want).abs() < 1e-6);
+}
+
+// ===========================================================================
+// Singular points
+// ===========================================================================
+
+/// One all-zero row used to turn the whole weight into NaN on the first step,
+/// behind a perfectly finite loss.
+#[test]
+fn a_step_through_a_zero_row_leaves_the_weights_finite() {
+    let x = t(&[0.0, 0.0, 1.0, -2.0], [2, 2]);
+    let mut layer = Linear::new(2, 2, &CPU, &mut Rng::seed(0))
+        .unwrap()
+        .without_bias();
+    let mut sgd = Sgd::new(0.1);
+    let h = layer.forward(&x, Mode::TRAIN).unwrap();
+    let loss = h
+        .norm(1, 2.0)
+        .unwrap()
+        .add(&h.std(1).unwrap())
+        .unwrap()
+        .sum_all()
+        .unwrap();
+    assert!(loss.item().unwrap().is_finite());
+    sgd.step(&mut layer, loss.backward().unwrap()).unwrap();
+    for (path, value) in layer.state_dict().unwrap() {
+        assert!(v(&value).iter().all(|w| w.is_finite()), "{path}: {value:?}");
+    }
 }
 
 // ===========================================================================

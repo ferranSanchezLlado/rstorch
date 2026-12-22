@@ -712,6 +712,20 @@ fn grad_masking_ops() {
     .unwrap();
 }
 
+/// `x⁰` is the constant one, so its gradient is zero even where `x⁻¹` is not
+/// finite. A bare `√` keeps its honest infinite slope.
+#[test]
+fn grad_at_zero_of_pow_zero_and_sqrt() {
+    let slope = |f: fn(&Tensor) -> Result<Tensor>| {
+        let x = t(&[0.0, 4.0], [2]).traced().unwrap();
+        let grads = f(&x).unwrap().sum_all().unwrap().backward().unwrap();
+        v(&grads.wrt_input(&x).unwrap())
+    };
+    assert_eq!(slope(|x| x.pow(0.0)), vec![0.0, 0.0]);
+    assert_eq!(slope(|x| x.pow(1.0)), vec![1.0, 1.0]);
+    assert_eq!(slope(Tensor::sqrt), vec![f32::INFINITY, 0.25]);
+}
+
 // ------------------------------------------------------------------
 // Scalars against an integer dtype
 // ------------------------------------------------------------------

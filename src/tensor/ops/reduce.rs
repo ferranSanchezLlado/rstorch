@@ -55,7 +55,7 @@
 //! | `mean(axis)` | the same, scaled by `1/n` |
 //! | `max`/`min(axis)` | route to the winners, splitting ties evenly; a line whose extremum is `NaN` has no winner and gets an all-`NaN` cotangent |
 //! | `prod(axis)` | the leave-one-out product ∏_{j≠k} xⱼ, built from the product over the *non-zero* elements so that a line containing a zero is finite and correct rather than `0/0` |
-//! | `var`/`std`, `norm`, `log_softmax` | none of their own — they are *composed* from recorded ops (`mean`/`sub`/`mul`/`sum`/`sqrt`/`exp`/`div`), so the engine differentiates the composition |
+//! | `var`/`std`, `norm`, `log_softmax` | *composed* from recorded ops (`mean`/`sub`/`mul`/`sum`/`exp`/`div`), so the engine differentiates the composition; the outer root of `std` and `norm` is the exception, a node of its own whose gradient at zero is zero |
 //! | `softmax` | the fused last-axis `F32`/`F64` path records one node with `y · (g − Σ(g · y))`; other variants retain the composed path |
 //! | `argmax`/`argmin` | not differentiable ([`I64`](crate::DType::I64) output); they never reach the record seam |
 //!
@@ -396,6 +396,43 @@ fn variance_all_wide(op: &'static str, x: &Tensor) -> Result<Tensor> {
 
 fn variance_all(op: &'static str, x: &Tensor) -> Result<Tensor> {
     narrow_all(variance_all_wide(op, x)?, x.dtype())
+}
+
+/// `total^(1/p)`, the outer root of `norm` (over `Σ|x|ᵖ`) and `std` (over the
+/// variance, with `p = 2`).
+///
+/// Not a plain `sqrt`/`pow`, because of the gradient at zero: the root's slope
+/// is infinite there, and the chain rule multiplies it by the zero slope of the
+/// powers underneath into a NaN. Zero is the minimum of both statistics, so
+/// zero is a valid subgradient, and it is the one `PyTorch` returns.
+fn root(op: &'static str, total: &Tensor, p: f64) -> Result<Tensor> {
+    let total_d = total.detach();
+    let out = if p == 2.0 {
+        total_d.sqrt()?
+    } else {
+        total_d.pow(1.0 / p)?
+    };
+    let out_d = out.detach();
+    Ok(record(
+        op,
+        out,
+        &[total],
+        Box::new(move |g| {
+            // d(t^(1/p))/dt = 1 / (p · t^(1 − 1/p)), and that power is the
+            // output itself for a square root.
+            let divisor = if p == 2.0 {
+                out_d.clone()
+            } else {
+                total_d.pow(1.0 - 1.0 / p)?
+            };
+            let singular = total_d.eq(&total_d.zeros_like()?)?;
+            Ok(vec![Some(
+                g.div(&divisor)?
+                    .div_scalar(p)?
+                    .masked_fill(&singular, 0.0)?,
+            )])
+        }),
+    ))
 }
 
 /// The shared, numerically stable core of `softmax`/`log_softmax`.
@@ -743,14 +780,15 @@ impl Tensor {
     }
 
     /// Standard deviation over `axis` (`correction = 1`), dropping the axis —
-    /// the square root of [`var`](Tensor::var).
+    /// the square root of [`var`](Tensor::var). The gradient of a constant
+    /// line is zero.
     ///
     /// # Errors
     /// As [`var`](Tensor::var).
     pub fn std(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, false)?.sqrt()
+        root(OP, &variance(OP, self, ax, false)?, 2.0)
     }
 
     /// Standard deviation over `axis` (`correction = 1`), keeping the axis at
@@ -761,7 +799,7 @@ impl Tensor {
     pub fn std_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, true)?.sqrt()
+        root(OP, &variance(OP, self, ax, true)?, 2.0)
     }
 
     /// Standard deviation of every element (`correction = 1`), as a rank-0
@@ -770,7 +808,8 @@ impl Tensor {
     /// # Errors
     /// As [`var`](Tensor::var).
     pub fn std_all(&self) -> Result<Tensor> {
-        narrow_all(variance_all_wide("std_all", self)?.sqrt()?, self.dtype())
+        const OP: &str = "std_all";
+        narrow_all(root(OP, &variance_all_wide(OP, self)?, 2.0)?, self.dtype())
     }
 
     // ---- softmax ---------------------------------------------------------
@@ -829,10 +868,10 @@ impl Tensor {
     /// the Euclidean/L2 norm the crate's own `RMSNorm` and a manual RoPE need
     /// most).
     ///
-    /// Composed from ops the engine already differentiates, so the gradient
-    /// comes from that composition rather than a hand-written formula.
+    /// Composed from ops the engine already differentiates. The gradient of a
+    /// line of zeros is zero, the subgradient `PyTorch` picks too.
     /// `p == 1` is [`abs`](Tensor::abs) + [`sum`](Tensor::sum) and `p == 2` is
-    /// [`mul`](Tensor::mul) + `sum` + [`sqrt`](Tensor::sqrt) — both available
+    /// [`mul`](Tensor::mul) + `sum` + a square root — both available
     /// on every backend. Any other `p` goes through [`pow`](Tensor::pow),
     /// which today has a CPU kernel only.
     ///
@@ -910,9 +949,9 @@ impl Tensor {
             return reduce_axis(&self.abs()?);
         }
         if p == 2.0 {
-            return reduce_axis(&self.mul(self)?)?.sqrt();
+            return root(op, &reduce_axis(&self.mul(self)?)?, p);
         }
-        reduce_axis(&self.abs()?.pow(p)?)?.pow(1.0 / p)
+        root(op, &reduce_axis(&self.abs()?.pow(p)?)?, p)
     }
 
     // ---- argmax / argmin -------------------------------------------------

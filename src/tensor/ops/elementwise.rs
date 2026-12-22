@@ -511,7 +511,7 @@ impl Tensor {
         ))
     }
 
-    /// Element-wise square root.
+    /// Element-wise square root. Its gradient at zero is infinite.
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
@@ -734,8 +734,12 @@ impl Tensor {
             OP,
             out,
             &[self],
-            // d(xᵖ)/dx = p·xᵖ⁻¹.
+            // d(xᵖ)/dx = p·xᵖ⁻¹, except that x⁰ is constant: the formula's
+            // 0·x⁻¹ would be NaN at zero.
             Box::new(move |g| {
+                if exponent == 0.0 {
+                    return Ok(vec![Some(g.zeros_like()?)]);
+                }
                 Ok(vec![Some(
                     x.pow(exponent - 1.0)?.mul_scalar(exponent)?.mul(g)?,
                 )])
