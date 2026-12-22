@@ -13,6 +13,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   and float casting is opt-in. A failed import leaves the model unchanged.
 - `HostTensor::from_tensor` and `HostTensor::to_tensor` convert between live
   tensors and their persisted form.
+- `data::hub::HfRepo` (feature `hub`) downloads files of any Hugging Face Hub
+  repository into the local cache. Bodies are streamed to disk, checked against
+  the published size and SHA-256, and resumed after an interruption.
 
 ### Changed
 

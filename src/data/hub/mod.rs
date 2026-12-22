@@ -1,5 +1,6 @@
 //! Dataset hub: download, caching, checksum verification, and parsing for
-//! the bundled datasets (MNIST, `TinyShakespeare`).
+//! the bundled datasets (MNIST, `TinyShakespeare`), plus files from any
+//! Hugging Face Hub repository (`HfRepo`, with the `hub` feature).
 //!
 //! This is the **raw** layer: it produces plain `Vec`s and small metadata
 //! structs and has **no `Tensor` dependency**. The [`crate::data`] `Dataset`
@@ -29,12 +30,16 @@ use crate::error::{Error, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(feature = "hub")]
+pub mod hf;
 pub mod mnist;
 pub mod mnist_dataset;
 mod sha256;
 pub mod tiny_shakespeare;
 pub mod tiny_shakespeare_dataset;
 
+#[cfg(feature = "hub")]
+pub use hf::HfRepo;
 pub use mnist::{Mnist, MnistSplit, RawImages};
 pub use tiny_shakespeare::{TINY_SHAKESPEARE, TinyShakespeare};
 

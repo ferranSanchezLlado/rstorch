@@ -106,7 +106,7 @@ The examples that download data need network access. The hub cache uses
 |---|---|---|
 | `typed` | off | Experimental compile-time checked rank, dimensions, dtype, and placement over the same `Tensor` |
 | `rayon` | off | Parallel CPU kernels |
-| `hub` | off | Dataset downloads |
+| `hub` | off | Dataset downloads, and files from any Hugging Face Hub repository |
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |
 | `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, and lossless I64/Bool storage |
