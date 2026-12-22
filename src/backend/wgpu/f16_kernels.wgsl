@@ -69,24 +69,6 @@ fn batch_address(batch: u32, base: u32) -> u32 {
     return addr;
 }
 
-fn is_nan(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
-fn is_inf(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) == 0x7f800000u; }
-fn nan_max(x: f32, y: f32) -> f32 { return select(max(x, y), bitcast<f32>(0x7fc00000u), is_nan(x) || is_nan(y)); }
-fn nan_min(x: f32, y: f32) -> f32 { return select(min(x, y), bitcast<f32>(0x7fc00000u), is_nan(x) || is_nan(y)); }
-fn pool_better(candidate: f32, current: f32) -> bool {
-    if (is_nan(candidate)) { return !is_nan(current); }
-    return !is_nan(current) && candidate > current;
-}
-fn pool_equal(x: f32, y: f32) -> bool { return (is_nan(x) && is_nan(y)) || x == y; }
-
-fn erf_approx(x: f32) -> f32 {
-    let sign_value = select(-1.0, 1.0, x >= 0.0);
-    let z = abs(x);
-    let t = 1.0 / (1.0 + 0.3275911 * z);
-    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-    return sign_value * (1.0 - poly * exp(-(z * z)));
-}
-
 @compute @workgroup_size(256)
 fn f16_copy(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid);
@@ -105,15 +87,7 @@ fn f16_binary(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= p[0]) { return; }
     let x = f32(a[address_fast(i, 8u, p[5] != 0u)]);
     let y = f32(b[address_fast(i, 26u, p[5] != 0u)]);
-    var z = x + y;
-    switch p[2] {
-        case 1u: { z = x - y; }
-        case 2u: { z = x * y; }
-        case 3u: { z = x / y; }
-        case 4u: { z = nan_max(x, y); }
-        case 5u: { z = nan_min(x, y); }
-        default: {}
-    }
+    let z = apply_binary(p[2], x, y);
     out[i] = f16(z);
 }
 
@@ -123,15 +97,7 @@ fn f16_binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= p[0]) { return; }
     let x = f32(a[address_fast(i, 8u, p[5] != 0u)]);
     let y = bitcast<f32>(p[3]);
-    var z = x + y;
-    switch p[2] {
-        case 1u: { z = x - y; }
-        case 2u: { z = x * y; }
-        case 3u: { z = x / y; }
-        case 4u: { z = nan_max(x, y); }
-        case 5u: { z = nan_min(x, y); }
-        default: {}
-    }
+    let z = apply_binary(p[2], x, y);
     out[i] = f16(z);
 }
 
@@ -140,18 +106,7 @@ fn f16_unary(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = f32(a[address_fast(i, 8u, p[5] != 0u)]);
-    var z = nan_max(x, 0.0);
-    switch p[2] {
-        case 1u: { z = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865476)); }
-        case 2u: { z = exp(x); }
-        case 3u: { z = log(x); }
-        case 4u: { z = sqrt(x); }
-        case 5u: { z = select(tanh(x), sign(x), is_inf(x)); }
-        case 6u: { z = 1.0 / (1.0 + exp(-x)); }
-        case 7u: { z = -x; }
-        case 8u: { z = abs(x); }
-        default: {}
-    }
+    let z = apply_unary(p[2], x);
     out[i] = f16(z);
 }
 
@@ -162,18 +117,12 @@ fn f16_reduce(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup
     let oi = group_index(group);
     if (oi >= p[0]) { return; }
     let count = p[4];
-    var value = select(bitcast<f32>(0x7f800000u), bitcast<f32>(0xff800000u), p[2] == 2u);
-    if (p[2] <= 1u) { value = 0.0; }
+    var value = reduce_identity(p[2]);
     var k = local.x;
     loop {
         if (k >= count) { break; }
         let x = f32(a[address_reduced_fast(oi, 8u, p[3], k, count, p[5] != 0u)]);
-        switch p[2] {
-            case 0u, 1u: { value += x; }
-            case 2u: { value = nan_max(value, x); }
-            case 3u: { value = nan_min(value, x); }
-            default: {}
-        }
+        value = reduce_combine(p[2], value, x);
         k += 256u;
     }
     reduce_shared[local.x] = value;
@@ -182,12 +131,7 @@ fn f16_reduce(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup
     loop {
         if (stride == 0u) { break; }
         if (local.x < stride) {
-            switch p[2] {
-                case 0u, 1u: { reduce_shared[local.x] += reduce_shared[local.x + stride]; }
-                case 2u: { reduce_shared[local.x] = nan_max(reduce_shared[local.x], reduce_shared[local.x + stride]); }
-                case 3u: { reduce_shared[local.x] = nan_min(reduce_shared[local.x], reduce_shared[local.x + stride]); }
-                default: {}
-            }
+            reduce_shared[local.x] = reduce_combine(p[2], reduce_shared[local.x], reduce_shared[local.x + stride]);
         }
         workgroupBarrier();
         stride /= 2u;

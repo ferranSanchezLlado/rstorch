@@ -1,0 +1,109 @@
+// Scalar F32 arithmetic shared by the F32 and F16 kernels: appended to both
+// modules, which differ only in how they load and store an element.
+
+const INFINITY_BITS: u32 = 0x7f800000u;
+const NAN_BITS: u32 = 0x7fc00000u;
+
+fn is_nan(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > INFINITY_BITS; }
+fn is_inf(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) == INFINITY_BITS; }
+fn nan_max(x: f32, y: f32) -> f32 { return select(max(x, y), bitcast<f32>(NAN_BITS), is_nan(x) || is_nan(y)); }
+fn nan_min(x: f32, y: f32) -> f32 { return select(min(x, y), bitcast<f32>(NAN_BITS), is_nan(x) || is_nan(y)); }
+fn pool_better(candidate: f32, current: f32) -> bool {
+    if (is_nan(candidate)) { return !is_nan(current); }
+    return !is_nan(current) && candidate > current;
+}
+fn pool_equal(x: f32, y: f32) -> bool {
+    return (is_nan(x) && is_nan(y)) || x == y;
+}
+
+fn erf(x: f32) -> f32 {
+    let z = abs(x);
+    if (z < 0.84375) {
+        // The fit below is only absolutely accurate, which near zero leaves no
+        // correct digits; this one (fdlibm's) is relatively accurate.
+        let s = x * x;
+        let r = 0.12837916613 + s * (-0.32504209876 + s * (-0.028481749818 + s * (-0.0057702702470 + s * -0.000023763017452)));
+        let q = 1.0 + s * (0.39791721106 + s * (0.065022252500 + s * (0.0050813062117 + s * (0.00013249473704 + s * -0.0000039602282413))));
+        return x + x * (r / q);
+    }
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return select(-1.0, 1.0, x >= 0.0) * (1.0 - poly * exp(-(z * z)));
+}
+
+// IEEE `pow`. WGSL's own is undefined for a negative base and says nothing
+// about zeros, infinities, or NaN.
+fn pow_ieee(x: f32, y: f32) -> f32 {
+    if (y == 0.0 || x == 1.0) { return 1.0; }
+    if (is_nan(x) || is_nan(y)) { return bitcast<f32>(NAN_BITS); }
+    let magnitude = abs(x);
+    let infinity = bitcast<f32>(INFINITY_BITS);
+    if (is_inf(y)) {
+        if (magnitude == 1.0) { return 1.0; }
+        return select(0.0, infinity, (magnitude > 1.0) == (y > 0.0));
+    }
+    // From 2^24 up every F32 is an even integer.
+    let whole = abs(y) >= 16777216.0 || floor(y) == y;
+    let odd = whole && abs(y) < 16777216.0 && (u32(abs(y)) & 1u) == 1u;
+    var result = 0.0;
+    if (magnitude == 0.0 || is_inf(x)) {
+        result = select(0.0, infinity, (magnitude == 0.0) == (y < 0.0));
+    } else if (x < 0.0 && !whole) {
+        return bitcast<f32>(NAN_BITS);
+    } else {
+        result = pow(magnitude, y);
+    }
+    let negative = odd && (bitcast<u32>(x) >> 31u) == 1u;
+    return bitcast<f32>(bitcast<u32>(result) | select(0u, 0x80000000u, negative));
+}
+
+fn apply_binary(op: u32, x: f32, y: f32) -> f32 {
+    switch op {
+        case 0u: { return x + y; }
+        case 1u: { return x - y; }
+        case 2u: { return x * y; }
+        case 3u: { return x / y; }
+        case 4u: { return nan_max(x, y); }
+        case 5u: { return nan_min(x, y); }
+        default: { return pow_ieee(x, y); }
+    }
+}
+
+fn apply_unary(op: u32, x: f32) -> f32 {
+    switch op {
+        case 0u: { return nan_max(x, 0.0); }
+        case 1u: { return 0.5 * x * (1.0 + erf(x * 0.7071067811865476)); }
+        case 2u: { return exp(x); }
+        case 3u: { return log(x); }
+        case 4u: { return sqrt(x); }
+        case 5u: { return select(tanh(x), sign(x), is_inf(x)); }
+        case 6u: { return 1.0 / (1.0 + exp(-x)); }
+        case 7u: { return -x; }
+        case 8u: { return abs(x); }
+        case 9u: { return select(select(0.0, 1.0, x > 0.0) - select(0.0, 1.0, x < 0.0), x, is_nan(x)); }
+        case 10u: { return 1.0 / x; }
+        case 11u: { return floor(x); }
+        case 12u: { return ceil(x); }
+        case 13u: { return round(x); }
+        default: { return erf(x); }
+    }
+}
+
+// Reductions, by code: 0 sum, 1 mean (divided by the caller), 2 max, 3 min,
+// 4 product.
+fn reduce_identity(op: u32) -> f32 {
+    switch op {
+        case 2u: { return bitcast<f32>(0xff800000u); }
+        case 3u: { return bitcast<f32>(INFINITY_BITS); }
+        case 4u: { return 1.0; }
+        default: { return 0.0; }
+    }
+}
+fn reduce_combine(op: u32, x: f32, y: f32) -> f32 {
+    switch op {
+        case 2u: { return nan_max(x, y); }
+        case 3u: { return nan_min(x, y); }
+        case 4u: { return x * y; }
+        default: { return x + y; }
+    }
+}

@@ -149,6 +149,73 @@ fn i64_arithmetic_and_conversions_are_exact() {
     });
 }
 
+/// The shader spells out the special cases WGSL leaves undefined, and `erf` is
+/// two fits whose seam and small arguments a few table rows would miss.
+#[test]
+fn pow_and_erf_match_the_cpu_over_their_domains() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let compare = |what: &str, inputs: &[f32], f: &dyn Fn(&Device) -> Result<crate::Tensor>| {
+        let want = f(&Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        let got = f(&Device::Wgpu(0)).unwrap().to_vec::<f32>().unwrap();
+        for ((x, want), got) in inputs.iter().zip(&want).zip(&got) {
+            // GPUs may flush results below the normal range.
+            let close = (want - got).abs() <= 2e-5 * want.abs() + f32::MIN_POSITIVE;
+            let same = want == got || (want.is_nan() && got.is_nan()) || close;
+            let sign = want.is_nan() || want.is_sign_negative() == got.is_sign_negative();
+            assert!(same && sign, "{what} at {x}: {got}, {want} on the CPU");
+        }
+    };
+    let bases = [
+        0.0f32,
+        1e-20,
+        0.3,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.7,
+        1e20,
+        f32::INFINITY,
+        f32::NAN,
+    ]
+    .map(|x| [x, -x])
+    .concat();
+    for exponent in [
+        0.0,
+        0.5,
+        1.0,
+        2.0,
+        3.0,
+        2.5,
+        1e9,
+        16_777_216.0,
+        f32::INFINITY,
+        f32::NAN,
+    ] {
+        for exponent in [exponent, -exponent] {
+            compare(&format!("pow {exponent}"), &bases, &|device| {
+                crate::Tensor::from_vec(bases.clone(), [bases.len()], device)?
+                    .pow(f64::from(exponent))
+            });
+        }
+    }
+    let arguments: Vec<f32> = (-120..=20)
+        .flat_map(|power| {
+            [
+                10f32.powf(power as f32 / 4.0),
+                -(10f32.powf(power as f32 / 4.0)),
+            ]
+        })
+        .chain([0.0, 0.84, 0.8437, 0.8438, 0.85, f32::INFINITY, f32::NAN])
+        .collect();
+    compare("erf", &arguments, &|device| {
+        crate::Tensor::from_vec(arguments.clone(), [arguments.len()], device)?.erf()
+    });
+    Ok(())
+}
+
 #[test]
 fn f16_is_native_or_loudly_unsupported() {
     if !adapter_available() {

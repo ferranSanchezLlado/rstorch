@@ -16,6 +16,8 @@ use crate::layout::Layout;
 use crate::storage::{CpuStorage, Storage};
 
 const SOURCE: &str = include_str!("kernels.wgsl");
+/// Appended to `SOURCE` and `F16_SOURCE`.
+const MATH_SOURCE: &str = include_str!("math.wgsl");
 const F16_SOURCE: &str = include_str!("f16_kernels.wgsl");
 const F16_MIXED_SOURCE: &str = include_str!("f16_mixed.wgsl");
 const F16_OUTPUT_SOURCE: &str = include_str!("f16_output.wgsl");
@@ -272,12 +274,13 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         trace: ::wgpu::Trace::Off,
     }))
     .map_err(|error| error.to_string())?;
-    let shader = device.create_shader_module(::wgpu::ShaderModuleDescriptor {
-        label: Some("rstorch kernels"),
-        source: ::wgpu::ShaderSource::Wgsl(SOURCE.into()),
-    });
+    let shader = shader_module(&device, "rstorch kernels", &[SOURCE, MATH_SOURCE].concat());
     let f16_shaders = shader_f16.then(|| F16Shaders {
-        pure: shader_module(&device, "rstorch f16 kernels", F16_SOURCE),
+        pure: shader_module(
+            &device,
+            "rstorch f16 kernels",
+            &[F16_SOURCE, MATH_SOURCE].concat(),
+        ),
         mixed: shader_module(&device, "rstorch f16 mixed kernels", F16_MIXED_SOURCE),
         output: shader_module(&device, "rstorch f16 output kernels", F16_OUTPUT_SOURCE),
         input: shader_module(&device, "rstorch f16 input kernels", F16_INPUT_SOURCE),
@@ -349,7 +352,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
 fn shader_module(
     device: &::wgpu::Device,
     label: &'static str,
-    source: &'static str,
+    source: &str,
 ) -> ::wgpu::ShaderModule {
     device.create_shader_module(::wgpu::ShaderModuleDescriptor {
         label: Some(label),
@@ -829,7 +832,7 @@ fn op_code_binary(op: BinaryOp) -> u32 {
         BinaryOp::Div => 3,
         BinaryOp::Maximum => 4,
         BinaryOp::Minimum => 5,
-        BinaryOp::Pow => unreachable!("guarded by the caller"),
+        BinaryOp::Pow => 6,
     }
 }
 fn op_code_unary(op: UnaryOp) -> u32 {
@@ -843,14 +846,12 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         UnaryOp::Sigmoid => 6,
         UnaryOp::Neg => 7,
         UnaryOp::Abs => 8,
-        UnaryOp::Sign
-        | UnaryOp::Recip
-        | UnaryOp::Floor
-        | UnaryOp::Ceil
-        | UnaryOp::Round
-        | UnaryOp::Erf => {
-            unreachable!("guarded by the caller")
-        }
+        UnaryOp::Sign => 9,
+        UnaryOp::Recip => 10,
+        UnaryOp::Floor => 11,
+        UnaryOp::Ceil => 12,
+        UnaryOp::Round => 13,
+        UnaryOp::Erf => 14,
     }
 }
 fn op_code_cmp(op: CmpOp) -> u32 {
@@ -1264,9 +1265,7 @@ impl BackendOps for WgpuBackend {
 
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         let dtype = self.numeric_dtype("binary", &[lhs, rhs])?;
-        // No WGSL kernel yet for `Pow` — a loud decline, not a silent CPU
-        // fallback.
-        if matches!(op, BinaryOp::Pow) {
+        if dtype == DType::I64 && op == BinaryOp::Pow {
             return Err(Error::unsupported("binary", lhs.device(), dtype));
         }
         let mut p = [0; 64];
@@ -1287,7 +1286,7 @@ impl BackendOps for WgpuBackend {
     }
     fn binary_scalar(&self, op: BinaryOp, x: View<'_>, scalar: f64) -> Result<Storage> {
         let dtype = self.numeric_dtype("binary_scalar", &[x])?;
-        if matches!(op, BinaryOp::Pow) {
+        if dtype == DType::I64 && op == BinaryOp::Pow {
             return Err(Error::unsupported("binary_scalar", x.device(), dtype));
         }
         let mut p = [0; 64];
@@ -1310,19 +1309,6 @@ impl BackendOps for WgpuBackend {
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
         let dtype = self.numeric_dtype("unary", &[x])?;
         if dtype == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs) {
-            return Err(Error::unsupported("unary", x.device(), dtype));
-        }
-        // No WGSL kernel yet for these — a loud decline, not a silent CPU
-        // fallback.
-        if matches!(
-            op,
-            UnaryOp::Sign
-                | UnaryOp::Recip
-                | UnaryOp::Floor
-                | UnaryOp::Ceil
-                | UnaryOp::Round
-                | UnaryOp::Erf
-        ) {
             return Err(Error::unsupported("unary", x.device(), dtype));
         }
         let mut p = [0; 64];
@@ -1424,16 +1410,9 @@ impl BackendOps for WgpuBackend {
             .filter(|(i, _)| *i != axis)
             .map(|(_, v)| v)
             .product();
-        // Ahead of the empty-axis short-circuit on purpose: a zero-length
-        // axis must still get the loud decline, not a zero-filled buffer —
-        // which is not even the product identity.
-        if matches!(op, ReduceOp::Prod) {
-            // No WGSL kernel yet for `Prod` — a loud decline, not a silent CPU
-            // fallback.
-            return Err(Error::unsupported("reduce", x.device(), dtype));
-        }
         if count == 0 {
-            return self.full(len, dtype, 0.0);
+            let identity = f64::from(u8::from(op == ReduceOp::Prod));
+            return self.full(len, dtype, identity);
         }
         let mut p = [0; 64];
         p[2] = match op {
@@ -1441,7 +1420,7 @@ impl BackendOps for WgpuBackend {
             ReduceOp::Mean => 1,
             ReduceOp::Max => 2,
             ReduceOp::Min => 3,
-            ReduceOp::Prod => unreachable!("guarded above"),
+            ReduceOp::Prod => 4,
         };
         p[3] = axis as u32;
         p[4] = u32_checked(count, "reduce")?;

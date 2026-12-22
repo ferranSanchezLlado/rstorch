@@ -11,6 +11,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   casts to and from F32 and Bool. `cross_entropy` gradients, `causal_mask`,
   `cumsum`, `one_hot`, and on-device accuracy now run there, so the README
   classifier and `DecoderTransformer` train on WGPU.
+- WGPU kernels for `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round`,
+  and `erf`. Sorting is still unsupported there.
 
 ### Changed
 

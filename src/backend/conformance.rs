@@ -594,6 +594,10 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     if outside_common_contract {
         return true;
     }
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    if matches!(device, Device::Wgpu(_)) {
+        return !wgpu_supports(device, case);
+    }
     // Tier two. Gated on the candidate being an accelerator: the CPU reference
     // implements every one of these, so the self-check must keep comparing
     // them for real and would go blind the moment this list covered it too.
@@ -628,44 +632,46 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
                 } | Call::Cast(DType::BF16 | DType::F64)
             );
     }
-    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-    if matches!(device, Device::Wgpu(_)) {
-        let f16 = crate::backend::wgpu::supports_f16(device);
-        let float_supported = |dtype| dtype == DType::F32 || (dtype == DType::F16 && f16);
-        let stored = |dtype| float_supported(dtype) || matches!(dtype, DType::I64 | DType::Bool);
-        let supported = match (&case.call, input_dtype) {
-            (Call::Full { dtype, .. }, _) => stored(*dtype),
-            (
-                Call::CopyStrided
-                | Call::CopyInto { .. }
-                | Call::IndexSelect(_)
-                | Call::Compare(_)
-                | Call::MaskedFill(_),
-                Some(dtype),
-            ) => stored(dtype),
-            (Call::Cast(to), Some(from)) => stored(from) && stored(*to),
-            (Call::WhereCond, _) => case.operands.get(1).is_some_and(|o| stored(o.host.dtype())),
-            // Bool arithmetic is outside the common contract, checked above.
-            (Call::Binary(_) | Call::BinaryScalar(..) | Call::Unary(_), Some(dtype)) => {
-                stored(dtype)
-            }
-            (Call::Fused(FusedOp::Softmax, scalars), Some(dtype)) => {
-                scalars.is_empty() && float_supported(dtype)
-            }
-            (Call::Fused(FusedOp::LayerNorm, scalars), Some(dtype)) => {
-                scalars.len() == 1 && case.operands.len() == 3 && float_supported(dtype)
-            }
-            // `Fused(..)` must stay ahead of the `Some`/`None` catch-alls: any
-            // other fused op is unsupported regardless of dtype, which the
-            // catch-alls' `float_supported` would get wrong if reordered.
-            #[allow(clippy::match_same_arms)]
-            (Call::Fused(..), _) => false,
-            (_, Some(dtype)) => float_supported(dtype),
-            (_, None) => false,
-        };
-        return !supported;
-    }
     false
+}
+
+/// WGPU's capability declaration. It answers for the ops in
+/// [`has_no_accelerator_kernel`] too: the sort is the only one it lacks.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+fn wgpu_supports(device: Device, case: &Case) -> bool {
+    let input_dtype = case.operands.first().map(|operand| operand.host.dtype());
+    let f16 = crate::backend::wgpu::supports_f16(device);
+    let float_supported = |dtype| dtype == DType::F32 || (dtype == DType::F16 && f16);
+    let stored = |dtype| float_supported(dtype) || matches!(dtype, DType::I64 | DType::Bool);
+    match (&case.call, input_dtype) {
+        (Call::ArgSort { .. }, _) => false,
+        (Call::Full { dtype, .. }, _) => stored(*dtype),
+        (
+            Call::CopyStrided
+            | Call::CopyInto { .. }
+            | Call::IndexSelect(_)
+            | Call::Compare(_)
+            | Call::MaskedFill(_),
+            Some(dtype),
+        ) => stored(dtype),
+        (Call::Cast(to), Some(from)) => stored(from) && stored(*to),
+        (Call::WhereCond, _) => case.operands.get(1).is_some_and(|o| stored(o.host.dtype())),
+        // Bool arithmetic is outside the common contract, checked above.
+        (Call::Binary(_) | Call::BinaryScalar(..) | Call::Unary(_), Some(dtype)) => stored(dtype),
+        (Call::Fused(FusedOp::Softmax, scalars), Some(dtype)) => {
+            scalars.is_empty() && float_supported(dtype)
+        }
+        (Call::Fused(FusedOp::LayerNorm, scalars), Some(dtype)) => {
+            scalars.len() == 1 && case.operands.len() == 3 && float_supported(dtype)
+        }
+        // `Fused(..)` must stay ahead of the `Some`/`None` catch-alls: any
+        // other fused op is unsupported regardless of dtype, which the
+        // catch-alls' `float_supported` would get wrong if reordered.
+        #[allow(clippy::match_same_arms)]
+        (Call::Fused(..), _) => false,
+        (_, Some(dtype)) => float_supported(dtype),
+        (_, None) => false,
+    }
 }
 
 /// Run the suite against the backend registered for `device`.
