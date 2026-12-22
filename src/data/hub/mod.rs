@@ -1,5 +1,5 @@
 //! Dataset hub: download, caching, checksum verification, and parsing for
-//! the bundled datasets (MNIST, `TinyShakespeare`), plus files from any
+//! the bundled datasets (MNIST, CIFAR-10, `TinyShakespeare`), plus files from any
 //! Hugging Face Hub repository (`HfRepo`, with the `hub` feature).
 //!
 //! This is the **raw** layer: it produces plain `Vec`s and small metadata
@@ -30,6 +30,7 @@ use crate::error::{Error, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+pub mod cifar10;
 #[cfg(feature = "hub")]
 pub mod hf;
 pub mod mnist;
@@ -38,12 +39,14 @@ mod sha256;
 pub mod tiny_shakespeare;
 pub mod tiny_shakespeare_dataset;
 
+pub use cifar10::{CIFAR10_CLASSES, Cifar10, Cifar10Split};
 #[cfg(feature = "hub")]
 pub use hf::HfRepo;
 pub use mnist::{Mnist, MnistSplit, RawImages};
 pub use tiny_shakespeare::{TINY_SHAKESPEARE, TinyShakespeare};
 
 // The `Dataset` wrappers over the raw layer above.
+pub use cifar10::Cifar10Dataset;
 pub use mnist_dataset::{MnistDataset, MnistLayout};
 pub use tiny_shakespeare_dataset::TinyShakespeareDataset;
 

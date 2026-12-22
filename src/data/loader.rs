@@ -226,6 +226,7 @@ impl<D: Dataset> DataLoader<D> {
             order.truncate(order.len() / self.batch_size * self.batch_size);
         }
         Plan {
+            epoch,
             order,
             batch_size: self.batch_size,
         }
@@ -245,6 +246,7 @@ impl<D: Dataset> DataLoader<D> {
 /// One epoch's visiting order, cut into batches numbered from zero.
 #[derive(Debug)]
 pub(super) struct Plan {
+    pub(super) epoch: u64,
     order: Vec<usize>,
     batch_size: usize,
 }
@@ -287,7 +289,7 @@ impl<D: Dataset> Iterator for Batches<'_, D> {
         }
         let indices = self.plan.indices(self.next);
         self.next += 1;
-        Some(self.dataset.batch(indices))
+        Some(self.dataset.batch_for_epoch(self.plan.epoch, indices))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

@@ -23,6 +23,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   visits, with sequential, shuffled, subset, and weighted samplers built in.
 - `data::pad_sequences` stacks sequences of different lengths and returns the
   padding mask that attention layers take.
+- `data::transforms` wraps any dataset with per-item transforms: `RandomCrop`,
+  `RandomHorizontalFlip`, `Normalize`, or a closure. Their randomness depends
+  only on the seed, the epoch, and the item, never on batching or threads.
+  `Dataset::batch_for_epoch` is the provided method that carries the epoch.
+- `data::hub::Cifar10Dataset`, `data::CsvDataset` for numeric tables, and
+  `data::TextLineDataset`.
 
 ### Changed
 

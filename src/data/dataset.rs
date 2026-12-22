@@ -94,6 +94,24 @@ pub trait Dataset {
     /// [`Error::IndexOutOfBounds`] for a position at or past
     /// [`len`](Dataset::len) and [`Error::InvalidArg`] for an empty slice.
     fn batch(&self, indices: &[usize]) -> Result<Self::Batch>;
+
+    /// The batch at `indices` as epoch `epoch` sees it. This is what the
+    /// loader calls.
+    ///
+    /// The default ignores the epoch. Override it for a dataset that varies
+    /// from one epoch to the next, such as one with
+    /// [random augmentation](crate::data::transforms), and derive the variation
+    /// from the arguments so that `batch_for_epoch` stays as pure as
+    /// [`batch`](Dataset::batch). A dataset that wraps another should pass the
+    /// epoch on.
+    ///
+    /// # Errors
+    ///
+    /// As [`batch`](Dataset::batch).
+    fn batch_for_epoch(&self, epoch: u64, indices: &[usize]) -> Result<Self::Batch> {
+        let _ = epoch;
+        self.batch(indices)
+    }
 }
 
 /// A borrowed dataset is a dataset, so one split can back several loaders
@@ -109,6 +127,10 @@ impl<D: Dataset + ?Sized> Dataset for &D {
     fn batch(&self, indices: &[usize]) -> Result<Self::Batch> {
         (**self).batch(indices)
     }
+
+    fn batch_for_epoch(&self, epoch: u64, indices: &[usize]) -> Result<Self::Batch> {
+        (**self).batch_for_epoch(epoch, indices)
+    }
 }
 
 /// A shared dataset is a dataset, for loaders that outlive the scope that made
@@ -122,6 +144,10 @@ impl<D: Dataset + ?Sized> Dataset for std::sync::Arc<D> {
 
     fn batch(&self, indices: &[usize]) -> Result<Self::Batch> {
         (**self).batch(indices)
+    }
+
+    fn batch_for_epoch(&self, epoch: u64, indices: &[usize]) -> Result<Self::Batch> {
+        (**self).batch_for_epoch(epoch, indices)
     }
 }
 
@@ -223,10 +249,9 @@ impl VecDataset {
     /// dataset is cheaper than a transform that recomputes it every epoch.
     ///
     /// The closure is `Fn`, not `FnMut`: batching is pure and shareable across
-    /// threads. A *stochastic* transform therefore has to carry its own
-    /// synchronized [`Rng`](crate::Rng) (a `Mutex<Rng>` capture), which is the
-    /// honest cost of randomness in a `&self` method — the alternative is to
-    /// implement [`Dataset`] yourself and own the stream.
+    /// threads. For a *random* transform wrap the dataset in
+    /// [`Transformed`](crate::data::transforms::Transformed) instead, which
+    /// hands each item its own reproducible [`Rng`](crate::Rng).
     ///
     /// Calling it twice replaces the previous transform.
     ///

@@ -27,14 +27,20 @@
 
 pub mod hub;
 
+pub mod transforms;
+
 mod collate;
+mod csv;
 mod dataset;
 mod loader;
 mod prefetch;
 mod sampler;
+mod text_lines;
 
 pub use collate::pad_sequences;
+pub use csv::CsvDataset;
 pub use dataset::{Dataset, TensorDataset, VecDataset};
 pub use loader::{Batches, DataLoader};
 pub use prefetch::{PrefetchBatches, PrefetchLoader};
 pub use sampler::{Sampler, SequentialSampler, ShuffledSampler, SubsetSampler, WeightedSampler};
+pub use text_lines::TextLineDataset;

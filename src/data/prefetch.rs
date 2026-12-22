@@ -184,17 +184,17 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
         };
         // A panic must become an item: a worker that vanished instead would
         // leave the consumer waiting for its batch forever.
-        let batch = catch_unwind(AssertUnwindSafe(|| dataset.batch(plan.indices(number))))
-            .unwrap_or_else(|payload| {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("no message");
-                Err(Error::data(format!(
-                    "the dataset panicked while building batch {number}: {message}"
-                )))
-            });
+        let build = || dataset.batch_for_epoch(plan.epoch, plan.indices(number));
+        let batch = catch_unwind(AssertUnwindSafe(build)).unwrap_or_else(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            Err(Error::data(format!(
+                "the dataset panicked while building batch {number}: {message}"
+            )))
+        });
         shared.lock().ready.insert(number, batch);
         shared.finished.notify_one();
     }
@@ -328,19 +328,22 @@ mod tests {
         }
     }
 
+    /// On the GPU too, where there is one: the workers then share its queue.
     #[test]
     fn tensor_batches_are_identical_to_the_serial_ones() {
-        let x: Vec<f32> = (0..40).map(|v| v as f32).collect();
-        let x = Tensor::from_vec(x, [20, 2], &Device::Cpu).unwrap();
-        let y = Tensor::from_vec((0..20i64).collect(), [20], &Device::Cpu).unwrap();
-        let loader = DataLoader::new(TensorDataset::new(x, y).unwrap(), 3)
-            .shuffle(1)
-            .prefetch(3, 4);
-        assert_eq!(loader.batches().len(), loader.loader().num_batches());
-        for (ahead, serial) in loader.batches().zip(loader.loader().batches()) {
-            let ((ax, ay), (sx, sy)) = (ahead.unwrap(), serial.unwrap());
-            assert_eq!(ax.to_vec::<f32>().unwrap(), sx.to_vec::<f32>().unwrap());
-            assert_eq!(ay.to_vec::<i64>().unwrap(), sy.to_vec::<i64>().unwrap());
+        for device in [Device::Cpu, Device::best_available()] {
+            let x: Vec<f32> = (0..400).map(|v| v as f32).collect();
+            let x = Tensor::from_vec(x, [200, 2], &device).unwrap();
+            let y = Tensor::from_vec((0..200i64).collect(), [200], &device).unwrap();
+            let loader = DataLoader::new(TensorDataset::new(x, y).unwrap(), 3)
+                .shuffle(1)
+                .prefetch(4, 8);
+            assert_eq!(loader.batches().len(), loader.loader().num_batches());
+            for (ahead, serial) in loader.batches().zip(loader.loader().batches()) {
+                let ((ax, ay), (sx, sy)) = (ahead.unwrap(), serial.unwrap());
+                assert_eq!(ax.to_vec::<f32>().unwrap(), sx.to_vec::<f32>().unwrap());
+                assert_eq!(ay.to_vec::<i64>().unwrap(), sy.to_vec::<i64>().unwrap());
+            }
         }
     }
 

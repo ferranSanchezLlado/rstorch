@@ -251,7 +251,7 @@ fn shuffled(mut positions: Vec<usize>, seed: u64, epoch: u64) -> Vec<usize> {
 /// The golden-ratio multiple decorrelates neighboring epochs before
 /// [`Rng::seed`] diffuses the result through splitmix64, so epoch 0 and epoch
 /// 1 are unrelated streams rather than one stream a step apart.
-fn epoch_seed(seed: u64, epoch: u64) -> u64 {
+pub(super) fn epoch_seed(seed: u64, epoch: u64) -> u64 {
     seed ^ epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
