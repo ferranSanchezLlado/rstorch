@@ -271,6 +271,40 @@ fn long_f32_sums_do_not_drift() {
     );
 }
 
+/// One total from the first element to the last: rounding or overflowing
+/// between the axes would show in every one of these.
+#[test]
+fn whole_tensor_sums_round_once() {
+    let max = f32::MAX;
+    for (data, sum, mean) in [
+        ([16_777_216.0, 1.0, -16_777_216.0, 0.0], 1.0, 0.25),
+        ([max, max, -max, -max], 0.0, 0.0),
+        ([max, max, max, max], f64::INFINITY, f64::from(max)),
+    ] {
+        let x = t(&data, [2, 2]);
+        for x in [
+            x.clone(),
+            x.transpose(0, 1).unwrap(),
+            x.narrow(0, 0, 2).unwrap(),
+        ] {
+            assert_eq!(x.sum_all().unwrap().item().unwrap(), sum, "{data:?}");
+            assert_eq!(x.mean_all().unwrap().item().unwrap(), mean, "{data:?}");
+            assert_eq!(x.sum_to(&[1, 1]).unwrap().item().unwrap(), sum);
+        }
+    }
+
+    let x = t(&[1.0; 6], [2, 3]).transpose(0, 1).unwrap();
+    assert_eq!(grad(&x, Tensor::sum_all), vec![1.0; 6]);
+    assert_eq!(grad(&x, Tensor::mean_all), vec![1.0 / 6.0; 6]);
+    let scalar = t(&[4.0], ());
+    assert_eq!(grad(&scalar, Tensor::mean_all), vec![1.0]);
+
+    // A result too large to exist is an error, not a panic.
+    let x = Tensor::zeros([1usize << 32, 0, 1 << 32], DType::F32, &CPU).unwrap();
+    assert!(x.sum(1).is_err());
+    assert_eq!(x.sum_all().unwrap().item().unwrap(), 0.0);
+}
+
 #[test]
 fn norm_is_the_p_norm_and_refuses_a_degenerate_p() {
     let x = t(&[3.0, 4.0], [2]);

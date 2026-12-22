@@ -530,6 +530,8 @@ fn apply_unary_tile<E: FusedElement>(values: &mut [E], kind: UnaryOp) {
         UnaryOp::Ceil => apply_unary_const!(UnaryOp::Ceil),
         UnaryOp::Round => apply_unary_const!(UnaryOp::Round),
         UnaryOp::Erf => apply_unary_const!(UnaryOp::Erf),
+        UnaryOp::Softplus => apply_unary_const!(UnaryOp::Softplus),
+        UnaryOp::Expm1 => apply_unary_const!(UnaryOp::Expm1),
     }
 }
 

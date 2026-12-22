@@ -277,7 +277,8 @@ macro_rules! dispatch_binary_op {
 macro_rules! dispatch_unary_op {
     ($op:expr, $konst:ident => $body:block) => {
         dispatch_op_const!(UnaryOp, $op, $konst => $body,
-            [Relu, Gelu, Exp, Ln, Sqrt, Tanh, Sigmoid, Neg, Abs, Sign, Recip, Floor, Ceil, Round, Erf])
+            [Relu, Gelu, Exp, Ln, Sqrt, Tanh, Sigmoid, Neg, Abs, Sign, Recip, Floor, Ceil, Round, Erf,
+             Softplus, Expm1])
     };
 }
 
@@ -664,6 +665,8 @@ fn unary_op_name(op: UnaryOp) -> &'static str {
         UnaryOp::Ceil => "ceil",
         UnaryOp::Round => "round",
         UnaryOp::Erf => "erf",
+        UnaryOp::Softplus => "softplus",
+        UnaryOp::Expm1 => "expm1",
     }
 }
 
@@ -691,7 +694,16 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
         UnaryOp::Ln => x.ln(),
         UnaryOp::Sqrt => x.sqrt(),
         UnaryOp::Tanh => x.tanh(),
-        UnaryOp::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+        // Each sign uses the exponential that cannot overflow: `exp(710)` is
+        // infinite, but `sigmoid(-710)` is not zero.
+        UnaryOp::Sigmoid => {
+            if x < 0.0 {
+                let e = x.exp();
+                e / (1.0 + e)
+            } else {
+                1.0 / (1.0 + (-x).exp())
+            }
+        }
         UnaryOp::Neg => -x,
         UnaryOp::Abs => x.abs(),
         // -1/0/+1, NaN preserved — the same three-way split as `NumAcc`'s
@@ -716,6 +728,8 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
         // `f64::round`.
         UnaryOp::Round => x.round_ties_even(),
         UnaryOp::Erf => erf(x),
+        UnaryOp::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
+        UnaryOp::Expm1 => x.exp_m1(),
     }
 }
 

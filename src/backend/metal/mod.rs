@@ -824,7 +824,9 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         | UnaryOp::Floor
         | UnaryOp::Ceil
         | UnaryOp::Round
-        | UnaryOp::Erf => {
+        | UnaryOp::Erf
+        | UnaryOp::Softplus
+        | UnaryOp::Expm1 => {
             unreachable!("guarded by the caller")
         }
     }
@@ -1883,6 +1885,7 @@ impl BackendOps for MetalBackend {
             || matches!(
                 op,
                 UnaryOp::Sign | UnaryOp::Recip | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round | UnaryOp::Erf
+                    | UnaryOp::Softplus | UnaryOp::Expm1
             )
         {
             return Err(unsupported("unary", x));

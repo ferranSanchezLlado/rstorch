@@ -174,6 +174,10 @@ pub(crate) enum UnaryOp {
     /// Error function `erf(x)`: the primitive [`Gelu`](UnaryOp::Gelu) is
     /// built from, exposed on its own.
     Erf,
+    /// `ln(1 + exp(x))`, accurate in both tails.
+    Softplus,
+    /// `exp(x) - 1`, accurate near zero.
+    Expm1,
 }
 
 /// Element-wise comparisons; every variant produces a [`Bool`](DType::Bool)

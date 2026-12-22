@@ -410,33 +410,88 @@ fn norm_is_the_value_clip_norm_measures_against_its_budget() {
     assert!((g.norm().unwrap() - 1.0).abs() < 1e-6);
 }
 
-/// The squares of these gradients overflow or underflow `f32`; the norms do
-/// not, so they are measured and clipped like any other.
+/// The squares of these gradients leave the `f32` range, and in some the
+/// largest element's reciprocal or the clip factor does too. The norms do not,
+/// so each is measured and clipped like any other.
 #[test]
-fn norm_survives_squares_outside_the_f32_range() {
-    for scale in [1e20, 1e30, 1e-25] {
-        let (xt, g) = grads_of(&t(&[1.0, 1.0, 1.0, 1.0], [4]), scale);
-        let norm = g.norm().unwrap();
-        assert!((norm / (2.0 * scale) - 1.0).abs() < 1e-6, "{norm}");
-
-        let g = g.clip_norm(scale).unwrap();
-        for got in v(&g.wrt_input(&xt).unwrap()) {
-            assert!((f64::from(got) / (0.5 * scale) - 1.0).abs() < 1e-6);
+fn norm_and_clip_survive_extreme_gradients() {
+    let near = |got: f64, want: f64| (got - want).abs() <= 1e-5 * want.abs() + 1e-36;
+    for device in crate::backend::test_devices() {
+        for (values, budget) in [
+            (vec![1e20f32; 4], 1.0),
+            (vec![1e-25; 4], 1e-26),
+            (vec![8.6e37, 1.0], 1.0),
+            (vec![3e38, 3e38], 1.0),
+            (vec![1e38], 1.0),
+            (vec![8e37; 16], 1.0),
+            (vec![1e30], 1e-20),
+        ] {
+            let what = format!("{values:?} on {device}");
+            let want = values.iter().map(|&g| f64::from(g).powi(2)).sum::<f64>();
+            let want = want.sqrt();
+            let n = values.len();
+            let x = Tensor::ones([n], DType::F32, &device).unwrap();
+            let x = x.traced().unwrap();
+            let g = Tensor::from_vec(values.clone(), [n], &device).unwrap();
+            let grads = x.mul(&g).unwrap().sum_all().unwrap().backward().unwrap();
+            let norm = grads.norm().unwrap();
+            assert!(near(norm / want, 1.0), "{what}: norm {norm}, want {want}");
+            let clipped = grads.clip_norm(budget).unwrap();
+            for (got, g) in v(&clipped.wrt_input(&x).unwrap()).into_iter().zip(&values) {
+                let want = f64::from(*g) / want * budget;
+                assert!(near(f64::from(got), want), "{what}: {got} vs {want}");
+            }
         }
-    }
 
-    // A genuinely non-finite gradient is still refused, and zero is zero.
-    let (_, g) = grads_of(&t(&[1.0, 1.0], [2]), f64::INFINITY);
-    assert!(g.norm().unwrap().is_infinite());
-    assert!(matches!(
-        g.clip_norm(1.0),
-        Err(Error::InvalidArg {
-            op: "clip_norm",
-            ..
-        })
-    ));
-    let (_, g) = grads_of(&t(&[1.0, 1.0], [2]), 0.0);
-    assert_eq!(g.norm().unwrap(), 0.0);
+        // An infinite gradient is still refused, and zero is zero.
+        let x = Tensor::ones([2], DType::F32, &device).unwrap();
+        let (_, g) = grads_of(&x, f64::INFINITY);
+        assert!(g.norm().unwrap().is_infinite(), "{device}");
+        assert!(matches!(
+            g.clip_norm(1.0),
+            Err(Error::InvalidArg {
+                op: "clip_norm",
+                ..
+            })
+        ));
+        let (_, g) = grads_of(&x, 0.0);
+        assert_eq!(g.norm().unwrap(), 0.0, "{device}");
+    }
+}
+
+/// Each dtype is measured on its own scale: neither the zero `F32` gradient nor
+/// the range of `F32` limits what the `F64` one may hold.
+#[test]
+fn norm_and_clip_of_mixed_dtypes() {
+    for (narrow, wide, budget) in [
+        (0.0, 1e-60, 1e-61),
+        (0.0, 1e-100, 1.0),
+        (3e38, 1e300, 1.0),
+        (1e-30, 1e300, 1e-20),
+        (3e38, 1e-300, 1.0),
+    ] {
+        let a = t(&[1.0], [1]).traced().unwrap();
+        let b = Tensor::ones([1], DType::F64, &CPU).unwrap();
+        let b = b.traced().unwrap();
+        let left = a.mul_scalar(narrow).unwrap().to_dtype(DType::F64).unwrap();
+        let out = left.add(&b.mul_scalar(wide).unwrap()).unwrap();
+        let grads = out.backward().unwrap();
+        let want = narrow.hypot(wide);
+        let norm = grads.norm().unwrap();
+        assert!((norm / want - 1.0).abs() < 1e-6, "{norm} vs {want}");
+
+        let grads = grads.clip_norm(budget).unwrap();
+        let factor = budget.min(want);
+        let got = grads.wrt_input(&b).unwrap().item().unwrap();
+        let want_b = wide / want * factor;
+        assert!((got - want_b).abs() <= 1e-6 * want_b, "{got} vs {want_b}");
+        let got = grads.wrt_input(&a).unwrap().item().unwrap();
+        let want_a = narrow / want * factor;
+        assert!(
+            (got - want_a).abs() <= 1e-6 * want_a + 1e-44,
+            "{got} vs {want_a}"
+        );
+    }
 }
 
 #[test]

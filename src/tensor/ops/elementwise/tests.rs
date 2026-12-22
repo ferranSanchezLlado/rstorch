@@ -2,6 +2,7 @@
 //! and gradients.
 
 use super::*;
+use crate::backend::test_devices;
 use crate::device::Device;
 use crate::error::Error;
 use crate::shape::Shape;
@@ -86,9 +87,9 @@ fn scalar_variants() {
     assert_eq!(v(&a.sub_scalar(1.0).unwrap()), vec![0.0, 1.0, 3.0]);
     assert_eq!(v(&a.mul_scalar(2.5).unwrap()), vec![2.5, 5.0, 10.0]);
     assert_eq!(v(&a.div_scalar(2.0).unwrap()), vec![0.5, 1.0, 2.0]);
-    // The scalar takes the tensor's dtype.
+    // The scalar is narrowed to the tensor's dtype.
     let i = Tensor::from_vec(vec![1i64, 2, 3], [3], &CPU).unwrap();
-    let out = i.add_scalar(2.0).unwrap();
+    let out = i.add_scalar(2.9).unwrap();
     assert_eq!(out.dtype(), DType::I64);
     assert_eq!(out.to_vec::<i64>().unwrap(), vec![3, 4, 5]);
 }
@@ -755,15 +756,44 @@ fn softplus_and_elu_keep_small_values(device: Device) {
 }
 
 #[test]
-fn softplus_and_elu_keep_small_values_on_cpu() {
-    softplus_and_elu_keep_small_values(CPU);
+fn softplus_and_elu_keep_small_values_everywhere() {
+    for device in test_devices() {
+        softplus_and_elu_keep_small_values(device);
+    }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+/// The slope alone may underflow where the slope times the cotangent does not.
 #[test]
-fn softplus_and_elu_keep_small_values_on_metal() {
-    if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_none() {
-        softplus_and_elu_keep_small_values(Device::Metal(0));
+fn softplus_and_elu_backpropagate_tiny_slopes() {
+    let grad = |x: &Tensor, upstream: f64, f: &dyn Fn(&Tensor) -> Result<Tensor>| {
+        let x = x.traced().unwrap();
+        let out = f(&x).unwrap().mul_scalar(upstream).unwrap();
+        let grads = out.backward().unwrap();
+        grads.wrt_input(&x).unwrap().item().unwrap()
+    };
+    let x = Tensor::from_vec(vec![-710.0f64], [1], &CPU).unwrap();
+    let want = (-710.0 + 1e308f64.ln()).exp();
+    let got = grad(&x, 1e308, &Tensor::softplus);
+    assert!((got / want - 1.0).abs() < 1e-9, "{got} vs {want}");
+
+    for device in test_devices() {
+        for dtype in [DType::F16, DType::BF16] {
+            let x = t(&[-16.5], [1]).to_dtype(dtype).unwrap();
+            let Ok(x) = x.to_device(&device) else {
+                continue; // The device does not store this dtype.
+            };
+            let want = (-16.5f64).exp() * 4096.0;
+            let got = grad(&x, 4096.0, &Tensor::softplus);
+            assert!(
+                (got - want).abs() < 2e-6,
+                "softplus {dtype} {device}: {got}"
+            );
+            let got = grad(&x, 4096.0, &|x| x.elu(0.25));
+            assert!(
+                (got - want / 4.0).abs() < 5e-7,
+                "elu {dtype} {device}: {got}"
+            );
+        }
     }
 }
 
@@ -819,14 +849,57 @@ fn cumsum_everywhere(device: Device) {
 
 #[test]
 fn cumsum_scans_every_axis() {
-    cumsum_everywhere(CPU);
+    for device in test_devices() {
+        cumsum_everywhere(device);
+    }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+/// The running total may pass through values the dtype cannot hold; only the
+/// totals themselves are rounded to it.
 #[test]
-fn cumsum_scans_every_axis_on_metal() {
-    if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_none() {
-        cumsum_everywhere(Device::Metal(0));
+fn reduced_cumsum_rounds_each_total_once() {
+    for device in test_devices() {
+        for dtype in [DType::F16, DType::BF16] {
+            let on = |data: &[f32]| {
+                let x = t(data, [data.len()]).to_dtype(dtype).unwrap();
+                x.to_device(&device)
+            };
+            let Ok(x) = on(&[4e4, 4e4, -4e4, -4e4, 1.0]) else {
+                continue; // The device does not store this dtype.
+            };
+            let host = |x: &Tensor| {
+                let x = x.to_device(&CPU).unwrap();
+                x.to_dtype(DType::F64).unwrap().to_vec::<f64>().unwrap()
+            };
+            let top = host(&x)[0];
+            let twice = if dtype == DType::F16 {
+                f64::INFINITY
+            } else {
+                2.0 * top
+            };
+            let got = host(&x.cumsum(0).unwrap());
+            assert_eq!(got, vec![top, twice, top, 0.0, 1.0], "{dtype} {device}");
+
+            let x = on(&[1.0; 4]).unwrap().traced().unwrap();
+            let w = on(&[-4e4, 4e4, 4e4, 1.0]).unwrap();
+            let out = x.cumsum(0).unwrap().mul(&w).unwrap();
+            let grads = out.sum_all().unwrap().backward().unwrap();
+            let got = host(&grads.wrt_input(&x).unwrap());
+            // 1, 4e4 + 1, 8e4 + 1 and 4e4 + 1, each rounded once.
+            assert_eq!(got, vec![top, twice, top, 1.0], "{dtype} {device}");
+        }
+    }
+}
+
+#[test]
+fn cumsum_of_an_empty_tensor_visits_nothing() {
+    for (dims, axis) in [
+        ([1usize << 32, 0, 1 << 32].as_slice(), 1),
+        (&[1_000_000_000_000, 0], 1),
+        (&[1_000_000_000_000, 0], 0),
+    ] {
+        let x = Tensor::zeros(dims, DType::F32, &CPU).unwrap();
+        assert_eq!(x.cumsum(axis).unwrap().dims(), dims);
     }
 }
 
@@ -867,28 +940,77 @@ fn grad_at_zero_of_pow_zero_and_sqrt() {
 // ------------------------------------------------------------------
 
 #[test]
-fn integer_tensors_reject_scalars_they_cannot_represent() {
+fn integer_scalar_arithmetic_truncates_fractions_and_rejects_the_rest() {
     let x = Tensor::from_vec(vec![2i64, 4, 6], [3], &CPU).unwrap();
-    let mask = x.eq(&x).unwrap();
-    let rejects = |op: &str, result: Result<Tensor>| match result {
-        Err(Error::InvalidArg { op: got, .. }) => assert_eq!(got, op),
-        other => panic!("{op} should be an InvalidArg, got {other:?}"),
-    };
-    for bad in [0.5, f64::NAN, f64::INFINITY, 1e300, -(2f64.powi(64))] {
-        rejects("add_scalar", x.add_scalar(bad));
-        rejects("sub_scalar", x.sub_scalar(bad));
-        rejects("mul_scalar", x.mul_scalar(bad));
-        rejects("div_scalar", x.div_scalar(bad));
-        rejects("masked_fill", x.masked_fill(&mask, bad));
-    }
-    rejects("clamp", x.clamp(2.5, 5.0));
-    rejects("clamp", x.clamp(2.0, 5.5));
+    let i = |t: &Tensor| t.to_vec::<i64>().unwrap();
+    assert_eq!(i(&x.sub_scalar(-1.9).unwrap()), vec![3, 5, 7]);
+    assert_eq!(i(&x.div_scalar(2.9).unwrap()), vec![1, 2, 3]);
+    // The operators and `leaky_relu` share the rule, so none of them panics
+    // over a finite fraction.
+    assert_eq!(i(&(&x * 0.5)), vec![0, 0, 0]);
+    assert_eq!(i(&(2.9 - &x)), vec![0, -2, -4]);
+    assert_eq!(i(&(9.9 / &x)), vec![4, 2, 1]);
+    let signed = x.neg().unwrap();
+    assert_eq!(i(&signed.leaky_relu(0.5).unwrap()), vec![0, 0, 0]);
+    assert_eq!(i(&signed.leaky_relu(2.5).unwrap()), vec![-4, -8, -12]);
 
-    let i = |t: Result<Tensor>| t.unwrap().to_vec::<i64>().unwrap();
-    assert_eq!(i(x.mul_scalar(-3.0)), vec![-6, -12, -18]);
-    assert_eq!(i(x.div_scalar(2.0)), vec![1, 2, 3]);
-    // An out-of-range bound saturates to the dtype's own limit, which is the
-    // same clamp, so the one-sided spelling keeps working on integers.
-    assert_eq!(i(x.clamp(3.0, f64::INFINITY)), vec![3, 4, 6]);
-    assert_eq!(i(x.clamp(-1e300, 5.0)), vec![2, 4, 5]);
+    // `NaN as i64` is 0 and an infinity saturates: neither is the scalar the
+    // caller wrote.
+    let nan = f64::NAN;
+    for bad in [nan, f64::INFINITY, f64::NEG_INFINITY, 2f64.powi(63), -1e300] {
+        for (op, result) in [
+            ("add_scalar", x.add_scalar(bad)),
+            ("sub_scalar", x.sub_scalar(bad)),
+            ("mul_scalar", x.mul_scalar(bad)),
+            ("div_scalar", x.div_scalar(bad)),
+        ] {
+            assert!(
+                matches!(&result, Err(Error::InvalidArg { op: got, .. }) if *got == op),
+                "{op}({bad}): {result:?}"
+            );
+        }
+    }
+    let lowest = Tensor::zeros([1], DType::I64, &CPU).unwrap();
+    let lowest = lowest.add_scalar(-(2f64.powi(63))).unwrap();
+    assert_eq!(i(&lowest), vec![i64::MIN]);
+}
+
+#[test]
+fn integer_masked_fill_narrows_its_value() {
+    let x = Tensor::from_vec(vec![2i64, 4], [2], &CPU).unwrap();
+    let mask = Tensor::from_vec(vec![true, false], [2], &CPU).unwrap();
+    for (value, stored) in [
+        (2.9, 2),
+        (-2.9, -2),
+        (f64::INFINITY, i64::MAX),
+        (f64::NEG_INFINITY, i64::MIN),
+    ] {
+        let out = x.masked_fill(&mask, value).unwrap();
+        assert_eq!(out.to_vec::<i64>().unwrap(), vec![stored, 4], "{value}");
+    }
+    assert!(matches!(
+        x.masked_fill(&mask, f64::NAN),
+        Err(Error::InvalidArg {
+            op: "masked_fill",
+            ..
+        })
+    ));
+}
+
+/// Truncating a bound can move it outwards: `clamp(2.5, 5.0)` returned `2`.
+#[test]
+fn integer_clamp_rounds_its_bounds_inwards() {
+    let x = Tensor::from_vec(vec![-9i64, -3, 0, 2, 4, 9], [6], &CPU).unwrap();
+    let clamp = |min, max| x.clamp(min, max).unwrap().to_vec::<i64>().unwrap();
+    assert_eq!(clamp(2.5, 5.0), vec![3, 3, 3, 3, 4, 5]);
+    assert_eq!(clamp(0.0, 5.5), vec![0, 0, 0, 2, 4, 5]);
+    assert_eq!(clamp(-5.5, -2.5), vec![-5, -3, -3, -3, -3, -3]);
+    assert_eq!(clamp(3.0, f64::INFINITY), vec![3, 3, 3, 3, 4, 9]);
+    assert_eq!(clamp(-1e300, 1e300), vec![-9, -3, 0, 2, 4, 9]);
+    for (min, max) in [(2.2, 2.8), (3.0, 2.0), (f64::NAN, 1.0)] {
+        assert!(matches!(
+            x.clamp(min, max),
+            Err(Error::InvalidArg { op: "clamp", .. })
+        ));
+    }
 }

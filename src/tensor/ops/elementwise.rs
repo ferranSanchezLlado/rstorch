@@ -145,6 +145,8 @@ fn unary_name(kind: UnaryOp) -> &'static str {
         UnaryOp::Ceil => "ceil",
         UnaryOp::Round => "round",
         UnaryOp::Erf => "erf",
+        UnaryOp::Softplus => "softplus",
+        UnaryOp::Expm1 => "expm1",
     }
 }
 
@@ -233,11 +235,12 @@ fn extremum_backward(
     ])
 }
 
-/// Untraced `ln(1 + x)` for `x` in `[0, 1]`, accurate for a tiny `x`.
+/// Untraced `ln(1 + x)` for `x` in `[0, 1]`, accurate for a tiny `x`: how the
+/// devices without a [`UnaryOp::Softplus`] kernel get theirs.
 ///
 /// The rounding of `1 + x` is divided back out: `kept` is the part of `x` that
 /// survived it, and `ln(1 + kept) / kept` barely depends on `kept`. Where
-/// nothing survived the answer is `x`. Composed, so every backend has it.
+/// nothing survived the answer is `x`.
 fn ln_1p(x: &Tensor) -> Result<Tensor> {
     let sum = x.detach().add_scalar(1.0)?;
     let kept = sum.sub_scalar(1.0)?;
@@ -245,9 +248,10 @@ fn ln_1p(x: &Tensor) -> Result<Tensor> {
     kept.eq(&kept.zeros_like()?)?.where_cond(x, &corrected)
 }
 
-/// Untraced `exp(x) - 1` for `x <= 0`, accurate for a tiny `x`: the mirror of
-/// [`ln_1p`]'s correction. Below `-1` nothing cancels, and the plain
-/// difference also covers an exponential that underflowed to zero.
+/// Untraced `exp(x) - 1` for `x <= 0`, accurate for a tiny `x`, for the devices
+/// without a [`UnaryOp::Expm1`] kernel: the mirror of [`ln_1p`]'s correction.
+/// Below `-1` nothing cancels, and the plain difference also covers an
+/// exponential that underflowed to zero.
 fn exp_m1(x: &Tensor) -> Result<Tensor> {
     let exp = x.detach().exp()?;
     let plain = exp.sub_scalar(1.0)?;
@@ -922,14 +926,24 @@ impl Tensor {
     /// The logistic [`sigmoid`](Tensor::sigmoid).
     pub fn softplus(&self) -> Result<Tensor> {
         let x = self.detach();
-        let zero = x.zeros_like()?;
-        let tail = ln_1p(&x.abs()?.neg()?.exp()?)?;
-        let out = x.maximum(&zero)?.add(&tail)?;
+        let out = if x.device() == Device::Cpu {
+            unary_forward(UnaryOp::Softplus, &x)?
+        } else {
+            let tail = ln_1p(&x.abs()?.neg()?.exp()?)?;
+            x.maximum(&x.zeros_like()?)?.add(&tail)?
+        };
         Ok(autograd::record(
             "softplus",
             out,
             &[self],
-            Box::new(move |g| Ok(vec![Some(x.sigmoid()?.mul(g)?)])),
+            Box::new(move |g| {
+                // Wide, because the slope can underflow a narrow dtype where
+                // its product with `g` does not.
+                let wide = x.dtype().accumulation_dtype();
+                let slope = x.to_dtype(wide)?.sigmoid()?;
+                let dx = slope.mul(&g.to_dtype(wide)?)?;
+                Ok(vec![Some(dx.to_dtype(g.dtype())?)])
+            }),
         ))
     }
 
@@ -943,10 +957,9 @@ impl Tensor {
     /// # Gradient
     /// `1` above zero, `alpha · exp(x)` at or below it.
     ///
-    /// The exponential is evaluated on `min(x, 0)`, not on `x`, in both
-    /// directions: `exp(x)` saturates to infinity past the dtype's exponent
-    /// range (about `88` in `F32`), and selecting it away afterwards would
-    /// still have computed it.
+    /// The exponential is evaluated on `min(x, 0)`, not on `x`: `exp(x)`
+    /// saturates to infinity past the dtype's exponent range (about `88` in
+    /// `F32`), and `0 · inf` would then poison the product with the cotangent.
     pub fn elu(&self, alpha: f64) -> Result<Tensor> {
         const OP: &str = "elu";
         if !alpha.is_finite() {
@@ -958,15 +971,22 @@ impl Tensor {
         let x = self.detach();
         let zero = x.zeros_like()?;
         let positive = x.gt(&zero)?;
-        let bounded = positive.where_cond(&zero, &x)?;
-        let negative_branch = exp_m1(&bounded)?.mul_scalar(alpha)?;
-        let out = positive.where_cond(&x, &negative_branch)?;
+        let below = if x.device() == Device::Cpu {
+            unary_forward(UnaryOp::Expm1, &x).map_err(|e| e.with_op(OP))?
+        } else {
+            exp_m1(&positive.where_cond(&zero, &x)?)?
+        };
+        let out = positive.where_cond(&x, &below.mul_scalar(alpha)?)?;
         Ok(autograd::record(
             OP,
             out,
             &[self],
             Box::new(move |g| {
-                let below = bounded.exp()?.mul_scalar(alpha)?.mul(g)?;
+                // Wide for the same reason as `softplus`.
+                let wide = x.dtype().accumulation_dtype();
+                let bounded = positive.where_cond(&zero, &x)?.to_dtype(wide)?;
+                let slope = bounded.exp()?.mul_scalar(alpha)?;
+                let below = slope.mul(&g.to_dtype(wide)?)?.to_dtype(g.dtype())?;
                 Ok(vec![Some(positive.where_cond(g, &below)?)])
             }),
         ))

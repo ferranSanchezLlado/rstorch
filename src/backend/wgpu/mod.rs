@@ -676,7 +676,9 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         | UnaryOp::Floor
         | UnaryOp::Ceil
         | UnaryOp::Round
-        | UnaryOp::Erf => {
+        | UnaryOp::Erf
+        | UnaryOp::Softplus
+        | UnaryOp::Expm1 => {
             unreachable!("guarded by the caller")
         }
     }
@@ -1143,6 +1145,8 @@ impl BackendOps for WgpuBackend {
                 | UnaryOp::Ceil
                 | UnaryOp::Round
                 | UnaryOp::Erf
+                | UnaryOp::Softplus
+                | UnaryOp::Expm1
         ) {
             return Err(Error::unsupported("unary", x.device(), dtype));
         }

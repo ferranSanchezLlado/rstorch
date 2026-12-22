@@ -513,6 +513,8 @@ fn has_no_accelerator_kernel(call: &Call) -> bool {
                     | UnaryOp::Ceil
                     | UnaryOp::Round
                     | UnaryOp::Erf
+                    | UnaryOp::Softplus
+                    | UnaryOp::Expm1
             )
             | Call::Reduce(ReduceOp::Prod, _)
             | Call::ArgSort { .. }
@@ -560,6 +562,8 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
                     | UnaryOp::Ceil
                     | UnaryOp::Round
                     | UnaryOp::Erf
+                    | UnaryOp::Softplus
+                    | UnaryOp::Expm1
             ),
             Some(DType::I64)
         )
@@ -1279,7 +1283,7 @@ const BINARY_OPS: [BinaryOp; 7] = [
     BinaryOp::Minimum,
     BinaryOp::Pow,
 ];
-const UNARY_OPS: [UnaryOp; 15] = [
+const UNARY_OPS: [UnaryOp; 17] = [
     UnaryOp::Relu,
     UnaryOp::Gelu,
     UnaryOp::Exp,
@@ -1295,6 +1299,8 @@ const UNARY_OPS: [UnaryOp; 15] = [
     UnaryOp::Ceil,
     UnaryOp::Round,
     UnaryOp::Erf,
+    UnaryOp::Softplus,
+    UnaryOp::Expm1,
 ];
 const CMP_OPS: [CmpOp; 6] = [
     CmpOp::Eq,
@@ -1367,7 +1373,7 @@ fn push_elementwise(cases: &mut Vec<Case>) {
         ));
     }
 
-    const UNARY: [UnaryOp; 15] = UNARY_OPS;
+    const UNARY: [UnaryOp; 17] = UNARY_OPS;
     for op in UNARY {
         // Strictly positive data keeps `ln`/`sqrt` in-domain; the signed
         // sample below covers the sign-sensitive unaries.
@@ -3146,7 +3152,7 @@ mod tests {
             .chain(
                 [
                     "Relu", "Gelu", "Exp", "Ln", "Sqrt", "Tanh", "Sigmoid", "Sign", "Recip",
-                    "Floor", "Ceil", "Round", "Erf",
+                    "Floor", "Ceil", "Round", "Erf", "Softplus", "Expm1",
                 ]
                 .iter()
                 .map(|op| format!("unary.{op}.i64")),
