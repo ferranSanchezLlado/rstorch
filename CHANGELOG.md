@@ -5,6 +5,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ## Unreleased
 
+### Added
+
+- `Tensor::into_backward` runs backward while consuming the loss, so each saved
+  activation is freed as soon as its op is differentiated instead of living
+  through the optimizer step.
+
 ### Changed
 
 - Backward computes only the gradients that are used. An op with an untraced

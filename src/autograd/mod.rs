@@ -15,6 +15,9 @@
 //!
 //! `backward` walks the graph iteratively, accumulates fan-in in F32 for
 //! reduced-precision nodes, and drops cotangents after processing each node.
+//! It holds each node only until it is processed, so
+//! [`Tensor::into_backward`], which gives up the caller's handle too, frees the
+//! graph as it goes.
 //! Dropping a graph is iterative too, so long chains do not recurse on the
 //! stack.
 //!
@@ -264,29 +267,32 @@ pub(crate) fn traced(t: &Tensor) -> Result<Tensor> {
 /// The graph is not mutated. The walk is iterative and can be repeated on the
 /// same graph; contributions to a leaf reached by several paths are summed.
 ///
+/// The walk owns `t` and releases each node once it has been differentiated.
+/// When `t` was the last handle, that frees the graph, and the values its
+/// closures captured, progressively; a caller that kept a clone keeps it all.
+///
 /// # Errors
 ///
-/// Returns [`Error::NotTraced`] when `t` carries no graph. Errors from
-/// backward closures propagate unchanged.
-pub(crate) fn backward(t: &Tensor) -> Result<Grads> {
-    let root = t
-        .node()
-        .cloned()
-        .ok_or(Error::NotTraced { op: "backward" })?;
+/// Returns [`Error::NotTraced`] naming `op` when `t` carries no graph. Errors
+/// from backward closures propagate unchanged.
+pub(crate) fn backward(op: &'static str, t: Tensor) -> Result<Grads> {
+    let root = t.node().cloned().ok_or(Error::NotTraced { op })?;
     // A deferred root can outlive the guard that created it. Realize and
     // synchronize only when this root is still pending; ordinary eager or
     // already-materialized paths remain asynchronous.
-    crate::lazy::flush_tensors(&[t])?;
+    crate::lazy::flush_tensors(&[&t])?;
     let seed = Tensor::ones(t.dims(), t.dtype(), &t.device())?;
 
     let mut cotangents: HashMap<usize, Accumulated> = HashMap::new();
     accumulate_wide(&mut cotangents, node_id(&root), seed)?;
+    drop(t);
     let order = topological_order(root);
     let mut grads: HashMap<GradKey, Accumulated> = HashMap::new();
 
     // `order` is a reverse topological order rooted at `t`: every consumer of
     // a node precedes it, so a node's cotangent is complete the moment it is
-    // popped and can be handed to the closure once.
+    // popped and can be handed to the closure once. Consuming the vector drops
+    // the walk's hold on each node, and so its captures, as soon as it is done.
     for node in order {
         let Some(cotangent) = cotangents.remove(&node_id(&node)) else {
             // This node feeds nothing that reached the root along a

@@ -228,7 +228,7 @@ fn main() -> Result<()> {
         let loss_value = loss.item()?;
         first_loss.get_or_insert(loss_value);
         last_loss = loss_value;
-        let grads = loss.backward()?;
+        let grads = loss.into_backward()?;
         rmsprop_step(&mut model, &mut state, &grads, lr, alpha, eps)?;
         if step % 40 == 0 {
             println!(

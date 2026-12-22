@@ -136,6 +136,11 @@ required-features = ["testing"]
 name = "reduced_precision"
 required-features = ["testing"]
 
+# Reads the allocation counters the same feature provides.
+[[test]]
+name = "backward_memory"
+required-features = ["testing"]
+
 [features]
 default = ["metal"]
 typed = []

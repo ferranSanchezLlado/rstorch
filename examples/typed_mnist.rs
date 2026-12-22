@@ -139,7 +139,7 @@ fn main() -> Result<()> {
             let loss = logits.cross_entropy(&labels)?;
             total_loss += loss.item()?;
             batches += 1;
-            adam_step(&mut optimizer, &mut model, loss.backward()?)?;
+            adam_step(&mut optimizer, &mut model, loss.into_backward()?)?;
         }
         println!(
             "epoch {:>2}/{epochs}  train loss {:.4}  test accuracy {:.2}%",

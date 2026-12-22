@@ -32,20 +32,22 @@ impl Forward for Mlp {
 
 fn train_step(model: &mut Mlp, optimizer: &mut Adam, x: &Tensor, y: &Tensor) -> Result<()> {
     let loss = model.forward(x, Mode::TRAIN)?.cross_entropy(y)?;
-    optimizer.step(model, loss.backward()?)?;
+    optimizer.step(model, loss.into_backward()?)?;
     Ok(())
 }
 ```
 
-There is no `zero_grad`: gradients are returned by `backward` instead of being
-stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
+There is no `zero_grad`: gradients are returned by `into_backward` (or
+`backward`, which keeps the graph) instead of being stored in parameters. The
+complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 
 ## The short version
 
 - `Tensor` has no type parameters. Shape, dtype, and device are runtime values.
 - `backward` returns a `Grads` value. It is not `Clone`, and the built-in
   optimizer `step` methods consume it, so one gradient result cannot be
-  accidentally stepped twice.
+  accidentally stepped twice. `into_backward` does the same while consuming the
+  loss, which frees the graph as the gradients are produced.
 - Fallible tensor operations have named `Result`-returning methods. Operator
   forms are available when a panic on invalid input is acceptable.
 - Dtypes are explicit. Missing backend kernels return an error instead of

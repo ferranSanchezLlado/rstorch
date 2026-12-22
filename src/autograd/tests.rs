@@ -741,7 +741,7 @@ fn dropping_a_100k_node_graph_is_iterative() {
 fn backward_over_a_100k_node_graph_is_iterative() {
     on_a_small_stack(|| {
         let (head, _) = identity_chain(100_000);
-        let grads = backward(&head).unwrap();
+        let grads = head.backward().unwrap();
         assert_eq!(grads.len(), 1);
     });
 }

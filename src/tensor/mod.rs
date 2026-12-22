@@ -227,12 +227,51 @@ impl Tensor {
     /// [`Grads`]. [`Error::NotTraced`](crate::Error::NotTraced) if this
     /// tensor carries no autograd graph.
     ///
+    /// The graph stays usable, and with it every activation the forward pass
+    /// saved, for as long as this tensor lives. A training step that is done
+    /// with its loss should call [`into_backward`](Tensor::into_backward).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::NotTraced`](crate::Error::NotTraced) if `self`
     /// carries no autograd graph.
     pub fn backward(&self) -> Result<Grads> {
-        autograd::backward(self)
+        autograd::backward("backward", self.clone())
+    }
+
+    /// [`backward`](Tensor::backward), consuming the tensor so that its graph
+    /// is freed during the walk.
+    ///
+    /// Each op's saved activations are released as soon as that op has been
+    /// differentiated, so they make room for the gradients instead of staying
+    /// alive next to them and through the optimizer step that follows. Read a
+    /// loss value you want to log before this call.
+    ///
+    /// Any other handle into the graph (a clone of this tensor, or an
+    /// intermediate result still in scope) keeps the part it reaches alive;
+    /// the gradients are the same either way.
+    ///
+    /// # Errors
+    ///
+    /// As [`backward`](Tensor::backward).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::prelude::*;
+    ///
+    /// let mut rng = Rng::seed(0);
+    /// let mut model = Linear::new(4, 1, &Device::Cpu, &mut rng)?;
+    /// let mut optimizer = Sgd::new(0.1);
+    /// let x = Tensor::ones([8, 4], DType::F32, &Device::Cpu)?;
+    ///
+    /// let loss = model.forward(&x, Mode::TRAIN)?.mean_all()?;
+    /// println!("loss {}", loss.item()?);
+    /// optimizer.step(&mut model, loss.into_backward()?)?;
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn into_backward(self) -> Result<Grads> {
+        autograd::backward("into_backward", self)
     }
 
     /// A detached copy: shares this tensor's storage and layout but carries
