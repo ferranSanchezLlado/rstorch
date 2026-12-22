@@ -12,6 +12,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   `cumsum`, `one_hot`, and on-device accuracy now run there, so the README
   classifier and `DecoderTransformer` train on WGPU.
 
+### Changed
+
+- WGPU records operations into batches and submits them together, instead of
+  one submission per operation. A chain of 600 small operations runs about
+  thirteen times faster.
+
 ### Fixed
 
 - WGPU row-wise operations (softmax, layer norm, reductions) over more than

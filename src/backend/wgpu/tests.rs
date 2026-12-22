@@ -346,3 +346,81 @@ fn grids_larger_than_one_dispatch_dimension_are_covered() -> Result<()> {
     assert_eq!(tail.to_vec::<f32>()?, vec![2.0; 301]);
     Ok(())
 }
+
+/// Every dispatch reads its own parameters, although a batch's worth of them
+/// shares one buffer that the host rewrites for each submission.
+#[test]
+fn parameters_survive_batch_boundaries() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let start = crate::Tensor::zeros([3], DType::F32, &Device::Wgpu(0))?;
+    let mut kept = vec![start];
+    for step in 0..3 * BATCH_DISPATCHES + 5 {
+        kept.push(kept[step].add_scalar(step as f64)?);
+    }
+    // Newest first, so that the first read is the one that flushes.
+    for (step, value) in kept.iter().enumerate().rev() {
+        let want = (step * step.saturating_sub(1) / 2) as f32;
+        assert_eq!(value.to_vec::<f32>()?, vec![want; 3], "after {step} steps");
+    }
+    Ok(())
+}
+
+/// Uploads are host writes and land ahead of the open batch, so they must never
+/// reach a buffer that a recorded dispatch still reads, including one whose
+/// tensor is gone and whose buffer went back to the pool.
+#[test]
+fn host_writes_do_not_overtake_recorded_dispatches() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let upload = |value: f32| crate::Tensor::from_vec(vec![value; 8], [8], &device);
+    let mut sum = upload(0.0)?;
+    let mut doubled = Vec::new();
+    let mut want = 0.0;
+    for step in 0..2 * BATCH_DISPATCHES {
+        let value = step as f32;
+        let input = upload(value)?;
+        let temporary = input.add_scalar(1.0)?;
+        doubled.push(temporary.mul_scalar(2.0)?);
+        sum = sum.add(&temporary)?;
+        want += value + 1.0;
+        drop((input, temporary));
+        // Same size class as the buffers just released.
+        let _reused = upload(-1.0)?.add_scalar(-1.0)?;
+        if step % 50 == 49 {
+            assert_eq!(sum.to_vec::<f32>()?, vec![want; 8], "read at step {step}");
+        }
+    }
+    assert_eq!(sum.to_vec::<f32>()?, vec![want; 8]);
+    for (step, value) in doubled.iter().enumerate() {
+        assert_eq!(value.to_vec::<f32>()?, vec![2.0 * (step as f32 + 1.0); 8]);
+    }
+    Ok(())
+}
+
+/// Threads share one open batch; each must still see only its own results.
+#[test]
+fn threads_share_a_batch_without_mixing_results() {
+    if !adapter_available() {
+        return;
+    }
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            scope.spawn(move || {
+                let mut x =
+                    crate::Tensor::full([5], thread as f64, DType::F32, &Device::Wgpu(0)).unwrap();
+                for step in 1..=200 {
+                    x = x.add_scalar(1.0).unwrap();
+                    if step % 37 == 0 {
+                        let want = vec![(thread + step) as f32; 5];
+                        assert_eq!(x.to_vec::<f32>().unwrap(), want);
+                    }
+                }
+                assert_eq!(x.to_vec::<f32>().unwrap(), vec![(thread + 200) as f32; 5]);
+            });
+        }
+    });
+}

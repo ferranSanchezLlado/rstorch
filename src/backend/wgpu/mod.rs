@@ -23,6 +23,9 @@ const F16_INPUT_SOURCE: &str = include_str!("f16_input.wgsl");
 const MAX_RANK: usize = 8;
 const WORKGROUP: u32 = 256;
 const STATUS_BYTES: usize = 16;
+const PARAM_WORDS: usize = 64;
+/// Dispatches recorded before a batch is submitted without being waited for.
+const BATCH_DISPATCHES: usize = 64;
 /// Unread bounds verdicts a storage may depend on before they are read early.
 const MAX_PENDING_VALIDATIONS: usize = 256;
 /// Most workgroups one dispatch dimension may hold.
@@ -113,8 +116,23 @@ struct Context {
     pipelines: Mutex<HashMap<&'static str, ::wgpu::ComputePipeline>>,
     buffers: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
     readbacks: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
+    batch: Mutex<Option<Batch>>,
+    params: ::wgpu::Buffer,
     dummy: Arc<::wgpu::Buffer>,
     status: Arc<::wgpu::Buffer>,
+}
+
+/// Dispatches recorded but not yet submitted, in one open compute pass.
+///
+/// Reusing a pooled buffer while earlier dispatches on it are still recorded or
+/// running is sound because the queue executes them in order. A *host* write is
+/// not part of that order: it lands before the open batch. So the host only
+/// ever writes fresh buffers and `Context::params`, whose slots are written by
+/// the submission that reads them.
+struct Batch {
+    pass: ::wgpu::ComputePass<'static>,
+    encoder: ::wgpu::CommandEncoder,
+    params: Vec<u32>,
 }
 
 struct F16Shaders {
@@ -271,7 +289,14 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             binding_layout(1, true),
             binding_layout(2, true),
             binding_layout(3, false),
-            binding_layout(4, true),
+            ::wgpu::BindGroupLayoutEntry {
+                ty: ::wgpu::BindingType::Buffer {
+                    ty: ::wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                ..binding_layout(4, true)
+            },
             binding_layout(5, false),
         ],
     });
@@ -296,6 +321,12 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             usage: ::wgpu::BufferUsages::STORAGE | ::wgpu::BufferUsages::COPY_DST,
         }),
     );
+    let params = device.create_buffer(&::wgpu::BufferDescriptor {
+        label: Some("rstorch params"),
+        size: (BATCH_DISPATCHES * PARAM_WORDS * 4) as u64,
+        usage: ::wgpu::BufferUsages::STORAGE | ::wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     Ok(Arc::new(Context {
         ordinal,
         device,
@@ -308,6 +339,8 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         pipelines: Mutex::new(HashMap::new()),
         buffers: Mutex::new(HashMap::new()),
         readbacks: Mutex::new(HashMap::new()),
+        batch: Mutex::new(None),
+        params,
         dummy,
         status,
     }))
@@ -402,7 +435,7 @@ fn u32_checked(value: usize, op: &'static str) -> Result<u32> {
 }
 
 fn descriptor(
-    params: &mut [u32; 64],
+    params: &mut [u32; PARAM_WORDS],
     base: usize,
     layout: &Layout,
     op: &'static str,
@@ -423,7 +456,7 @@ fn descriptor(
 }
 
 fn virtual_descriptor(
-    params: &mut [u32; 64],
+    params: &mut [u32; PARAM_WORDS],
     base: usize,
     layout: &Layout,
     dims: &[usize],
@@ -538,18 +571,10 @@ impl Context {
         output_len: usize,
         dispatch_len: usize,
         output_dtype: DType,
-        params: &[u32; 64],
+        params: &[u32; PARAM_WORDS],
         validate_indices: bool,
         workgroups: Option<u32>,
     ) -> Result<WgpuStorage> {
-        let pipeline = self.pipeline(entry);
-        let params_buffer = self
-            .device
-            .create_buffer_init(&::wgpu::util::BufferInitDescriptor {
-                label: Some("rstorch params"),
-                contents: bytes_of_words(params),
-                usage: ::wgpu::BufferUsages::STORAGE,
-            });
         let validation = validate_indices.then(|| {
             // WebGPU zero-initializes buffers, and zero means "no bad index".
             self.device.create_buffer(&::wgpu::BufferDescriptor {
@@ -592,7 +617,11 @@ impl Context {
                 },
                 ::wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: params_buffer.as_entire_binding(),
+                    resource: ::wgpu::BindingResource::Buffer(::wgpu::BufferBinding {
+                        buffer: &self.params,
+                        offset: 0,
+                        size: ::wgpu::BufferSize::new((PARAM_WORDS * 4) as u64),
+                    }),
                 },
                 ::wgpu::BindGroupEntry {
                     binding: 5,
@@ -605,41 +634,20 @@ impl Context {
         });
         // Index kernels reserve p[1] for their logical index count. If the
         // output is empty, run only this validation pass so no index is skipped.
-        let validate_empty = validate_indices && dispatch_len == 0 && params[1] != 0;
-        if validate_empty || dispatch_len != 0 {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&::wgpu::CommandEncoderDescriptor::default());
-            if validate_empty {
-                let mut pass = encoder.begin_compute_pass(&::wgpu::ComputePassDescriptor {
-                    label: Some("validate_indices"),
-                    timestamp_writes: None,
-                });
-                let validation_entry = if entry.starts_with("f16_") {
-                    "f16_validate_indices"
-                } else {
-                    "validate_indices"
-                };
-                pass.set_pipeline(&self.pipeline(validation_entry));
-                pass.set_bind_group(0, &bind_group, &[]);
-                let [x, y] = grid(params[1].div_ceil(WORKGROUP));
-                pass.dispatch_workgroups(x, y, 1);
-            }
-            if dispatch_len != 0 {
-                let groups = match workgroups {
-                    Some(groups) => groups,
-                    None => u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
-                };
-                let [x, y] = grid(groups);
-                let mut pass = encoder.begin_compute_pass(&::wgpu::ComputePassDescriptor {
-                    label: Some(entry),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(x, y, 1);
-            }
-            self.queue.submit([encoder.finish()]);
+        if validate_indices && dispatch_len == 0 && params[1] != 0 {
+            let validation_entry = if entry.starts_with("f16_") {
+                "f16_validate_indices"
+            } else {
+                "validate_indices"
+            };
+            let groups = params[1].div_ceil(WORKGROUP);
+            self.record(validation_entry, &bind_group, params, groups);
+        } else if dispatch_len != 0 {
+            let groups = match workgroups {
+                Some(groups) => groups,
+                None => u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
+            };
+            self.record(entry, &bind_group, params, groups);
         }
         let mut sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
         let own = validation.map(|buffer| {
@@ -669,6 +677,59 @@ impl Context {
             context: Arc::clone(self),
             validations,
         })
+    }
+
+    /// Adds one dispatch to the open batch, submitting the batch once full.
+    fn record(
+        &self,
+        entry: &'static str,
+        bind_group: &::wgpu::BindGroup,
+        params: &[u32; PARAM_WORDS],
+        groups: u32,
+    ) {
+        let pipeline = self.pipeline(entry);
+        let [x, y] = grid(groups);
+        // Held through the submission: a batch's parameters and commands must
+        // reach the queue together.
+        #[allow(clippy::significant_drop_tightening)]
+        let mut open = self.batch.lock().expect("wgpu batch poisoned");
+        let batch = open.get_or_insert_with(|| {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let pass = encoder.begin_compute_pass(&Default::default());
+            Batch {
+                pass: pass.forget_lifetime(),
+                encoder,
+                params: Vec::with_capacity(BATCH_DISPATCHES * PARAM_WORDS),
+            }
+        });
+        let offset = std::mem::size_of_val(batch.params.as_slice()) as u32;
+        batch.params.extend_from_slice(params);
+        batch.pass.set_pipeline(&pipeline);
+        batch.pass.set_bind_group(0, bind_group, &[offset]);
+        batch.pass.dispatch_workgroups(x, y, 1);
+        // The direct convolution loops can run for a large part of a second,
+        // and drivers kill a command buffer that runs for too long.
+        let slow = matches!(entry, "conv" | "f16_conv");
+        if slow || batch.params.len() == BATCH_DISPATCHES * PARAM_WORDS {
+            self.submit(&mut open, |_| {});
+        }
+    }
+
+    /// Submits the open batch, if any, followed by what `finish` encodes.
+    fn submit(&self, open: &mut Option<Batch>, finish: impl FnOnce(&mut ::wgpu::CommandEncoder)) {
+        let mut encoder = match open.take() {
+            Some(batch) => {
+                drop(batch.pass);
+                // Applied when this submission starts, so after every earlier
+                // batch has finished with the slots.
+                self.queue
+                    .write_buffer(&self.params, 0, bytes_of_words(&batch.params));
+                batch.encoder
+            }
+            None => self.device.create_command_encoder(&Default::default()),
+        };
+        finish(&mut encoder);
+        self.queue.submit([encoder.finish()]);
     }
 
     /// Settles the verdicts in `validations` that are still unread and returns
@@ -711,16 +772,19 @@ impl Context {
                 buffer
             }
         };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        for (slot, validation) in unread.iter().enumerate() {
-            let at = (slot * STATUS_BYTES) as u64;
-            encoder.copy_buffer_to_buffer(&validation.buffer, 0, &staging, at, STATUS_BYTES as u64);
-        }
-        if bytes != 0 {
-            let at = data_at as u64;
-            encoder.copy_buffer_to_buffer(source, 0, &staging, at, requested - at);
-        }
-        self.queue.submit([encoder.finish()]);
+        let mut open = self.batch.lock().expect("wgpu batch poisoned");
+        self.submit(&mut open, |encoder| {
+            for (slot, validation) in unread.iter().enumerate() {
+                let at = (slot * STATUS_BYTES) as u64;
+                let status = &validation.buffer;
+                encoder.copy_buffer_to_buffer(status, 0, &staging, at, STATUS_BYTES as u64);
+            }
+            if bytes != 0 {
+                let at = data_at as u64;
+                encoder.copy_buffer_to_buffer(source, 0, &staging, at, requested - at);
+            }
+        });
+        drop(open);
         let (send, recv) = mpsc::sync_channel(1);
         staging
             .slice(..)
@@ -807,7 +871,7 @@ impl WgpuBackend {
         inputs: &[View<'_>],
         dtype: DType,
         len: usize,
-        mut params: [u32; 64],
+        mut params: [u32; PARAM_WORDS],
         validate: bool,
     ) -> Result<Storage> {
         let context = context(self.ordinal)?;
@@ -986,19 +1050,19 @@ impl BackendOps for WgpuBackend {
         })
     }
 
-    /// Wait for every submission on this adapter's device to finish.
-    ///
-    /// A dispatch is submitted as it is encoded here, so nothing is held back
-    /// the way Metal holds a command buffer — but a submission is still only
-    /// *queued* when the op returns, and `PollType::Wait` is what blocks until
-    /// the queue is empty.
+    /// Submit the open batch and wait for the adapter's queue to empty.
     ///
     /// Deferred bounds verdicts are **not** collected: they travel with the
     /// storage that carries them (`WgpuStorage::validations`), not with the
     /// device, so there is no device-wide set to read. They still surface from
     /// [`transfer_out`](BackendOps::transfer_out) on the tensor that owns them.
     fn synchronize(&self) -> Result<()> {
-        context(self.ordinal)?
+        let context = context(self.ordinal)?;
+        context.submit(
+            &mut context.batch.lock().expect("wgpu batch poisoned"),
+            |_| {},
+        );
+        context
             .device
             .poll(::wgpu::PollType::Wait)
             .map_err(|error| Error::Backend {
