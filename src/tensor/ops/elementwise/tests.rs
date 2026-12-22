@@ -712,6 +712,61 @@ fn grad_masking_ops() {
     .unwrap();
 }
 
+/// `ln(1 + e)` and `exp(x) - 1` as written cancel every digit once the small
+/// term falls below the dtype's epsilon.
+fn softplus_and_elu_keep_small_values(device: Device) {
+    // Metal's own `ln` and `exp` are looser than the CPU's.
+    let tolerance = if device == CPU { 1e-6 } else { 1e-4 };
+    let relative = |what: &str, got: &Tensor, want: &[f64]| {
+        for (g, w) in v(got).into_iter().zip(want) {
+            let error = (f64::from(g) - w).abs() / w.abs();
+            assert!(error < tolerance, "{what} on {device}: {g} vs {w}");
+        }
+    };
+    let slope = |x: &Tensor, f: &dyn Fn(&Tensor) -> Result<Tensor>| {
+        let x = x.traced().unwrap();
+        let grads = f(&x).unwrap().sum_all().unwrap().backward().unwrap();
+        grads.wrt_input(&x).unwrap()
+    };
+
+    let at = [-50.0f64, -20.0, -8.0, -0.5, 0.0, 3.0, 40.0];
+    let x = t(&at.map(|x| x as f32), [7]).to_device(&device).unwrap();
+    relative(
+        "softplus",
+        &x.softplus().unwrap(),
+        &at.map(|x| x.exp().ln_1p()),
+    );
+    let sigmoid = at.map(|x| 1.0 / (1.0 + (-x).exp()));
+    relative("softplus'", &slope(&x, &Tensor::softplus), &sigmoid);
+
+    let at = [-200.0f64, -20.0, -1.0, -1e-3, -1e-9, 1e-9, 2.0];
+    let x = t(&at.map(|x| x as f32), [7]).to_device(&device).unwrap();
+    let elu = |x: f64| if x > 0.0 { x } else { 1.5 * x.exp_m1() };
+    let want = at.map(|x| elu(f64::from(x as f32)));
+    relative("elu", &x.elu(1.5).unwrap(), &want);
+    let got = v(&slope(&x, &|x| x.elu(1.5)));
+    let want = at.map(|x| if x > 0.0 { 1.0 } else { (1.5 * x.exp()) as f32 });
+    close(&got, &want, 1e-6);
+
+    let ends = t(&[f32::NEG_INFINITY, f32::INFINITY], [2]);
+    let ends = ends.to_device(&device).unwrap();
+    assert_eq!(v(&ends.softplus().unwrap()), vec![0.0, f32::INFINITY]);
+    assert_eq!(v(&ends.elu(1.5).unwrap()), vec![-1.5, f32::INFINITY]);
+}
+
+#[test]
+fn softplus_and_elu_keep_small_values_on_cpu() {
+    softplus_and_elu_keep_small_values(CPU);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn softplus_and_elu_keep_small_values_on_metal() {
+    if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_none() {
+        softplus_and_elu_keep_small_values(Device::Metal(0));
+    }
+}
+
 // ------------------------------------------------------------------
 // Cumulative sum
 // ------------------------------------------------------------------

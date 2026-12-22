@@ -245,6 +245,29 @@ fn extremum_backward(
     ])
 }
 
+/// Untraced `ln(1 + x)` for `x` in `[0, 1]`, accurate for a tiny `x`.
+///
+/// The rounding of `1 + x` is divided back out: `kept` is the part of `x` that
+/// survived it, and `ln(1 + kept) / kept` barely depends on `kept`. Where
+/// nothing survived the answer is `x`. Composed, so every backend has it.
+fn ln_1p(x: &Tensor) -> Result<Tensor> {
+    let sum = x.detach().add_scalar(1.0)?;
+    let kept = sum.sub_scalar(1.0)?;
+    let corrected = sum.ln()?.mul(&x.div(&kept)?)?;
+    kept.eq(&kept.zeros_like()?)?.where_cond(x, &corrected)
+}
+
+/// Untraced `exp(x) - 1` for `x <= 0`, accurate for a tiny `x`: the mirror of
+/// [`ln_1p`]'s correction. Below `-1` nothing cancels, and the plain
+/// difference also covers an exponential that underflowed to zero.
+fn exp_m1(x: &Tensor) -> Result<Tensor> {
+    let exp = x.detach().exp()?;
+    let plain = exp.sub_scalar(1.0)?;
+    let corrected = plain.mul(&x.div(&exp.ln()?)?)?;
+    let near = plain.eq(&plain.zeros_like()?)?.where_cond(x, &corrected)?;
+    x.lt(&x.full_like(-1.0)?)?.where_cond(&plain, &near)
+}
+
 /// The untraced running total along `axis`, from the end when `reverse`.
 fn scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
     match dispatch::backend(x.device()).cumsum(x.ready_view()?, axis, reverse) {
@@ -878,15 +901,25 @@ impl Tensor {
     }
 
     /// Numerically stable softplus: `ln(1 + exp(x))`, computed as
-    /// `max(x, 0) + ln(1 + exp(-|x|))` so a large `x` never overflows `exp`.
+    /// `max(x, 0) + ln(1 + exp(-|x|))` so a large `x` never overflows `exp`,
+    /// and accurate in the negative tail, where it approaches `exp(x)`.
     ///
     /// # Errors
     /// As [`exp`](Tensor::exp).
+    ///
+    /// # Gradient
+    /// The logistic [`sigmoid`](Tensor::sigmoid).
     pub fn softplus(&self) -> Result<Tensor> {
-        let zero = self.zeros_like()?;
-        let linear_part = self.maximum(&zero)?;
-        let stable = self.abs()?.neg()?.exp()?.add_scalar(1.0)?.ln()?;
-        linear_part.add(&stable)
+        let x = self.detach();
+        let zero = x.zeros_like()?;
+        let tail = ln_1p(&x.abs()?.neg()?.exp()?)?;
+        let out = x.maximum(&zero)?.add(&tail)?;
+        Ok(autograd::record(
+            "softplus",
+            out,
+            &[self],
+            Box::new(move |g| Ok(vec![Some(x.sigmoid()?.mul(g)?)])),
+        ))
     }
 
     /// Exponential linear unit: `x` where `x > 0`, `alpha * (exp(x) - 1)`
@@ -899,15 +932,10 @@ impl Tensor {
     /// # Gradient
     /// `1` above zero, `alpha · exp(x)` at or below it.
     ///
-    /// The exponential is evaluated on `min(x, 0)`, not on `x`. Both branches
-    /// of a [`where_cond`](Tensor::where_cond) stay in the graph, and the
-    /// discarded one is handed a zero cotangent — so an unbounded `exp(x)`
-    /// would saturate to infinity for `x` past the dtype's exponent range
-    /// (about `88` in `F32`) and produce `0 · inf = NaN`, poisoning the
-    /// accumulated gradient of a perfectly ordinary large activation. Masking
-    /// the input first keeps the exponent at or below zero, so it cannot
-    /// overflow, and leaves the selected branch's value and derivative
-    /// unchanged.
+    /// The exponential is evaluated on `min(x, 0)`, not on `x`, in both
+    /// directions: `exp(x)` saturates to infinity past the dtype's exponent
+    /// range (about `88` in `F32`), and selecting it away afterwards would
+    /// still have computed it.
     pub fn elu(&self, alpha: f64) -> Result<Tensor> {
         const OP: &str = "elu";
         if !alpha.is_finite() {
@@ -916,11 +944,21 @@ impl Tensor {
                 msg: format!("alpha must be finite, got {alpha}"),
             });
         }
-        let zero = self.zeros_like()?;
-        let positive = self.gt(&zero)?;
-        let bounded = positive.where_cond(&zero, self)?;
-        let negative_branch = bounded.exp()?.sub_scalar(1.0)?.mul_scalar(alpha)?;
-        positive.where_cond(self, &negative_branch)
+        let x = self.detach();
+        let zero = x.zeros_like()?;
+        let positive = x.gt(&zero)?;
+        let bounded = positive.where_cond(&zero, &x)?;
+        let negative_branch = exp_m1(&bounded)?.mul_scalar(alpha)?;
+        let out = positive.where_cond(&x, &negative_branch)?;
+        Ok(autograd::record(
+            OP,
+            out,
+            &[self],
+            Box::new(move |g| {
+                let below = bounded.exp()?.mul_scalar(alpha)?.mul(g)?;
+                Ok(vec![Some(positive.where_cond(g, &below)?)])
+            }),
+        ))
     }
 
     // ---- cumulative sum -----------------------------------------------
