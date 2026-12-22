@@ -10,6 +10,7 @@
 //! to and from `HostTensor`s and drives the transactional swaps; this module
 //! owns the fallible, on-disk half. Keeping the two apart lets the
 //! file format and the tensor core evolve independently.
+//! [`HostTensor::from_tensor`] and [`HostTensor::to_tensor`] are that bridge.
 //!
 //! # What lives here
 //!

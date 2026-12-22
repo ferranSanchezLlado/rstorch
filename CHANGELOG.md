@@ -3,6 +3,13 @@
 This project is a rewrite of the 0.x crate. The 0.x releases remain available
 on [crates.io](https://crates.io/crates/rstorch), but they do not share this API.
 
+## Unreleased
+
+### Added
+
+- `HostTensor::from_tensor` and `HostTensor::to_tensor` convert between live
+  tensors and their persisted form.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added

@@ -9,7 +9,8 @@
 //! A `HostTensor` is always canonical row-major, so the outbound direction
 //! reads the tensor's *logical* order (a view of a permuted tensor converts
 //! correctly) and the inbound direction produces a fresh contiguous tensor with
-//! no autograd history. Nothing here is public.
+//! no autograd history. The public spelling is [`HostTensor::from_tensor`] and
+//! [`HostTensor::to_tensor`].
 
 use half::{bf16, f16};
 
@@ -38,6 +39,45 @@ fn unpack<T, const N: usize>(bytes: &[u8], from_le: impl Fn([u8; N]) -> T) -> Ve
         .copied()
         .map(from_le)
         .collect()
+}
+
+impl HostTensor {
+    /// Copy `tensor` to the host in row-major order, whatever its layout or
+    /// device. Autograd history is not carried over.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports for the transfer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::persist::HostTensor;
+    /// use rstorch::{Device, Tensor};
+    ///
+    /// let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &Device::Cpu)?;
+    /// let host = HostTensor::from_tensor(&x.transpose(0, 1)?)?;
+    /// assert_eq!(host.dims(), &[2, 2]);
+    ///
+    /// let back = host.to_tensor(&Device::Cpu)?;
+    /// assert_eq!(back.to_vec::<f32>()?, vec![1.0, 3.0, 2.0, 4.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn from_tensor(tensor: &Tensor) -> Result<HostTensor> {
+        to_host_tensor(tensor)
+    }
+
+    /// Build a new contiguous, untraced [`Tensor`] on `device` holding these
+    /// values.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`](crate::Error::Unsupported) if `device` does not
+    /// store this dtype, or any other failure the backend reports for the
+    /// transfer.
+    pub fn to_tensor(&self, device: &Device) -> Result<Tensor> {
+        from_host_tensor(self, device)
+    }
 }
 
 /// Copy `tensor` to the host as a canonical contiguous [`HostTensor`].
