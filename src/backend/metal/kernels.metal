@@ -356,6 +356,7 @@ kernel void gather_last_##NAME(device const TYPE* x [[buffer(0)]],device const l
 CONTIGUOUS_INDEX_KERNELS(half,f16)
 CONTIGUOUS_INDEX_KERNELS(float,f32)
 CONTIGUOUS_INDEX_KERNELS(long,i64)
+CONTIGUOUS_INDEX_KERNELS(uchar,bool)
 
 // Relaxed accumulation into a shared slot. Threads naming the same slot commute
 // up to float rounding, which is all `index_add`/`scatter_add` need.

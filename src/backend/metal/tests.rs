@@ -1012,3 +1012,25 @@ fn a_full_validation_table_drains_and_recovers() {
     }
     METAL.synchronize().unwrap();
 }
+
+/// Dense `Bool` inputs take the contiguous kernels, which need a `Bool`
+/// instantiation of their own.
+#[test]
+fn dense_bool_select_and_gather_run_on_metal() {
+    let Some(_lane) = hardware_lane() else { return };
+    let mask = Tensor::from_vec(vec![true, false, false, true, true, false], [3, 2], &METAL);
+    let mask = mask.unwrap();
+    let rows = Tensor::from_vec(vec![2i64, 0], [2], &METAL).unwrap();
+    assert_eq!(
+        mask.index_select(0, &rows)
+            .unwrap()
+            .to_vec::<bool>()
+            .unwrap(),
+        [true, false, true, false]
+    );
+    let picks = Tensor::from_vec(vec![1i64, 1, 0], [3, 1], &METAL).unwrap();
+    assert_eq!(
+        mask.gather(1, &picks).unwrap().to_vec::<bool>().unwrap(),
+        [false, true, true]
+    );
+}

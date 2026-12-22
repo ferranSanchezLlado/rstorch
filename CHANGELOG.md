@@ -12,6 +12,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   dtype and layout. When an index repeats, the last bits of a float sum can now
   differ between runs on Metal, as they already could on CUDA.
 
+### Fixed
+
+- `index_select` along axis 0 and `gather` along the last axis of a dense
+  `Bool` tensor failed on Metal with a missing-shader error.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added
