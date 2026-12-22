@@ -5,6 +5,15 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ## Unreleased
 
+### Changed
+
+- **Behaviour change, shipped as a bug fix:** scalar operations on an `I64`
+  tensor (`add_scalar`, `sub_scalar`, `mul_scalar`, `div_scalar`, `clamp`,
+  `masked_fill`, and the operator forms) now return `Error::InvalidArg` when the
+  scalar is not an exact `i64` value. They used to truncate it silently, so
+  `[2, 4, 6].mul_scalar(0.5)` was `[0, 0, 0]`. Cast to a float dtype first for
+  fractional arithmetic. Infinite `clamp` bounds still work.
+
 ### Fixed
 
 - `tril` and `triu` no longer overflow on diagonals far outside the matrix;

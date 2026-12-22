@@ -86,9 +86,9 @@ fn scalar_variants() {
     assert_eq!(v(&a.sub_scalar(1.0).unwrap()), vec![0.0, 1.0, 3.0]);
     assert_eq!(v(&a.mul_scalar(2.5).unwrap()), vec![2.5, 5.0, 10.0]);
     assert_eq!(v(&a.div_scalar(2.0).unwrap()), vec![0.5, 1.0, 2.0]);
-    // The scalar is narrowed to the tensor's dtype.
+    // The scalar takes the tensor's dtype.
     let i = Tensor::from_vec(vec![1i64, 2, 3], [3], &CPU).unwrap();
-    let out = i.add_scalar(2.9).unwrap();
+    let out = i.add_scalar(2.0).unwrap();
     assert_eq!(out.dtype(), DType::I64);
     assert_eq!(out.to_vec::<i64>().unwrap(), vec![3, 4, 5]);
 }
@@ -710,4 +710,35 @@ fn grad_masking_ops() {
         TOL,
     )
     .unwrap();
+}
+
+// ------------------------------------------------------------------
+// Scalars against an integer dtype
+// ------------------------------------------------------------------
+
+#[test]
+fn integer_tensors_reject_scalars_they_cannot_represent() {
+    let x = Tensor::from_vec(vec![2i64, 4, 6], [3], &CPU).unwrap();
+    let mask = x.eq(&x).unwrap();
+    let rejects = |op: &str, result: Result<Tensor>| match result {
+        Err(Error::InvalidArg { op: got, .. }) => assert_eq!(got, op),
+        other => panic!("{op} should be an InvalidArg, got {other:?}"),
+    };
+    for bad in [0.5, f64::NAN, f64::INFINITY, 1e300, -(2f64.powi(64))] {
+        rejects("add_scalar", x.add_scalar(bad));
+        rejects("sub_scalar", x.sub_scalar(bad));
+        rejects("mul_scalar", x.mul_scalar(bad));
+        rejects("div_scalar", x.div_scalar(bad));
+        rejects("masked_fill", x.masked_fill(&mask, bad));
+    }
+    rejects("clamp", x.clamp(2.5, 5.0));
+    rejects("clamp", x.clamp(2.0, 5.5));
+
+    let i = |t: Result<Tensor>| t.unwrap().to_vec::<i64>().unwrap();
+    assert_eq!(i(x.mul_scalar(-3.0)), vec![-6, -12, -18]);
+    assert_eq!(i(x.div_scalar(2.0)), vec![1, 2, 3]);
+    // An out-of-range bound saturates to the dtype's own limit, which is the
+    // same clamp, so the one-sided spelling keeps working on integers.
+    assert_eq!(i(x.clamp(3.0, f64::INFINITY)), vec![3, 4, 6]);
+    assert_eq!(i(x.clamp(-1e300, 5.0)), vec![2, 4, 5]);
 }

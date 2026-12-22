@@ -74,6 +74,35 @@ fn binary_forward(op: &'static str, kind: BinaryOp, lhs: &Tensor, rhs: &Tensor) 
     Ok(Tensor::from_parts(storage, Layout::contiguous(out_shape)?))
 }
 
+/// Reject a scalar that `dtype` cannot hold exactly. Only integer dtypes are
+/// strict: rounding `0.1` to the nearest float is what a float scalar means,
+/// while truncating `0.5` to `0` turns a halving into a wipe.
+///
+/// `saturating` admits a whole scalar beyond the integer range, for the
+/// extrema: a bound past the range clamps exactly like the range's own limit,
+/// which is where every kernel's `as i64` lands.
+fn require_exact_scalar(
+    op: &'static str,
+    dtype: DType,
+    scalar: f64,
+    saturating: bool,
+) -> Result<()> {
+    // `i64::MAX as f64` rounds up to 2^63, hence the half-open range.
+    let in_range = (i64::MIN as f64..i64::MAX as f64).contains(&scalar);
+    // NaN is unequal to its own truncation; the infinities are equal to theirs.
+    let whole = scalar.trunc() == scalar;
+    if dtype == DType::I64 && !(whole && (in_range || saturating)) {
+        return Err(Error::InvalidArg {
+            op,
+            msg: format!(
+                "scalar {scalar} is not exactly representable in i64; \
+                 cast the tensor to a float dtype first"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// The untraced forward of a scalar binary op (`x <op> scalar`). The scalar
 /// broadcasts trivially, so the output keeps `x`'s shape.
 ///
@@ -87,6 +116,8 @@ fn binary_scalar_forward(
     x: &Tensor,
     scalar: f64,
 ) -> Result<Tensor> {
+    let saturating = matches!(kind, BinaryOp::Maximum | BinaryOp::Minimum);
+    require_exact_scalar(op, x.dtype(), scalar, saturating)?;
     let storage = if crate::lazy::enabled() {
         crate::lazy::scalar(
             op,
@@ -298,10 +329,13 @@ impl Tensor {
         ))
     }
 
-    /// Add a scalar to every element (narrowed to this tensor's dtype).
+    /// Add a scalar to every element (rounded to this tensor's float dtype).
     ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a dtype without arithmetic.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a dtype without arithmetic, and
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) if this tensor is
+    /// [`I64`](crate::DType::I64) and `scalar` is not an exact `i64` value:
+    /// cast with [`to_dtype`](Tensor::to_dtype) for fractional arithmetic.
     pub fn add_scalar(&self, scalar: f64) -> Result<Tensor> {
         let out = binary_scalar_forward("add_scalar", BinaryOp::Add, self, scalar)?;
         Ok(autograd::record(
@@ -715,7 +749,8 @@ impl Tensor {
     /// [`Error::InvalidArg`](crate::Error::InvalidArg) if either bound is
     /// `NaN` or if `min > max` — the interval would be empty, and the
     /// unordered comparisons would quietly collapse the call to a `max`
-    /// or to an all-`NaN` tensor with a zero gradient.
+    /// or to an all-`NaN` tensor with a zero gradient. Also if this tensor is
+    /// [`I64`](crate::DType::I64) and a bound is fractional.
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a dtype without
     /// arithmetic. An infinite bound is fine: `clamp(0.0, f64::INFINITY)` is
     /// the one-sided spelling.
@@ -955,8 +990,8 @@ impl Tensor {
 
     // ---- masking ---------------------------------------------------------
 
-    /// Replace the elements where `mask` is true with `value` (narrowed to
-    /// this tensor's dtype).
+    /// Replace the elements where `mask` is true with `value` (rounded to
+    /// this tensor's float dtype).
     ///
     /// `mask` is a [`Bool`](crate::DType::Bool) tensor broadcast against
     /// `self`; the result has their common shape, which is `self`'s shape
@@ -969,10 +1004,13 @@ impl Tensor {
     /// [`Bool`](crate::DType::Bool),
     /// [`Error::DeviceMismatch`](crate::Error::DeviceMismatch) if it lives elsewhere, and
     /// [`Error::ShapeMismatch`](crate::Error::ShapeMismatch) if the shapes do not broadcast.
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) if this tensor is
+    /// [`I64`](crate::DType::I64) and `value` is not an exact `i64` value.
     pub fn masked_fill(&self, mask: &Tensor, value: f64) -> Result<Tensor> {
         const OP: &str = "masked_fill";
         require_dtype(OP, mask, DType::Bool)?;
         same_device(OP, self, mask)?;
+        require_exact_scalar(OP, self.dtype(), value, false)?;
         let out_shape = self.shape().broadcast_with(mask.shape(), OP)?;
         let xl = self.layout().broadcast_to(&out_shape)?;
         let ml = mask.layout().broadcast_to(&out_shape)?;
