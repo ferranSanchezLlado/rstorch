@@ -11,6 +11,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   JSON file, or rebuilt with `CharTokenizer::from_chars` and
   `BpeTokenizer::from_merges`, so a trained text model can be restored without
   its corpus.
+- `text::ByteLevelBpe` loads GPT-2's `vocab.json` and `merges.txt`, or a
+  byte-level BPE `tokenizer.json`, and produces the same ids as Hugging Face
+  `tokenizers`. Files using an unsupported component are rejected by name. This
+  adds one dependency-free crate, `unicode-general-category`.
 
 ### Changed
 

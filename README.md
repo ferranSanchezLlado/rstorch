@@ -62,7 +62,7 @@ stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.r
 | `nn` | Linear, convolution/pooling, activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
-| `text` | `CharTokenizer` and `BpeTokenizer` |
+| `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |
 | `models` | `DecoderTransformer` and its generation cache |
 | `persist` | Safetensors state and versioned checkpoint envelopes |
 

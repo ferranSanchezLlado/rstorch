@@ -307,10 +307,7 @@ impl CharTokenizer {
             } else if let Some(&ch) = self.chars.get(id.saturating_sub(SPECIALS)) {
                 out.push(ch);
             } else {
-                return Err(Error::tokenizer(format!(
-                    "unknown token id {id} (vocab size {})",
-                    self.vocab_size()
-                )));
+                return Err(unknown_id(id, self.vocab_size()));
             }
         }
         Ok(out)
@@ -539,24 +536,11 @@ impl Tokenizer for BpeTokenizer {
                 continue;
             }
             let Some(piece) = self.token_bytes.get(id) else {
-                return Err(Error::tokenizer(format!(
-                    "unknown token id {id} (vocab size {})",
-                    self.vocab_size()
-                )));
+                return Err(unknown_id(id, self.vocab_size()));
             };
             bytes.extend_from_slice(piece);
         }
-        // Strict UTF-8: an invalid byte sequence is an error, never a
-        // `U+FFFD` replacement.
-        String::from_utf8(bytes).map_err(|err| {
-            Error::tokenizer_with(
-                format!(
-                    "decoded bytes are not valid UTF-8 at offset {}",
-                    err.utf8_error().valid_up_to()
-                ),
-                err,
-            )
-        })
+        utf8(bytes)
     }
 
     fn vocab_size(&self) -> usize {
@@ -590,6 +574,25 @@ fn initial_token_bytes() -> Vec<Vec<u8>> {
 /// Maps a raw byte to its base token id.
 fn byte_id(byte: u8) -> usize {
     SPECIALS + byte as usize
+}
+
+/// The error for an id outside the vocabulary.
+pub(super) fn unknown_id(id: usize, vocab_size: usize) -> Error {
+    Error::tokenizer(format!("unknown token id {id} (vocab size {vocab_size})"))
+}
+
+/// Strict UTF-8: an invalid byte sequence is an error, never a `U+FFFD`
+/// replacement.
+pub(super) fn utf8(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|err| {
+        Error::tokenizer_with(
+            format!(
+                "decoded bytes are not valid UTF-8 at offset {}",
+                err.utf8_error().valid_up_to()
+            ),
+            err,
+        )
+    })
 }
 
 /// Writes a tokenizer file: `vocab` is all the state the `kind` needs.
