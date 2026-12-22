@@ -16,7 +16,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState, MTLCopyAllDevices,
-    MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
 use crate::backend::{
@@ -34,6 +34,9 @@ const COMMIT_THRESHOLD: usize = 64;
 /// Threads per threadgroup to aim for; see [`threads_per_group`].
 const TARGET_THREADS_PER_GROUP: usize = 256;
 const PARALLEL_REDUCTION_WIDTH: usize = 256;
+/// The output tile and threadgroup size of the `gemm` shaders.
+const GEMM_BLOCK: usize = 32;
+const GEMM_THREADS: usize = 128;
 const MAX_GRID_SIZE: usize = u32::MAX as usize;
 type ContextResult = std::result::Result<Arc<Context>, String>;
 type ContextRegistry = Mutex<HashMap<usize, ContextResult>>;
@@ -145,6 +148,9 @@ struct Context {
     raw: MetalDevice,
     queue: MetalCommandQueue,
     library: MetalLibrary,
+    /// Whether the GPU multiplies `simdgroup` matrices, which the `gemm`
+    /// shaders are built on. Without it matmul uses the per-element kernel.
+    simdgroup_matrix: bool,
     pipelines: Mutex<HashMap<PipelineKey, Arc<MetalPipeline>>>,
     submission: Mutex<Submission>,
     pool: Mutex<BufferPool>,
@@ -267,7 +273,14 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
                 format!("invalid Metal device ordinal {ordinal}; no such device is available")
             })?
             .into();
+        // Every Apple-silicon Mac. Intel Macs and virtual machines are not in
+        // this family and may accept a shader they cannot run, so they also get
+        // the language version that keeps the newer atomics out.
+        let apple7 = raw.supportsFamily(MTLGPUFamily::Apple7);
         let options = MTLCompileOptions::new();
+        if !apple7 {
+            options.setLanguageVersion(MTLLanguageVersion::Version2_3);
+        }
         let source = NSString::from_str(SOURCE);
         let library: MetalLibrary = raw
             .newLibraryWithSource_options_error(&source, Some(&options))
@@ -298,6 +311,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             raw,
             queue,
             library,
+            simdgroup_matrix: apple7,
             pipelines: Mutex::new(HashMap::new()),
             submission: Mutex::new(Submission {
                 open: None,
@@ -1171,6 +1185,26 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
             .filter(|&i| rb[i] != 1)
             .map_or(0, |i| rhs.strides()[i] as u64);
     }
+    // Fold batch axes the rhs is broadcast over into the rows when the lhs
+    // walks them as one run: `[B, S, D] @ [D, E]`, every `Linear`, is a single
+    // `[B * S, D]` product rather than `B` small ones.
+    let mut rows = m as u64;
+    let mut row_stride = lhs.strides()[lr - 2] as u64;
+    while let (Some(&dim), Some(&step), Some(&0)) =
+        (batch.last(), lhs_batch.last(), rhs_batch.last())
+    {
+        if dim != 1 {
+            if rows == 1 {
+                row_stride = step;
+            } else if step != rows * row_stride {
+                break;
+            }
+            rows *= dim;
+        }
+        batch.pop();
+        lhs_batch.pop();
+        rhs_batch.pop();
+    }
     let batches = batch.iter().try_fold(1usize, |count, &dim| {
         count
             .checked_mul(dim as usize)
@@ -1180,7 +1214,7 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
             })
     })?;
     let len = batches
-        .checked_mul(m)
+        .checked_mul(rows as usize)
         .and_then(|value| value.checked_mul(n))
         .ok_or_else(|| Error::InvalidArg {
             op: "matmul",
@@ -1191,12 +1225,12 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
         lhs_batch,
         rhs_batch,
         params: [
-            m as u64,
+            rows,
             k as u64,
             n as u64,
             lhs.offset() as u64,
             rhs.offset() as u64,
-            lhs.strides()[lr - 2] as u64,
+            row_stride,
             lhs.strides()[lr - 1] as u64,
             rhs.strides()[rr - 2] as u64,
             rhs.strides()[rr - 1] as u64,
@@ -1607,6 +1641,58 @@ impl MetalBackend {
             Storage::Metal(next_m),
             Storage::Metal(next_v),
         ])
+    }
+
+    /// `gemm` allows the simdgroup-matrix shader, which needs GPU support.
+    fn matmul_with(&self, lhs: View<'_>, rhs: View<'_>, gemm: bool) -> Result<Storage> {
+        let dtype = same_dtype("matmul", &[lhs, rhs])?;
+        if dtype == DType::Bool {
+            return Err(unsupported("matmul", lhs));
+        }
+        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
+        let context = context(self.ordinal)?;
+        check_context("matmul", &context, &[lhs, rhs])?;
+        let a = metal_storage("matmul", self.ordinal, lhs)?;
+        let b = metal_storage("matmul", self.ordinal, rhs)?;
+        let output = output_for(&context, dtype, plan.len)?;
+        // The shader counts rows, columns, and depth in 32 bits.
+        let gemm = gemm
+            && matches!(dtype, DType::F16 | DType::F32)
+            && plan.params[..3].iter().all(|&dim| dim <= i32::MAX as u64);
+        let pipe = pipeline_typed(&context, if gemm { "gemm" } else { "matmul" }, dtype)?;
+        let set_args = |encoder: &MetalEncoderRef| {
+            encoder.set_buffer(0, Some(&a.buffer), 0);
+            encoder.set_buffer(1, Some(&b.buffer), 0);
+            encoder.set_buffer(2, Some(&output.buffer), 0);
+            set_bytes(encoder, 3, &plan.batch);
+            set_bytes(encoder, 4, &plan.lhs_batch);
+            set_bytes(encoder, 5, &plan.rhs_batch);
+            set_bytes(encoder, 6, &[plan.batch.len() as u32]);
+            set_bytes(encoder, 7, &plan.params);
+            set_bytes(encoder, 8, &[plan.len as u64]);
+        };
+        let resources = [&a.buffer, &b.buffer, &output.buffer];
+        if gemm && plan.len != 0 {
+            encode_threadgroups(
+                &context,
+                &pipe,
+                MTLSize {
+                    width: (plan.params[2] as usize).div_ceil(GEMM_BLOCK),
+                    height: (plan.params[0] as usize).div_ceil(GEMM_BLOCK),
+                    depth: plan.batches,
+                },
+                MTLSize {
+                    width: GEMM_THREADS,
+                    height: 1,
+                    depth: 1,
+                },
+                &resources,
+                set_args,
+            )?;
+        } else {
+            encode(&context, &pipe, plan.len, &resources, set_args)?;
+        }
+        Ok(Storage::Metal(output))
     }
 
     /// The shared body of `index_add` and `scatter_add`: copy `x`, then let one
@@ -2204,66 +2290,8 @@ impl BackendOps for MetalBackend {
         Ok(Storage::Metal(output))
     }
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
-        let dtype = same_dtype("matmul", &[lhs, rhs])?;
-        if dtype == DType::Bool {
-            return Err(unsupported("matmul", lhs));
-        }
-        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
-        let context = context(self.ordinal)?;
-        check_context("matmul", &context, &[lhs, rhs])?;
-        let a = metal_storage("matmul", self.ordinal, lhs)?;
-        let b = metal_storage("matmul", self.ordinal, rhs)?;
-        let output = output_for(&context, dtype, plan.len)?;
-        // A partial 16x16 tile costs more than the scalar kernel for the tiny
-        // projections used by small transformers. Keep that latency path while
-        // tiling matrices large enough to reuse each loaded value.
-        let tiled = matches!(dtype, DType::F16 | DType::F32)
-            && plan.params[0] >= 16
-            && plan.params[1] >= 16
-            && plan.params[2] >= 16;
-        let pipe = pipeline_typed(
-            &context,
-            if tiled { "matmul_tiled" } else { "matmul" },
-            dtype,
-        )?;
-        let set_args = |encoder: &MetalEncoderRef| {
-            encoder.set_buffer(0, Some(&a.buffer), 0);
-            encoder.set_buffer(1, Some(&b.buffer), 0);
-            encoder.set_buffer(2, Some(&output.buffer), 0);
-            set_bytes(encoder, 3, &plan.batch);
-            set_bytes(encoder, 4, &plan.lhs_batch);
-            set_bytes(encoder, 5, &plan.rhs_batch);
-            set_bytes(encoder, 6, &[plan.batch.len() as u32]);
-            set_bytes(encoder, 7, &plan.params);
-            set_bytes(encoder, 8, &[plan.len as u64]);
-        };
-        if tiled && plan.len != 0 {
-            encode_threadgroups(
-                &context,
-                &pipe,
-                MTLSize {
-                    width: plan.params[2].div_ceil(16) as usize,
-                    height: plan.params[0].div_ceil(16) as usize,
-                    depth: plan.batches,
-                },
-                MTLSize {
-                    width: 16,
-                    height: 16,
-                    depth: 1,
-                },
-                &[&a.buffer, &b.buffer, &output.buffer],
-                set_args,
-            )?;
-        } else {
-            encode(
-                &context,
-                &pipe,
-                plan.len,
-                &[&a.buffer, &b.buffer, &output.buffer],
-                set_args,
-            )?;
-        }
-        Ok(Storage::Metal(output))
+        let gemm = context(self.ordinal)?.simdgroup_matrix;
+        self.matmul_with(lhs, rhs, gemm)
     }
     fn index_select(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
         supported_dtype("index_select", x.dtype(), x.device())?;

@@ -11,6 +11,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   per source element instead of scanning every index per output, for every
   dtype and layout. When an index repeats, the last bits of a float sum can now
   differ between runs on Metal, as they already could on CUDA.
+- Metal matmul uses `simdgroup` matrices on Apple silicon, about 3-5x faster
+  than before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product.
+- Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 
 ### Fixed
 

@@ -933,8 +933,9 @@ fn i64_scatter_carries_between_words() {
     assert_eq!(host_i64s(&out, &[1], METAL), vec![want]);
 }
 
-/// The shaders are compiled by whatever macOS the process runs on, so features
-/// newer than MSL 2.3 have to stay behind `__METAL_VERSION__`.
+/// GPUs outside the Apple7 family compile the shaders as MSL 2.3, the oldest
+/// version with `ulong` buffers, so anything newer has to stay behind
+/// `__METAL_VERSION__`. Nothing else here takes that path on Apple silicon.
 #[test]
 fn shaders_compile_for_older_metal_language_versions() {
     let Some(_lane) = hardware_lane() else { return };
@@ -1033,4 +1034,115 @@ fn dense_bool_select_and_gather_run_on_metal() {
         mask.gather(1, &picks).unwrap().to_vec::<bool>().unwrap(),
         [false, true, true]
     );
+}
+
+/// Every way a matmul can miss the 8x8, 16-deep, 32-wide blocking, in both
+/// float kernels and through both operand transposes. The inputs are small
+/// integers, so the products are exact and the comparison is equality.
+#[test]
+fn matmul_kernels_match_cpu_around_every_block_edge() {
+    let Some(_lane) = hardware_lane() else { return };
+    let metal = super::MetalBackend { ordinal: 0 };
+    let operand = |dtype, rows: usize, cols: usize, transposed: bool, device: &Device| {
+        if transposed {
+            small_integers(dtype, &[cols, rows], device)
+                .transpose(0, 1)
+                .unwrap()
+        } else {
+            small_integers(dtype, &[rows, cols], device)
+        }
+    };
+    for dtype in [DType::F32, DType::F16] {
+        for m in [1usize, 8, 17, 33] {
+            for k in [1usize, 15, 16, 33] {
+                for n in [1usize, 9, 32, 40] {
+                    let flags = [(false, false), (false, true), (true, false), (true, true)];
+                    for (lt, rt) in flags {
+                        let cpu = operand(dtype, m, k, lt, &Device::Cpu)
+                            .matmul(&operand(dtype, k, n, rt, &Device::Cpu))
+                            .unwrap()
+                            .to_dtype(DType::I64)
+                            .unwrap()
+                            .to_vec::<i64>()
+                            .unwrap();
+                        let lhs = operand(dtype, m, k, lt, &METAL);
+                        let rhs = operand(dtype, k, n, rt, &METAL);
+                        for gemm in [true, false] {
+                            let out = metal.matmul_with(lhs.view(), rhs.view(), gemm).unwrap();
+                            assert_eq!(
+                                host_i64s(&out, &[m, n], METAL),
+                                cpu,
+                                "{dtype} {m}x{k}x{n} lhs^T={lt} rhs^T={rt} gemm={gemm}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Batch strides: which broadcasts fold into one tall product, and which must
+/// not (a permuted or offset lhs is not one run of rows).
+#[test]
+fn batched_matmuls_match_cpu_whether_or_not_they_fold() {
+    let Some(_lane) = hardware_lane() else { return };
+    let run = |device: &Device| {
+        let f = |dims: &[usize]| small_integers(DType::F32, dims, device);
+        let weight = f(&[20, 17]).transpose(0, 1).unwrap();
+        let cases = [
+            // `Linear` over a batch, dense and through awkward views.
+            (f(&[3, 5, 17]), weight.clone()),
+            (f(&[2, 3, 5, 17]), weight.clone()),
+            (f(&[5, 3, 17]).transpose(0, 1).unwrap(), weight.clone()),
+            (f(&[4, 9, 17]).narrow(1, 2, 5).unwrap(), weight.clone()),
+            (f(&[4, 1, 17]), weight.clone()),
+            (f(&[1, 5, 17]).broadcast_to([3, 5, 17]).unwrap(), weight),
+            // Batched on both sides, and broadcast from either.
+            (f(&[2, 3, 9, 17]), f(&[2, 3, 17, 10])),
+            (f(&[2, 1, 9, 17]), f(&[1, 3, 17, 10])),
+            (f(&[2, 3, 9, 17]), f(&[2, 1, 17, 10])),
+            (f(&[9, 17]), f(&[4, 17, 10])),
+        ];
+        cases.map(|(lhs, rhs)| {
+            let out = lhs.matmul(&rhs).unwrap();
+            // The op layer derives the shape itself, so a kernel that sized
+            // its output wrongly would be read past the end unnoticed.
+            assert_eq!(out.view().storage().len(), out.num_elements());
+            out.to_vec::<f32>().unwrap()
+        })
+    };
+    for (case, (cpu, metal)) in run(&Device::Cpu).iter().zip(run(&METAL)).enumerate() {
+        assert_eq!(cpu, &metal, "case {case}");
+    }
+    // An empty inner dimension is a sum over nothing, not garbage.
+    let empty = |dims: [usize; 2]| Tensor::zeros(dims, DType::F32, &METAL).unwrap();
+    let zeros = empty([3, 0]).matmul(&empty([0, 5])).unwrap();
+    assert_eq!(zeros.to_vec::<f32>().unwrap(), vec![0.0; 15]);
+}
+
+/// The ragged edge is packed with zeros. Those must never meet an infinity
+/// (`0 * inf` is NaN) or spread one row's NaN to the row packed beside it.
+#[test]
+fn matmul_padding_does_not_spread_non_finite_values() {
+    let Some(_lane) = hardware_lane() else { return };
+    let run = |device: &Device| {
+        let mut lhs = vec![1.0f32; 9 * 9];
+        lhs[8 * 9 + 8] = f32::INFINITY;
+        lhs[3 * 9 + 2] = f32::NAN;
+        let mut rhs = vec![1.0f32; 9 * 9];
+        rhs[8 * 9 + 8] = f32::NEG_INFINITY;
+        Tensor::from_vec(lhs, [9, 9], device)
+            .unwrap()
+            .matmul(&Tensor::from_vec(rhs, [9, 9], device).unwrap())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+    };
+    for (at, (cpu, metal)) in run(&Device::Cpu).iter().zip(run(&METAL)).enumerate() {
+        assert!(
+            *cpu == metal || (cpu.is_nan() && metal.is_nan()),
+            "element {at}: cpu {cpu} vs metal {metal}"
+        );
+    }
 }

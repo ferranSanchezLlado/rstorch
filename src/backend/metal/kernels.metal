@@ -194,32 +194,64 @@ NUMERIC_KERNELS(half, float, f16, IDENTITY_F32, FROM_F16, NORMAL_ADD, NORMAL_SUB
 NUMERIC_KERNELS(float, float, f32, IDENTITY_F32, FROM_F32, NORMAL_ADD, NORMAL_SUB, NORMAL_MUL, FLOAT_DIV)
 NUMERIC_KERNELS(long, long, i64, IDENTITY_I64, FROM_I64, WRAP_ADD, WRAP_SUB, WRAP_MUL, INT_DIV)
 
-#define MATMUL_TILE 16
-#define TILED_MATMUL(TYPE, NAME, TO_ACC, FROM_ACC) \
-kernel void matmul_tiled_##NAME( \
+// Blocked matmul over 8x8 simdgroup matrices. A threadgroup owns one
+// GEMM_BLOCK-square tile of the output, split between four simdgroups of 2x2
+// matrices each. Its threads pack GEMM_DEPTH columns of `lhs` and rows of `rhs`
+// at a time, which is where strides, transposes, F16 widening, and the ragged
+// edges (packed as zeros) are dealt with; the multiply only sees dense floats.
+#define GEMM_BLOCK 32
+#define GEMM_DEPTH 16
+#define GEMM_THREADS 128
+#define GEMM_KERNEL(TYPE, NAME, FROM_ACC) \
+kernel void gemm_##NAME( \
     device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device TYPE* out [[buffer(2)]], \
     constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
-    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], constant ulong& len [[buffer(8)]], \
-    uint3 group [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]]) { \
-    threadgroup float lhs_tile[MATMUL_TILE * MATMUL_TILE]; \
-    threadgroup float rhs_tile[MATMUL_TILE * MATMUL_TILE]; \
-    ulong m=p[0],k=p[1],n=p[2],batch=group.z,row=ulong(group.y)*MATMUL_TILE+tid.y,col=ulong(group.x)*MATMUL_TILE+tid.x; \
-    ulong li=p[3],ri=p[4],b=batch; \
-    for(uint a=br;a>0;--a){ulong dim=bd[a-1],c=dim==0?0:b%dim;if(dim)b/=dim;li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
-    float acc=0.0f; \
-    for(ulong tile=0;tile<k;tile+=MATMUL_TILE){ \
-        ulong lq=tile+tid.x,rq=tile+tid.y; \
-        lhs_tile[tid.y*MATMUL_TILE+tid.x]=(row<m&&lq<k)?TO_ACC(lhs[li+row*p[5]+lq*p[6]]):0.0f; \
-        rhs_tile[tid.y*MATMUL_TILE+tid.x]=(rq<k&&col<n)?TO_ACC(rhs[ri+rq*p[7]+col*p[8]]):0.0f; \
+    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], \
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float a[GEMM_BLOCK * GEMM_DEPTH]; \
+    threadgroup float b[GEMM_DEPTH * GEMM_BLOCK]; \
+    threadgroup float c[GEMM_BLOCK * GEMM_BLOCK]; \
+    uint m = uint(p[0]), k = uint(p[1]), n = uint(p[2]), row = group.y * GEMM_BLOCK, col = group.x * GEMM_BLOCK; \
+    ulong li = p[3], ri = p[4]; uint rest = group.z; \
+    for (uint x = br; x > 0; --x) { ulong at = take_coord(rest, bd[x - 1]); li += at * lbs[x - 1]; ri += at * rbs[x - 1]; } \
+    /* Each thread packs four neighbouring elements of either operand. */ \
+    uint ar = tid / (GEMM_DEPTH / 4), ac = tid % (GEMM_DEPTH / 4) * 4; \
+    uint bq = tid / (GEMM_BLOCK / 4), bc = tid % (GEMM_BLOCK / 4) * 4; \
+    device const TYPE* lrow = lhs + li + (row + ar) * p[5]; \
+    device const TYPE* rcol = rhs + ri + (col + bc) * p[8]; \
+    uint sr = sg / 2 * 16, sc = sg % 2 * 16; \
+    simdgroup_float8x8 acc[2][2]; \
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    for (uint q = 0; q < k; q += GEMM_DEPTH) { \
+        for (uint i = 0; i < 4; ++i) { \
+            a[ar * GEMM_DEPTH + ac + i] = row + ar < m && q + ac + i < k ? float(lrow[(q + ac + i) * p[6]]) : 0.0f; \
+            b[bq * GEMM_BLOCK + bc + i] = q + bq < k && col + bc + i < n ? float(rcol[(q + bq) * p[7] + i * p[8]]) : 0.0f; \
+        } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
-        for(uint q=0;q<MATMUL_TILE;++q) acc+=lhs_tile[tid.y*MATMUL_TILE+q]*rhs_tile[q*MATMUL_TILE+tid.x]; \
+        for (uint d = 0; d < GEMM_DEPTH; d += 8) { \
+            simdgroup_float8x8 left[2], right[2]; \
+            for (uint i = 0; i < 2; ++i) { \
+                simdgroup_load(left[i], a + (sr + i * 8) * GEMM_DEPTH + d, GEMM_DEPTH); \
+                simdgroup_load(right[i], b + d * GEMM_BLOCK + sc + i * 8, GEMM_BLOCK); \
+            } \
+            for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) \
+                simdgroup_multiply_accumulate(acc[i][j], left[i], right[j], acc[i][j]); \
+        } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
-    ulong index=(batch*m+row)*n+col; \
-    if(row<m&&col<n&&index<len)out[index]=FROM_ACC(acc); \
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) \
+        simdgroup_store(acc[i][j], c + (sr + i * 8) * GEMM_BLOCK + sc + j * 8, GEMM_BLOCK); \
+    simdgroup_barrier(mem_flags::mem_threadgroup); \
+    /* Each simdgroup writes back its own 16x16 quarter, eight per lane. */ \
+    uint r = sr + lane / 2; ulong base = (ulong(group.z) * m + row + r) * n + col; \
+    if (row + r < m) for (uint i = 0; i < 8; ++i) { \
+        uint at = sc + lane % 2 * 8 + i; \
+        if (col + at < n) out[base + at] = FROM_ACC(c[r * GEMM_BLOCK + at]); \
+    } \
 }
-TILED_MATMUL(half, f16, IDENTITY_F32, FROM_F16)
-TILED_MATMUL(float, f32, IDENTITY_F32, FROM_F32)
+GEMM_KERNEL(half, f16, FROM_F16)
+GEMM_KERNEL(float, f32, FROM_F32)
 
 kernel void compare_bool(
     device const uchar* lhs [[buffer(0)]], device const uchar* rhs [[buffer(1)]],
