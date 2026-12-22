@@ -1,0 +1,27 @@
+#![cfg(all(feature = "metal", target_os = "macos"))]
+
+use rstorch::prelude::*;
+
+#[path = "common/metal.rs"]
+mod gpu;
+
+#[path = "common/workloads.rs"]
+mod workloads;
+
+const DEVICE: Device = Device::Metal(0);
+
+#[test]
+fn classifier_matches_cpu() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    workloads::classifier_matches_cpu(&DEVICE)
+}
+
+#[test]
+fn transformer_matches_cpu() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    workloads::transformer_matches_cpu(&DEVICE)
+}
