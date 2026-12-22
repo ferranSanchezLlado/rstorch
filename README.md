@@ -60,7 +60,7 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 | Area | Contents |
 |---|---|
 | Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
-| Autograd | Reverse-mode gradients, input gradients, gradient norms, clipping, scaling, and merging |
+| Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
 | `nn` | Linear, convolution/pooling, activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |

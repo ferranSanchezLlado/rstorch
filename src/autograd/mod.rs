@@ -955,6 +955,9 @@ impl Grads {
     /// The gradient with respect to `param` (a clone of the stored handle;
     /// gradients are cheap `Arc`-backed tensors).
     ///
+    /// It carries no graph: a loss term built from it adds no second-order
+    /// gradient (see [`Tensor::backward`](crate::Tensor::backward)).
+    ///
     /// # Errors
     ///
     /// [`Error::NotTraced`] (`op: "wrt"`) when this `Grads` holds nothing for
@@ -973,6 +976,9 @@ impl Grads {
     /// `input` must be the tensor returned by
     /// [`Tensor::traced`](crate::Tensor::traced) **and** the one used in the
     /// computation.
+    ///
+    /// It carries no graph: a loss term built from it adds no second-order
+    /// gradient (see [`Tensor::backward`](crate::Tensor::backward)).
     ///
     /// # Errors
     ///

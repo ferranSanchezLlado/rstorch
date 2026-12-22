@@ -231,6 +231,14 @@ impl Tensor {
     /// saved, for as long as this tensor lives. A training step that is done
     /// with its loss should call [`into_backward`](Tensor::into_backward).
     ///
+    /// # Gradients are first-order
+    ///
+    /// The returned gradients are plain values that carry no graph. A loss term
+    /// built from one, such as a gradient penalty, is a constant to a later
+    /// `backward`: it contributes no second-order terms to any parameter's
+    /// gradient, and if nothing else in that loss is traced the call is an
+    /// [`Error::NotTraced`](crate::Error::NotTraced).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::NotTraced`](crate::Error::NotTraced) if `self`
