@@ -1,20 +1,29 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Take the innermost coordinate off a row-major index: returns `rest % dim` and
+// leaves `rest / dim`.
+//
+// Logical indices are 32-bit on purpose. The GPU has no 64-bit divider, and the
+// emulation made strided kernels 5-8x slower; even an untaken 64-bit branch here
+// costs as much. Every kernel decodes a thread position, and a dispatch is
+// capped at `u32::MAX` threads, so nothing is lost. Strides and offsets stay
+// 64-bit: a small view may sit deep inside a larger buffer.
+static uint take_coord(thread uint& rest, ulong dim) {
+    uint value = rest, size = uint(dim);
+    rest = value / size;
+    return value - rest * size;
+}
+
 static ulong view_offset(
-    ulong logical,
+    uint logical,
     constant ulong* dims,
     constant ulong* strides,
     uint rank,
     ulong offset
 ) {
-    for (uint axis = rank; axis > 0; --axis) {
-        ulong dim = dims[axis - 1];
-        if (dim != 0) {
-            offset += (logical % dim) * strides[axis - 1];
-            logical /= dim;
-        }
-    }
+    for (uint axis = rank; axis > 0; --axis)
+        offset += take_coord(logical, dims[axis - 1]) * strides[axis - 1];
     return offset;
 }
 
@@ -55,28 +64,21 @@ COPY_KERNEL(float, f32)
 COPY_KERNEL(long, i64)
 COPY_KERNEL(uchar, bool)
 
-static ulong logical_coord(ulong logical, constant ulong* dims, uint rank, uint wanted) {
+static uint logical_coord(uint logical, constant ulong* dims, uint rank, uint wanted) {
     for (uint axis = rank; axis > 0; --axis) {
-        ulong dim = dims[axis - 1];
-        ulong coord = dim == 0 ? 0 : logical % dim;
+        uint coord = take_coord(logical, dims[axis - 1]);
         if (axis - 1 == wanted) return coord;
-        if (dim != 0) logical /= dim;
     }
     return 0;
 }
 
 static ulong reduced_offset(
-    ulong outer, constant ulong* dims, constant ulong* strides,
+    uint outer, constant ulong* dims, constant ulong* strides,
     uint rank, uint reduced_axis, ulong offset
 ) {
     for (uint axis = rank; axis > 0; --axis) {
         uint a = axis - 1;
-        if (a == reduced_axis) continue;
-        ulong dim = dims[a];
-        if (dim != 0) {
-            offset += (outer % dim) * strides[a];
-            outer /= dim;
-        }
+        if (a != reduced_axis) offset += take_coord(outer, dims[a]) * strides[a];
     }
     return offset;
 }
@@ -168,9 +170,9 @@ kernel void matmul_##NAME( \
     constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
     constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], constant ulong& len [[buffer(8)]], \
     uint gid [[thread_position_in_grid]]) { \
-    if(gid>=len)return; ulong m=p[0],k=p[1],n=p[2],lo=p[3],ro=p[4]; ulong batch=gid/(m*n),within=gid%(m*n); \
-    ulong li=lo,ri=ro,b=batch; for(uint a=br;a>0;--a){ulong dim=bd[a-1],c=dim==0?0:b%dim;if(dim)b/=dim;li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
-    ulong row=within/n,col=within%n; ACC acc=ACC(0); for(ulong q=0;q<k;q++)acc+=TO_ACC(lhs[li+row*p[5]+q*p[6]])*TO_ACC(rhs[ri+q*p[7]+col*p[8]]); \
+    if(gid>=len)return; ulong m=p[0],k=p[1],n=p[2],lo=p[3],ro=p[4]; uint rest=gid; ulong col=take_coord(rest,n),row=take_coord(rest,m),li=lo,ri=ro; \
+    for(uint a=br;a>0;--a){ulong c=take_coord(rest,bd[a-1]);li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
+    ACC acc=ACC(0); for(ulong q=0;q<k;q++)acc+=TO_ACC(lhs[li+row*p[5]+q*p[6]])*TO_ACC(rhs[ri+q*p[7]+col*p[8]]); \
     out[gid]=FROM_ACC(acc); \
 }
 
@@ -351,8 +353,8 @@ INDEX_KERNELS(float,f32)
 INDEX_KERNELS(long,i64)
 
 #define CONTIGUOUS_INDEX_KERNELS(TYPE, NAME) \
-kernel void index_select_axis0_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& inner [[buffer(4)]],constant ulong& rows [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong q=gid/inner,c=gid%inner,pick=ulong(idx[q]);out[gid]=pick<rows?x[pick*inner+c]:TYPE(0);}} \
-kernel void gather_last_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& classes [[buffer(4)]],constant ulong& picks [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong row=gid/picks,pick=ulong(idx[gid]);out[gid]=pick<classes?x[row*classes+pick]:TYPE(0);}}
+kernel void index_select_axis0_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& inner [[buffer(4)]],constant ulong& rows [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){uint q=gid,c=take_coord(q,inner);ulong pick=ulong(idx[q]);out[gid]=pick<rows?x[pick*inner+c]:TYPE(0);}} \
+kernel void gather_last_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& classes [[buffer(4)]],constant ulong& picks [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){uint row=gid;take_coord(row,picks);ulong pick=ulong(idx[gid]);out[gid]=pick<classes?x[row*classes+pick]:TYPE(0);}}
 CONTIGUOUS_INDEX_KERNELS(half,f16)
 CONTIGUOUS_INDEX_KERNELS(float,f32)
 CONTIGUOUS_INDEX_KERNELS(long,i64)
@@ -395,9 +397,9 @@ kernel void scatter_add_##NAME(device const long* idx [[buffer(0)]], device cons
     constant ulong* src_strides [[buffer(5)]], constant ulong* out_strides [[buffer(6)]], \
     constant ScatterParams& p [[buffer(7)]], uint gid [[thread_position_in_grid]]) { \
     if (gid >= p.len) return; \
-    ulong rest = gid, at = p.idx_offset, from = p.src_offset, to = 0; \
+    uint rest = gid; ulong at = p.idx_offset, from = p.src_offset, to = 0; \
     for (uint a = p.rank; a > 0; --a) { \
-        ulong c = rest % dims[a - 1]; rest /= dims[a - 1]; \
+        ulong c = take_coord(rest, dims[a - 1]); \
         at += c * idx_strides[a - 1]; from += c * src_strides[a - 1]; \
         if (a - 1 != p.axis) to += c * out_strides[a - 1]; \
     } \
@@ -448,7 +450,7 @@ CONV_KERNELS(long,long,i64,IDENTITY_I64,FROM_I64)
 #define FUSED_FLOAT(TYPE, NAME, FROM) \
 kernel void softmax_##NAME(device const TYPE* x [[buffer(0)]],device TYPE* out [[buffer(1)]],constant ulong* d [[buffer(2)]],constant ulong* s [[buffer(3)]],constant uint& r [[buffer(4)]],constant ulong& off [[buffer(5)]],constant ulong& rows [[buffer(6)]],constant ulong& width [[buffer(7)]],uint row [[thread_position_in_grid]]){if(row>=rows)return;ulong base=reduced_offset(row,d,s,r,r-1,off);float peak=-INFINITY;bool nan=false;for(ulong c=0;c<width;c++){float v=float(x[base+c*s[r-1]]);nan|=isnan(v);peak=max(peak,v);}if(nan){for(ulong c=0;c<width;c++)out[row*width+c]=FROM(NAN);return;}if(peak==-INFINITY){for(ulong c=0;c<width;c++)out[row*width+c]=FROM(0);return;}float sum=0;for(ulong c=0;c<width;c++)sum+=exp(float(x[base+c*s[r-1]])-peak);for(ulong c=0;c<width;c++)out[row*width+c]=FROM(exp(float(x[base+c*s[r-1]])-peak)/sum);} \
 kernel void layer_norm_##NAME(device const TYPE* x [[buffer(0)]],device const TYPE* w [[buffer(1)]],device const TYPE* b [[buffer(2)]],device TYPE* out [[buffer(3)]],device float* xhat [[buffer(4)]],device float* invout [[buffer(5)]],constant ulong* xd [[buffer(6)]],constant ulong* xs [[buffer(7)]],constant uint& xr [[buffer(8)]],constant ulong& xo [[buffer(9)]],constant ulong* ws [[buffer(10)]],constant ulong& woff [[buffer(11)]],constant ulong* bs [[buffer(12)]],constant ulong& boff [[buffer(13)]],constant ulong& rows [[buffer(14)]],constant ulong& width [[buffer(15)]],constant float& eps [[buffer(16)]],constant uint& save [[buffer(17)]],uint row [[thread_position_in_grid]]){if(row>=rows)return;ulong base=reduced_offset(row,xd,xs,xr,xr-1,xo);float mean=0;for(ulong c=0;c<width;c++)mean+=float(x[base+c*xs[xr-1]]);mean/=float(width);float var=0;for(ulong c=0;c<width;c++){float z=float(x[base+c*xs[xr-1]])-mean;var+=z*z;}float inv=rsqrt(var/float(width)+eps);if(save)invout[row]=inv;for(ulong c=0;c<width;c++){float z=(float(x[base+c*xs[xr-1]])-mean)*inv;if(save)xhat[row*width+c]=z;out[row*width+c]=FROM(z*float(w[woff+c*ws[0]])+float(b[boff+c*bs[0]]));}} \
-kernel void layer_norm_backward_##NAME(device const TYPE* g [[buffer(0)]],device const float* xhat [[buffer(1)]],device const float* inv [[buffer(2)]],device const TYPE* w [[buffer(3)]],device TYPE* out [[buffer(4)]],constant ulong* gd [[buffer(5)]],constant ulong* gs [[buffer(6)]],constant uint& gr [[buffer(7)]],constant ulong& go [[buffer(8)]],constant ulong* hd [[buffer(9)]],constant ulong* hs [[buffer(10)]],constant uint& hr [[buffer(11)]],constant ulong& ho [[buffer(12)]],constant ulong* is [[buffer(13)]],constant ulong& io [[buffer(14)]],constant ulong* ws [[buffer(15)]],constant ulong& wo [[buffer(16)]],constant ulong& rows [[buffer(17)]],constant ulong& width [[buffer(18)]],uint row [[thread_position_in_grid]]){if(row>=rows)return;float sum=0,sumh=0;for(ulong c=0;c<width;c++){float dy=float(g[view_offset(row*width+c,gd,gs,gr,go)])*float(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];sum+=dy;sumh+=dy*h;}float iv=inv[io+row];for(ulong c=0;c<width;c++){float dy=float(g[view_offset(row*width+c,gd,gs,gr,go)])*float(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/float(width)));}}
+kernel void layer_norm_backward_##NAME(device const TYPE* g [[buffer(0)]],device const float* xhat [[buffer(1)]],device const float* inv [[buffer(2)]],device const TYPE* w [[buffer(3)]],device TYPE* out [[buffer(4)]],constant ulong* gd [[buffer(5)]],constant ulong* gs [[buffer(6)]],constant uint& gr [[buffer(7)]],constant ulong& go [[buffer(8)]],constant ulong* hd [[buffer(9)]],constant ulong* hs [[buffer(10)]],constant uint& hr [[buffer(11)]],constant ulong& ho [[buffer(12)]],constant ulong* is [[buffer(13)]],constant ulong& io [[buffer(14)]],constant ulong* ws [[buffer(15)]],constant ulong& wo [[buffer(16)]],constant ulong& rows [[buffer(17)]],constant ulong& width [[buffer(18)]],uint row [[thread_position_in_grid]]){if(row>=rows)return;ulong gb=reduced_offset(row,gd,gs,gr,gr-1,go),hb=reduced_offset(row,hd,hs,hr,hr-1,ho);float sum=0,sumh=0;for(ulong c=0;c<width;c++){float dy=float(g[gb+c*gs[gr-1]])*float(w[wo+c*ws[0]]),h=xhat[hb+c*hs[hr-1]];sum+=dy;sumh+=dy*h;}float iv=inv[io+row];for(ulong c=0;c<width;c++){float dy=float(g[gb+c*gs[gr-1]])*float(w[wo+c*ws[0]]),h=xhat[hb+c*hs[hr-1]];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/float(width)));}}
 FUSED_FLOAT(half,f16,FROM_F16)
 FUSED_FLOAT(float,f32,FROM_F32)
 
@@ -493,7 +495,7 @@ static float parallel_min(float value, uint tid, threadgroup float* scratch) {
 kernel void reduce_parallel_##NAME(device const TYPE* x [[buffer(0)]],device TYPE* out [[buffer(1)]],constant ulong* d [[buffer(2)]],constant ulong* s [[buffer(3)]],constant uint& r [[buffer(4)]],constant ulong& off [[buffer(5)]],constant ulong& out_len [[buffer(6)]],constant uint& axis [[buffer(7)]],constant uint& op [[buffer(8)]],uint row [[threadgroup_position_in_grid]],uint tid [[thread_position_in_threadgroup]]){threadgroup float vals[PARALLEL_WIDTH];threadgroup float flags[PARALLEL_WIDTH];if(row>=out_len)return;ulong n=d[axis],base=reduced_offset(row,d,s,r,axis,off);float acc=op<2?0.0f:(op==2?-INFINITY:INFINITY),nan=0.0f;for(ulong i=tid;i<n;i+=PARALLEL_WIDTH){float v=float(x[base+i*s[axis]]);nan+=float(isnan(v));if(op<2)acc+=v;else if(op==2)acc=max(acc,v);else acc=min(acc,v);}nan=parallel_sum(nan,tid,flags);acc=op<2?parallel_sum(acc,tid,vals):(op==2?parallel_max(acc,tid,vals):parallel_min(acc,tid,vals));if(tid==0){float v=nan>0.0f?NAN:acc;if(op==1)v/=float(n);out[row]=FROM(v);}} \
 kernel void softmax_parallel_##NAME(device const TYPE* x [[buffer(0)]],device TYPE* out [[buffer(1)]],constant ulong* d [[buffer(2)]],constant ulong* s [[buffer(3)]],constant uint& r [[buffer(4)]],constant ulong& off [[buffer(5)]],constant ulong& rows [[buffer(6)]],constant ulong& width [[buffer(7)]],uint row [[threadgroup_position_in_grid]],uint tid [[thread_position_in_threadgroup]]){threadgroup float vals[PARALLEL_WIDTH];threadgroup float flags[PARALLEL_WIDTH];if(row>=rows)return;ulong base=reduced_offset(row,d,s,r,r-1,off);float peak=-INFINITY,nan=0.0f;for(ulong c=tid;c<width;c+=PARALLEL_WIDTH){float v=float(x[base+c*s[r-1]]);nan+=float(isnan(v));peak=max(peak,v);}peak=parallel_max(peak,tid,vals);nan=parallel_sum(nan,tid,flags);float sum=0.0f;if(nan==0.0f&&peak!=-INFINITY)for(ulong c=tid;c<width;c+=PARALLEL_WIDTH)sum+=exp(float(x[base+c*s[r-1]])-peak);sum=parallel_sum(sum,tid,vals);for(ulong c=tid;c<width;c+=PARALLEL_WIDTH)out[row*width+c]=nan>0.0f?FROM(NAN):(peak==-INFINITY?FROM(0):FROM(exp(float(x[base+c*s[r-1]])-peak)/sum));} \
 kernel void layer_norm_parallel_##NAME(device const TYPE* x [[buffer(0)]],device const TYPE* w [[buffer(1)]],device const TYPE* b [[buffer(2)]],device TYPE* out [[buffer(3)]],device float* xhat [[buffer(4)]],device float* invout [[buffer(5)]],constant ulong* xd [[buffer(6)]],constant ulong* xs [[buffer(7)]],constant uint& xr [[buffer(8)]],constant ulong& xo [[buffer(9)]],constant ulong* ws [[buffer(10)]],constant ulong& woff [[buffer(11)]],constant ulong* bs [[buffer(12)]],constant ulong& boff [[buffer(13)]],constant ulong& rows [[buffer(14)]],constant ulong& width [[buffer(15)]],constant float& eps [[buffer(16)]],constant uint& save [[buffer(17)]],uint row [[threadgroup_position_in_grid]],uint tid [[thread_position_in_threadgroup]]){threadgroup float vals[PARALLEL_WIDTH];if(row>=rows)return;ulong base=reduced_offset(row,xd,xs,xr,xr-1,xo);float sum=0.0f;for(ulong c=tid;c<width;c+=PARALLEL_WIDTH)sum+=float(x[base+c*xs[xr-1]]);float mean=parallel_sum(sum,tid,vals)/float(width),var=0.0f;for(ulong c=tid;c<width;c+=PARALLEL_WIDTH){float z=float(x[base+c*xs[xr-1]])-mean;var+=z*z;}float inv=rsqrt(parallel_sum(var,tid,vals)/float(width)+eps);if(save&&tid==0)invout[row]=inv;for(ulong c=tid;c<width;c+=PARALLEL_WIDTH){float z=(float(x[base+c*xs[xr-1]])-mean)*inv;if(save)xhat[row*width+c]=z;out[row*width+c]=FROM(z*float(w[woff+c*ws[0]])+float(b[boff+c*bs[0]]));}} \
-kernel void layer_norm_backward_parallel_##NAME(device const TYPE* g [[buffer(0)]],device const float* xhat [[buffer(1)]],device const float* inv [[buffer(2)]],device const TYPE* w [[buffer(3)]],device TYPE* out [[buffer(4)]],constant ulong* gd [[buffer(5)]],constant ulong* gs [[buffer(6)]],constant uint& gr [[buffer(7)]],constant ulong& go [[buffer(8)]],constant ulong* hd [[buffer(9)]],constant ulong* hs [[buffer(10)]],constant uint& hr [[buffer(11)]],constant ulong& ho [[buffer(12)]],constant ulong* is [[buffer(13)]],constant ulong& io [[buffer(14)]],constant ulong* ws [[buffer(15)]],constant ulong& wo [[buffer(16)]],constant ulong& rows [[buffer(17)]],constant ulong& width [[buffer(18)]],uint row [[threadgroup_position_in_grid]],uint tid [[thread_position_in_threadgroup]]){threadgroup float sums[PARALLEL_WIDTH];threadgroup float sumhs[PARALLEL_WIDTH];if(row>=rows)return;float sum=0.0f,sumh=0.0f;for(ulong c=tid;c<width;c+=PARALLEL_WIDTH){float dy=float(g[view_offset(row*width+c,gd,gs,gr,go)])*float(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];sum+=dy;sumh+=dy*h;}sum=parallel_sum(sum,tid,sums);sumh=parallel_sum(sumh,tid,sumhs);float iv=inv[io+row];for(ulong c=tid;c<width;c+=PARALLEL_WIDTH){float dy=float(g[view_offset(row*width+c,gd,gs,gr,go)])*float(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/float(width)));}}
+kernel void layer_norm_backward_parallel_##NAME(device const TYPE* g [[buffer(0)]],device const float* xhat [[buffer(1)]],device const float* inv [[buffer(2)]],device const TYPE* w [[buffer(3)]],device TYPE* out [[buffer(4)]],constant ulong* gd [[buffer(5)]],constant ulong* gs [[buffer(6)]],constant uint& gr [[buffer(7)]],constant ulong& go [[buffer(8)]],constant ulong* hd [[buffer(9)]],constant ulong* hs [[buffer(10)]],constant uint& hr [[buffer(11)]],constant ulong& ho [[buffer(12)]],constant ulong* is [[buffer(13)]],constant ulong& io [[buffer(14)]],constant ulong* ws [[buffer(15)]],constant ulong& wo [[buffer(16)]],constant ulong& rows [[buffer(17)]],constant ulong& width [[buffer(18)]],uint row [[threadgroup_position_in_grid]],uint tid [[thread_position_in_threadgroup]]){threadgroup float sums[PARALLEL_WIDTH];threadgroup float sumhs[PARALLEL_WIDTH];if(row>=rows)return;ulong gb=reduced_offset(row,gd,gs,gr,gr-1,go),hb=reduced_offset(row,hd,hs,hr,hr-1,ho);float sum=0.0f,sumh=0.0f;for(ulong c=tid;c<width;c+=PARALLEL_WIDTH){float dy=float(g[gb+c*gs[gr-1]])*float(w[wo+c*ws[0]]),h=xhat[hb+c*hs[hr-1]];sum+=dy;sumh+=dy*h;}sum=parallel_sum(sum,tid,sums);sumh=parallel_sum(sumh,tid,sumhs);float iv=inv[io+row];for(ulong c=tid;c<width;c+=PARALLEL_WIDTH){float dy=float(g[gb+c*gs[gr-1]])*float(w[wo+c*ws[0]]),h=xhat[hb+c*hs[hr-1]];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/float(width)));}}
 PARALLEL_FLOAT(half,f16,FROM_F16)
 PARALLEL_FLOAT(float,f32,FROM_F32)
 
