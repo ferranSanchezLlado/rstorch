@@ -338,7 +338,11 @@ fn every_other_two_input_rule_does_less_work_for_one_input() {
     for (name, rule) in rules {
         let [both, only_a, only_b] = launches_by_demand(rule, &a, &b);
         assert!(only_a.len() < both.len(), "{name}: {only_a:?} vs {both:?}");
-        assert!(only_b.len() <= both.len(), "{name}: {only_b:?} vs {both:?}");
+        // `d(target)` is the negation of `d(pred)`, so it saves nothing.
+        assert!(
+            only_b.len() < both.len() || name == "mse_loss",
+            "{name}: {only_b:?} vs {both:?}"
+        );
     }
 }
 
@@ -490,7 +494,7 @@ fn what_a_custom_rule_returns_is_checked_and_its_errors_pass_through() {
 fn an_explicit_cotangent_replaces_the_ones() {
     let x = t(&[1.0, 2.0, 3.0], [3]).traced().unwrap();
     let y = x.mul(&x).unwrap();
-    let seeded = |c: Tensor| y.backward_with(&BackwardOptions::new().cotangent(c));
+    let seeded = |c: Tensor| y.backward_with(&BackwardOptions::new().with_cotangent(c));
 
     // A traced cotangent is a constant of the walk: only `x` is a leaf.
     let c = t(&[1.0, 0.0, -1.0], [3]).traced().unwrap();
@@ -516,7 +520,7 @@ fn an_explicit_cotangent_replaces_the_ones() {
 
 #[test]
 fn anomaly_detection_names_the_first_op_with_a_non_finite_gradient() {
-    let checked = BackwardOptions::new().detect_anomaly(true);
+    let checked = BackwardOptions::new().with_anomaly_detection(true);
     let blame = |t: &Tensor| t.backward_with(&checked).err().map(|e| e.to_string());
 
     // 1/0 appears in `ln`'s gradient, and `mul` upstream of it only spreads it.

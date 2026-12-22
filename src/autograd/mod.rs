@@ -38,12 +38,33 @@
 //! # Gradients are first-order
 //!
 //! Closures work on detached captures and the engine detaches what they
-//! return, so a gradient never carries a graph. The closure contract does not
-//! depend on that: an engine that wanted differentiable gradients would let
-//! the context re-attach a capture on request (an operand to its parent node,
-//! the output to the node itself, both known during the walk) and let the
-//! closure's own tensor ops record. The captures would stay detached, so the
-//! no-cycle rule above would still hold.
+//! return, so a gradient never carries a graph.
+//!
+//! Differentiable gradients would need the walk itself to record. The closure
+//! contract leaves room for it: [`BackwardCtx`] can grow a way to re-attach a
+//! detached capture during such a walk, an operand to its parent node and the
+//! output to the node being differentiated, while the captures themselves stay
+//! detached so the no-cycle rule above still holds. That is enough only for a
+//! rule made of recording ops over captured operands and outputs (`mul`,
+//! `matmul`, `exp`, the fused softmax). It is not enough for:
+//!
+//! - **Rules that call a kernel directly**, whose result records nothing:
+//!   `conv2d`, `max_pool2d`, `avg_pool2d`, the fused `LayerNorm` input
+//!   gradient, `prod`, the `index_add`/`scatter_add` helpers behind
+//!   `index_select` and `gather`, and `Tensor::sum_to`, which nearly every
+//!   broadcasting rule ends in. Each needs a recorded counterpart with a
+//!   backward rule of its own.
+//! - **Rules that capture a derived value**, which is neither an operand nor
+//!   the output: `mse_loss` (`diff`), `cross_entropy` (`logp`, and what it
+//!   builds from the labels) and `LayerNorm` (`xhat`, `inv_std`). Re-attaching
+//!   has no node to offer for these; they must be recomputed from operands.
+//! - **[`with_gradient`] rules**, which the engine cannot see into. One with
+//!   detached captures would record a graph through the cotangent alone and
+//!   yield second-order gradients that are silently incomplete, so such a rule
+//!   must opt in, or a differentiable walk must refuse it.
+//!
+//! A rule that has not been converted has to fail loudly in that mode, never
+//! contribute a constant.
 
 use crate::device::Device;
 use crate::dtype::DType;
@@ -355,7 +376,7 @@ pub(crate) fn traced(t: &Tensor) -> Result<Tensor> {
 /// let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &Device::Cpu)?.traced()?;
 /// let y = x.mul(&x)?;
 /// let v = Tensor::from_vec(vec![1.0f32, 0.0, -1.0], [3], &Device::Cpu)?;
-/// let grads = y.backward_with(&BackwardOptions::new().cotangent(v))?;
+/// let grads = y.backward_with(&BackwardOptions::new().with_cotangent(v))?;
 /// assert_eq!(grads.wrt_input(&x)?.to_vec::<f32>()?, vec![2.0, 0.0, -6.0]);
 /// # Ok::<(), rstorch::Error>(())
 /// ```
@@ -376,9 +397,9 @@ impl BackwardOptions {
     /// the gradient of `sum(output · cotangent)`.
     ///
     /// It must have the shape, dtype and device of the tensor `backward_with`
-    /// is called on. A graph it carries is ignored.
-    pub fn cotangent(mut self, cotangent: Tensor) -> BackwardOptions {
-        self.cotangent = Some(cotangent);
+    /// is called on. Only its value is kept, not a graph it carries.
+    pub fn with_cotangent(mut self, cotangent: Tensor) -> BackwardOptions {
+        self.cotangent = Some(cotangent.detach());
         self
     }
 
@@ -402,14 +423,14 @@ impl BackwardOptions {
     /// // ln has an infinite slope at zero.
     /// let x = Tensor::from_vec(vec![0.0f32, 4.0], [2], &Device::Cpu)?.traced()?;
     /// let loss = x.ln()?.mul_scalar(3.0)?.sum_all()?;
-    /// let checked = BackwardOptions::new().detect_anomaly(true);
+    /// let checked = BackwardOptions::new().with_anomaly_detection(true);
     /// assert!(matches!(
     ///     loss.backward_with(&checked),
     ///     Err(Error::NonFiniteGrad { node: "ln", .. })
     /// ));
     /// # Ok::<(), rstorch::Error>(())
     /// ```
-    pub fn detect_anomaly(mut self, enabled: bool) -> BackwardOptions {
+    pub fn with_anomaly_detection(mut self, enabled: bool) -> BackwardOptions {
         self.detect_anomaly = enabled;
         self
     }
@@ -445,7 +466,7 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
     // already-materialized paths remain asynchronous.
     crate::lazy::flush_tensors(&[&t])?;
     let seed = match &options.cotangent {
-        Some(cotangent) => cotangent.detach(),
+        Some(cotangent) => cotangent.clone(),
         None => Tensor::ones(t.dims(), t.dtype(), &t.device())?,
     };
 
@@ -860,7 +881,7 @@ impl Grads {
     ///
     /// A reduced-precision gradient is judged in the wider dtype it was
     /// accumulated in, which is what the optimizer consumes.
-    /// [`BackwardOptions::detect_anomaly`] says which op is to blame.
+    /// [`BackwardOptions::with_anomaly_detection`] says which op is to blame.
     ///
     /// # Errors
     ///

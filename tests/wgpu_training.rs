@@ -274,7 +274,7 @@ fn non_finite_gradients_are_detected_on_wgpu() -> Result<()> {
     if !gpu::available() {
         return Ok(());
     }
-    let checked = BackwardOptions::new().detect_anomaly(true);
+    let checked = BackwardOptions::new().with_anomaly_detection(true);
     for (scale, finite) in [
         (f32::MAX, true),
         (f32::INFINITY, false),

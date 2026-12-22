@@ -318,14 +318,15 @@ impl Tensor {
     /// `value`'s shape, dtype and device. It returns one entry per input, in
     /// order: the gradient, with exactly that input's shape, dtype and device,
     /// or `None` for an input that receives none. An input that carries no
-    /// graph needs no gradient, and
-    /// [`ctx.needs(i)`](BackwardCtx::needs) tells the rule it may skip the
-    /// work. When no input carries a graph, neither does the result, and
-    /// `backward` is dropped.
+    /// graph needs no gradient: [`ctx.needs(i)`](BackwardCtx::needs) is false
+    /// for it, and whatever the rule returns in its place is ignored without
+    /// being looked at. When no input carries a graph, neither does the
+    /// result, and `backward` is dropped.
     ///
-    /// Tensors the rule reads belong in the closure as
-    /// [`detach`](Tensor::detach)ed copies: a traced capture keeps its whole
-    /// graph alive.
+    /// Prefer to capture [`detach`](Tensor::detach)ed copies of the tensors the
+    /// rule reads. A traced capture works and yields the same gradients, but it
+    /// keeps the graph behind that tensor alive for as long as this op is, and
+    /// makes the rule's own arithmetic record a graph that is then discarded.
     ///
     /// # Errors
     ///
@@ -336,7 +337,7 @@ impl Tensor {
     /// gradients, [`Error::ShapeMismatch`](crate::Error::ShapeMismatch),
     /// [`Error::DTypeMismatch`](crate::Error::DTypeMismatch) or
     /// [`Error::DeviceMismatch`](crate::Error::DeviceMismatch) on one that
-    /// does not match its input.
+    /// does not match an input that needs it.
     ///
     /// # Examples
     ///

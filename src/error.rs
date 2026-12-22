@@ -190,7 +190,7 @@ pub enum Error {
     },
 
     /// A backward pass run with
-    /// [`BackwardOptions::detect_anomaly`](crate::BackwardOptions::detect_anomaly)
+    /// [`BackwardOptions::with_anomaly_detection`](crate::BackwardOptions::with_anomaly_detection)
     /// met a NaN or an infinity.
     #[error("{op}: non-finite gradient at `{node}`: {msg}")]
     #[non_exhaustive]

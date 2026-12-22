@@ -15,10 +15,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   a `BackwardCtx` that says which inputs need a gradient, and what it returns is
   checked against those inputs.
 - `Tensor::backward_with` and `Tensor::into_backward_with` take
-  `BackwardOptions`: `cotangent` starts the backward pass from a given tensor
-  instead of ones, and `detect_anomaly` stops at the first NaN or infinite
-  gradient with an `Error::NonFiniteGrad` that names the op.
-- `Grads::all_finite` reports whether a step diverged, with one device read.
+  `BackwardOptions`: `with_cotangent` starts the backward pass from a given
+  tensor instead of ones, and `with_anomaly_detection` stops at the first NaN or
+  infinite gradient with an `Error::NonFiniteGrad` that names the op.
+- `Grads::all_finite` reports whether a step diverged, with one device read per
+  device and accumulation dtype the gradients span.
 
 ### Changed
 
@@ -26,6 +27,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   input (the data entering the first layer, a frozen weight) no longer runs the
   kernel for that input's gradient, nor keeps alive an operand only that
   gradient would read. Ops with no traced input build no backward state at all.
+- `Grads::norm` and `Grads::clip_norm` accept gradients spread over several
+  devices, which used to be a device-mismatch error.
 
 ## [1.0.0] - 2026-09-07
 

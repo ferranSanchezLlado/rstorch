@@ -135,8 +135,9 @@ fn main() -> Result<()> {
         let mut batches = 0usize;
         for batch in loader.batches_for_epoch(epoch as u64) {
             let (images, labels): (Images, Labels) = batch?;
-            let logits: Tensor2<DYN, CLASSES> = model.forward(&images, Mode::TRAIN)?;
-            let loss = logits.cross_entropy(&labels)?;
+            let loss = model
+                .forward(&images, Mode::TRAIN)?
+                .cross_entropy(&labels)?;
             total_loss += loss.item()?;
             batches += 1;
             adam_step(&mut optimizer, &mut model, loss.into_backward()?)?;
