@@ -61,9 +61,10 @@ const LANES: usize = 32;
 /// Matrix rows combined per pass over the output row in the row-major kernel.
 const ROWS: usize = 4;
 
-/// Output columns handled per pass in the row-major kernel, so the output
-/// stays in L1 across all `k` rows.
-const COLS: usize = 1024;
+/// Output columns handled per pass in the row-major kernel. The output has to
+/// stay cached across all `k` rows, but shorter runs than this lose more to
+/// restarting the prefetch of every `rhs` row than they save.
+const COLS: usize = 1 << 14;
 
 #[cfg(all(feature = "accelerate", target_os = "macos"))]
 use accelerate::Blas;
