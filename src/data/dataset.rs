@@ -111,6 +111,20 @@ impl<D: Dataset + ?Sized> Dataset for &D {
     }
 }
 
+/// A shared dataset is a dataset, for loaders that outlive the scope that made
+/// it, such as a [prefetching](crate::data::DataLoader::prefetch) one.
+impl<D: Dataset + ?Sized> Dataset for std::sync::Arc<D> {
+    type Batch = D::Batch;
+
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    fn batch(&self, indices: &[usize]) -> Result<Self::Batch> {
+        (**self).batch(indices)
+    }
+}
+
 /// Validate a batch index slice against a dataset length: non-empty, every
 /// position in range. Shared by both provided datasets so their diagnostics
 /// name the dataset method rather than the tensor op underneath.

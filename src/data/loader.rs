@@ -192,20 +192,32 @@ impl<D: Dataset> DataLoader<D> {
     /// # }
     /// ```
     pub fn batches_for_epoch(&self, epoch: u64) -> Batches<'_, D> {
-        let order = self.order(epoch);
-        // With `drop_last`, stop at the last whole batch instead of trimming
-        // the order itself, so the dropped positions stay inspectable.
-        let end = if self.drop_last {
-            self.num_batches() * self.batch_size
-        } else {
-            order.len()
-        };
         Batches {
             dataset: &self.dataset,
+            plan: self.plan(epoch),
+            next: 0,
+        }
+    }
+
+    /// Which item positions make up each batch of epoch `epoch`.
+    pub(super) fn plan(&self, epoch: u64) -> Plan {
+        let mut order = self.order(epoch);
+        if self.drop_last {
+            order.truncate(order.len() / self.batch_size * self.batch_size);
+        }
+        Plan {
             order,
             batch_size: self.batch_size,
-            next: 0,
-            end,
+        }
+    }
+
+    /// The same loader over `wrap(dataset)`, which must keep its length.
+    pub(super) fn map_dataset<E>(self, wrap: impl FnOnce(D) -> E) -> DataLoader<E> {
+        DataLoader {
+            dataset: wrap(self.dataset),
+            batch_size: self.batch_size,
+            seed: self.seed,
+            drop_last: self.drop_last,
         }
     }
 
@@ -254,6 +266,27 @@ fn below(rng: &mut Rng, bound: u64) -> u64 {
     }
 }
 
+/// One epoch's visiting order, cut into batches numbered from zero.
+#[derive(Debug)]
+pub(super) struct Plan {
+    order: Vec<usize>,
+    batch_size: usize,
+}
+
+impl Plan {
+    pub(super) fn num_batches(&self) -> usize {
+        self.order.len().div_ceil(self.batch_size)
+    }
+
+    /// The item positions of batch `number`, which must be below
+    /// [`num_batches`](Self::num_batches).
+    pub(super) fn indices(&self, number: usize) -> &[usize] {
+        let start = number * self.batch_size;
+        let end = (start + self.batch_size).min(self.order.len());
+        &self.order[start..end]
+    }
+}
+
 /// The batches of one epoch: an [`ExactSizeIterator`] over
 /// `Result<D::Batch>`, produced by [`DataLoader::batches`].
 ///
@@ -264,31 +297,25 @@ fn below(rng: &mut Rng, bound: u64) -> u64 {
 #[derive(Debug)]
 pub struct Batches<'a, D> {
     dataset: &'a D,
-    /// This epoch's full visiting order (all `len` positions).
-    order: Vec<usize>,
-    batch_size: usize,
-    /// Cursor into `order`.
+    plan: Plan,
+    /// The number of the next batch to be yielded.
     next: usize,
-    /// One past the last position to be yielded: `order.len()`, or the last
-    /// whole-batch boundary under `drop_last`.
-    end: usize,
 }
 
 impl<D: Dataset> Iterator for Batches<'_, D> {
     type Item = Result<D::Batch>;
 
     fn next(&mut self) -> Option<Result<D::Batch>> {
-        if self.next >= self.end {
+        if self.next == self.plan.num_batches() {
             return None;
         }
-        let stop = (self.next + self.batch_size).min(self.end);
-        let indices = &self.order[self.next..stop];
-        self.next = stop;
+        let indices = self.plan.indices(self.next);
+        self.next += 1;
         Some(self.dataset.batch(indices))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = (self.end - self.next).div_ceil(self.batch_size);
+        let remaining = self.plan.num_batches() - self.next;
         (remaining, Some(remaining))
     }
 }

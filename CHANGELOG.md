@@ -16,6 +16,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `data::hub::HfRepo` (feature `hub`) downloads files of any Hugging Face Hub
   repository into the local cache. Bodies are streamed to disk, checked against
   the published size and SHA-256, and resumed after an interruption.
+- `DataLoader::prefetch(workers, depth)` builds batches on background threads,
+  in the same order and with the same contents as the plain loader. `Arc<D>` is
+  a `Dataset` when `D` is.
 
 ### Changed
 

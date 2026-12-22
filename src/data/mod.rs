@@ -21,11 +21,16 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! When building a batch is slow, [`DataLoader::prefetch`] moves that work to
+//! background threads.
 
 pub mod hub;
 
 mod dataset;
 mod loader;
+mod prefetch;
 
 pub use dataset::{Dataset, TensorDataset, VecDataset};
 pub use loader::{Batches, DataLoader};
+pub use prefetch::{PrefetchBatches, PrefetchLoader};
