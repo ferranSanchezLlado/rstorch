@@ -19,6 +19,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `DataLoader::prefetch(workers, depth)` builds batches on background threads,
   in the same order and with the same contents as the plain loader. `Arc<D>` is
   a `Dataset` when `D` is.
+- `DataLoader::with_sampler` and the `Sampler` trait choose what an epoch
+  visits, with sequential, shuffled, subset, and weighted samplers built in.
+- `data::pad_sequences` stacks sequences of different lengths and returns the
+  padding mask that attention layers take.
 
 ### Changed
 

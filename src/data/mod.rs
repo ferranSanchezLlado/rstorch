@@ -27,10 +27,14 @@
 
 pub mod hub;
 
+mod collate;
 mod dataset;
 mod loader;
 mod prefetch;
+mod sampler;
 
+pub use collate::pad_sequences;
 pub use dataset::{Dataset, TensorDataset, VecDataset};
 pub use loader::{Batches, DataLoader};
 pub use prefetch::{PrefetchBatches, PrefetchLoader};
+pub use sampler::{Sampler, SequentialSampler, ShuffledSampler, SubsetSampler, WeightedSampler};

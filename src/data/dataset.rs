@@ -126,9 +126,9 @@ impl<D: Dataset + ?Sized> Dataset for std::sync::Arc<D> {
 }
 
 /// Validate a batch index slice against a dataset length: non-empty, every
-/// position in range. Shared by both provided datasets so their diagnostics
+/// position in range. Shared by the provided datasets so their diagnostics
 /// name the dataset method rather than the tensor op underneath.
-fn check_indices(op: &'static str, indices: &[usize], len: usize) -> Result<()> {
+pub(super) fn check_indices(op: &'static str, indices: &[usize], len: usize) -> Result<()> {
     if indices.is_empty() {
         return Err(Error::InvalidArg {
             op,
@@ -159,8 +159,9 @@ type Transform = Box<dyn Fn(&Tensor) -> Result<Tensor> + Send + Sync>;
 /// inputs and for targets) — the default collation is
 /// [`Tensor::stack`], which requires it — and
 /// [`new`](VecDataset::new) checks that up front rather than at batch 47. A
-/// ragged corpus (variable-length sequences needing a padding collate) is
-/// precisely the case that should implement [`Dataset`] directly.
+/// ragged corpus (variable-length sequences) is precisely the case that should
+/// implement [`Dataset`] directly, with
+/// [`pad_sequences`](crate::data::pad_sequences) as its collation.
 ///
 /// ```
 /// use rstorch::data::{Dataset, VecDataset};
@@ -425,6 +426,19 @@ impl Dataset for TensorDataset {
 /// Reject a tensor that disagrees with `first` on shape, dtype or device — the
 /// three things [`Tensor::stack`] requires of a [`VecDataset`]'s items.
 fn check_uniform(op: &'static str, first: &Tensor, other: &Tensor) -> Result<()> {
+    check_same_kind(op, first, other)?;
+    if first.dims() != other.dims() {
+        return Err(Error::ShapeMismatch {
+            op,
+            lhs: first.shape().clone(),
+            rhs: other.shape().clone(),
+        });
+    }
+    Ok(())
+}
+
+/// The dtype and device half of [`check_uniform`].
+pub(super) fn check_same_kind(op: &'static str, first: &Tensor, other: &Tensor) -> Result<()> {
     if first.dtype() != other.dtype() {
         return Err(Error::DTypeMismatch {
             op,
@@ -437,13 +451,6 @@ fn check_uniform(op: &'static str, first: &Tensor, other: &Tensor) -> Result<()>
             op,
             expected: first.device(),
             got: other.device(),
-        });
-    }
-    if first.dims() != other.dims() {
-        return Err(Error::ShapeMismatch {
-            op,
-            lhs: first.shape().clone(),
-            rhs: other.shape().clone(),
         });
     }
     Ok(())
