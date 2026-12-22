@@ -172,12 +172,16 @@ struct Context {
 /// no incorrect value can be observed in the meantime: the host cannot see any
 /// result without passing through the check.
 ///
-/// The shader's own per-thread guards are unchanged and still clamp reads, so a
+/// The shader's own per-thread guards refuse a bad index as well, so a
 /// bad index is never a memory-safety question — only a reporting one.
 struct Validation {
-    /// Two `i64` per slot — `[failed, offending_index]` — written by the
-    /// validation kernel at a per-slot byte offset. Fixed capacity so it is
-    /// never reallocated while a command buffer still references it.
+    /// One `u32` per slot: the first failing position, or [`NO_FAILURE`].
+    /// Fixed capacity so it is never reallocated while a command buffer still
+    /// references it.
+    ///
+    /// Every slot not in `pending` holds [`NO_FAILURE`]. The kernel only ever
+    /// lowers a slot, so [`collect_validations`] restores that before releasing
+    /// one, while the queue is drained and nothing on the GPU can be using it.
     status: Arc<MetalBuffer>,
     /// Host-side descriptors, one per encoded slot, in program order.
     pending: Vec<PendingValidation>,
@@ -188,14 +192,19 @@ struct PendingValidation {
     op: &'static str,
     axis: usize,
     bound: usize,
+    /// The checked indices. Holding the buffer keeps the allocator from
+    /// recycling it before a failing position is turned back into its value.
+    indices: Arc<MetalBuffer>,
+    layout: Layout,
 }
 
 /// Slots in the validation status buffer. Reaching this many un-read checks
 /// forces an early drain, which simply restores the old synchronous cost for
 /// that one op rather than losing a verdict.
 const VALIDATION_SLOTS: usize = 256;
-/// Bytes per slot: two `i64`.
-const VALIDATION_SLOT_BYTES: u64 = 16;
+/// The value of a slot whose check has not failed. Never a position: a dispatch
+/// is capped at [`MAX_GRID_SIZE`] threads.
+const NO_FAILURE: u32 = u32::MAX;
 
 struct Submission {
     open: Option<OpenBuffer>,
@@ -268,14 +277,22 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             .newCommandQueue()
             .ok_or_else(|| "Metal failed to create a command queue".to_owned())?
             .into();
-        let status = Arc::new(
-            raw.newBufferWithLength_options(
-                VALIDATION_SLOTS * VALIDATION_SLOT_BYTES as usize,
+        let status: MetalBuffer = raw
+            .newBufferWithLength_options(
+                VALIDATION_SLOTS * size_of::<u32>(),
                 MTLResourceOptions::StorageModeShared,
             )
             .ok_or_else(|| "Metal failed to allocate the validation buffer".to_owned())?
-            .into(),
-        );
+            .into();
+        // SAFETY: a shared buffer of exactly this many `u32`s that no command
+        // buffer has seen yet.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                status.contents().cast::<u32>().as_ptr(),
+                VALIDATION_SLOTS,
+            )
+        }
+        .fill(NO_FAILURE);
         Ok(Arc::new(Context {
             ordinal,
             raw,
@@ -288,7 +305,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             }),
             pool: Mutex::new(BufferPool::default()),
             validation: Mutex::new(Validation {
-                status,
+                status: Arc::new(status),
                 pending: Vec::new(),
             }),
         }))
@@ -762,6 +779,16 @@ fn layout_args(encoder: &MetalEncoderRef, start: u64, layout: &Layout) {
     set_bytes(encoder, start + 3, &[layout.offset() as u64]);
 }
 
+/// The host twin of the shader's `view_offset`.
+fn storage_index(layout: &Layout, mut logical: usize) -> usize {
+    let mut at = layout.offset();
+    for (&dim, &stride) in layout.dims().iter().zip(layout.strides()).rev() {
+        at += logical % dim * stride;
+        logical /= dim;
+    }
+    at
+}
+
 fn is_row_major(layout: &Layout) -> bool {
     let mut expected = 1;
     for (&dim, &stride) in layout.dims().iter().zip(layout.strides()).rev() {
@@ -954,20 +981,25 @@ fn validate_indices(
             continue;
         }
 
-        let slot = validation.pending.len();
         let status = Arc::clone(&validation.status);
-        let offset = slot as u64 * VALIDATION_SLOT_BYTES;
-        let result = encode(&context, &pipe, 1, &[&input.buffer, &status], |encoder| {
+        let offset = (validation.pending.len() * size_of::<u32>()) as u64;
+        let len = indices.layout().num_elements();
+        let resources = [&input.buffer, &status];
+        let result = encode(&context, &pipe, len, &resources, |encoder| {
             encoder.set_buffer(0, Some(&input.buffer), 0);
             encoder.set_buffer(1, Some(&status), offset);
             layout_args(encoder, 2, indices.layout());
-            set_bytes(encoder, 6, &[indices.layout().num_elements() as u64]);
+            set_bytes(encoder, 6, &[len as u64]);
             set_bytes(encoder, 7, &[bound as u64]);
         });
         if result.is_ok() {
-            validation
-                .pending
-                .push(PendingValidation { op, axis, bound });
+            validation.pending.push(PendingValidation {
+                op,
+                axis,
+                bound,
+                indices: Arc::clone(&input.buffer),
+                layout: indices.layout().clone(),
+            });
         }
         return result;
     }
@@ -983,31 +1015,35 @@ fn collect_validations(validation: &mut Validation) -> Result<()> {
     if validation.pending.is_empty() {
         return Ok(());
     }
-    // SAFETY: `status` is a `StorageModeShared` buffer of exactly
-    // `VALIDATION_SLOTS * 2` `i64`s, so `contents()` is a non-null,
-    // CPU-readable, 8-byte-aligned pointer to that many elements. The caller
-    // has waited for every command buffer to complete, so the GPU is no longer
-    // writing it, and the slice does not outlive the borrow of `validation`.
-    // Only the first `pending.len()` slots have been written by a kernel; the
-    // loop below reads no further.
-    let words = unsafe {
-        std::slice::from_raw_parts(
-            validation.status.contents().cast::<i64>().as_ptr(),
-            VALIDATION_SLOTS * 2,
+    let pending = std::mem::take(&mut validation.pending);
+    // SAFETY: `status` is a `StorageModeShared` buffer of `VALIDATION_SLOTS`
+    // `u32`s, and `pending` never outgrows it. The caller has waited for every
+    // command buffer to complete and still holds the validation lock, without
+    // which no new check can be encoded, so nothing else touches the slots.
+    let slots = unsafe {
+        std::slice::from_raw_parts_mut(
+            validation.status.contents().cast::<u32>().as_ptr(),
+            pending.len(),
         )
     };
-    let failure = validation
-        .pending
+    let failure = pending
         .iter()
-        .enumerate()
-        .find(|(slot, _)| words[slot * 2] != 0)
-        .map(|(slot, check)| Error::IndexOutOfBounds {
-            op: check.op,
-            index: words[slot * 2 + 1],
-            axis: check.axis,
-            size: check.bound,
+        .zip(&*slots)
+        .find(|&(_, &position)| position != NO_FAILURE)
+        .map(|(check, &position)| {
+            let at = storage_index(&check.layout, position as usize);
+            // SAFETY: `position` is a logical index the kernel read through this
+            // same layout, so `at` is in bounds of the retained `i64` buffer,
+            // which no completed or future command writes.
+            let index = unsafe { check.indices.contents().cast::<i64>().add(at).read() };
+            Error::IndexOutOfBounds {
+                op: check.op,
+                index,
+                axis: check.axis,
+                size: check.bound,
+            }
         });
-    validation.pending.clear();
+    slots.fill(NO_FAILURE);
     failure.map_or(Ok(()), Err)
 }
 
@@ -2289,6 +2325,7 @@ impl BackendOps for MetalBackend {
                         4,
                         &[x.layout().num_elements().div_ceil(x.layout().dims()[0]) as u64],
                     );
+                    set_bytes(encoder, 5, &[x.layout().dims()[0] as u64]);
                 } else {
                     layout_args(encoder, 3, x.layout());
                     layout_args(encoder, 7, indices.layout());

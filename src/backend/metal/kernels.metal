@@ -85,23 +85,18 @@ static bool value_nan(half value) { return isnan(value); }
 static bool value_nan(float value) { return isnan(value); }
 static bool value_nan(long value) { (void)value; return false; }
 
+// One thread per index; the smallest failing position wins, so the report names
+// the first bad index in logical order whichever thread finds one first.
 kernel void validate_indices(
-    device const long* idx [[buffer(0)]], device long* result [[buffer(1)]],
+    device const long* idx [[buffer(0)]], device atomic_uint* first_bad [[buffer(1)]],
     constant ulong* dims [[buffer(2)]], constant ulong* strides [[buffer(3)]],
     constant uint& rank [[buffer(4)]], constant ulong& offset [[buffer(5)]],
     constant ulong& len [[buffer(6)]], constant ulong& bound [[buffer(7)]],
     uint gid [[thread_position_in_grid]]) {
-    if (gid != 0) return;
-    result[0] = 0;
-    result[1] = 0;
-    for (ulong i = 0; i < len; ++i) {
-        long value = idx[view_offset(i, dims, strides, rank, offset)];
-        if (value < 0 || ulong(value) >= bound) {
-            result[0] = 1;
-            result[1] = value;
-            return;
-        }
-    }
+    if (gid >= len) return;
+    long value = idx[view_offset(gid, dims, strides, rank, offset)];
+    if (value < 0 || ulong(value) >= bound)
+        atomic_fetch_min_explicit(first_bad, gid, memory_order_relaxed);
 }
 
 #define NUMERIC_KERNELS(TYPE, ACC, NAME, TO_ACC, FROM_ACC, ADD, SUB, MUL, DIV) \
@@ -356,8 +351,8 @@ INDEX_KERNELS(float,f32)
 INDEX_KERNELS(long,i64)
 
 #define CONTIGUOUS_INDEX_KERNELS(TYPE, NAME) \
-kernel void index_select_axis0_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& inner [[buffer(4)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong q=gid/inner,c=gid%inner;out[gid]=x[ulong(idx[q])*inner+c];}} \
-kernel void gather_last_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& classes [[buffer(4)]],constant ulong& picks [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong row=gid/picks;out[gid]=x[row*classes+ulong(idx[gid])];}}
+kernel void index_select_axis0_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& inner [[buffer(4)]],constant ulong& rows [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong q=gid/inner,c=gid%inner,pick=ulong(idx[q]);out[gid]=pick<rows?x[pick*inner+c]:TYPE(0);}} \
+kernel void gather_last_##NAME(device const TYPE* x [[buffer(0)]],device const long* idx [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong& len [[buffer(3)]],constant ulong& classes [[buffer(4)]],constant ulong& picks [[buffer(5)]],uint gid [[thread_position_in_grid]]){if(gid<len){ulong row=gid/picks,pick=ulong(idx[gid]);out[gid]=pick<classes?x[row*classes+pick]:TYPE(0);}}
 CONTIGUOUS_INDEX_KERNELS(half,f16)
 CONTIGUOUS_INDEX_KERNELS(float,f32)
 CONTIGUOUS_INDEX_KERNELS(long,i64)

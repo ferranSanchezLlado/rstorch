@@ -954,3 +954,61 @@ fn shaders_compile_for_older_metal_language_versions() {
         .unwrap_or_else(|error| panic!("{version:?}: {error}"));
     }
 }
+
+/// Every index is checked by its own thread, yet the report has to name the
+/// first bad one in logical order, read through the view it was given.
+#[test]
+fn bounds_report_names_the_first_bad_index_of_a_strided_view() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::zeros([4, 4], DType::F32, &METAL).unwrap();
+    let mut ids = vec![1i64; 3 * 5000];
+    // Transposed below: logical position is `column * 3 + row`.
+    ids[4000] = 77; // row 0, column 4000
+    ids[2 * 5000 + 3999] = -9; // row 2, column 3999: the first in logical order
+    ids[5000 + 4999] = 88;
+    let ids = Tensor::from_vec(ids, [3, 5000], &METAL)
+        .unwrap()
+        .transpose(0, 1)
+        .unwrap();
+    let base = Tensor::zeros([5000, 4], DType::F32, &METAL).unwrap();
+    let _ = base.gather(1, &ids).unwrap();
+    assert!(matches!(
+        METAL.synchronize(),
+        Err(Error::IndexOutOfBounds {
+            op: "gather",
+            index: -9,
+            axis: 1,
+            size: 4,
+        })
+    ));
+
+    // The slots that failed are handed out again; a stale verdict must not
+    // leak into the valid checks that now own them.
+    let good = Tensor::from_vec(vec![0i64, 3], [2], &METAL).unwrap();
+    for _ in 0..3 {
+        let _ = x.index_select(0, &good).unwrap();
+        METAL.synchronize().unwrap();
+    }
+}
+
+/// More checks than there are slots: the forced drain in the middle must keep
+/// reporting a failure from before it and leave the slots usable after it.
+#[test]
+fn a_full_validation_table_drains_and_recovers() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::zeros([4], DType::F32, &METAL).unwrap();
+    let good = Tensor::from_vec(vec![0i64], [1], &METAL).unwrap();
+    let bad = Tensor::from_vec(vec![5i64], [1], &METAL).unwrap();
+    for _ in 0..super::VALIDATION_SLOTS - 1 {
+        let _ = x.index_select(0, &good).unwrap();
+    }
+    let _ = x.index_select(0, &bad).unwrap();
+    assert!(matches!(
+        x.index_select(0, &good),
+        Err(Error::IndexOutOfBounds { index: 5, .. })
+    ));
+    for _ in 0..super::VALIDATION_SLOTS + 1 {
+        let _ = x.index_select(0, &good).unwrap();
+    }
+    METAL.synchronize().unwrap();
+}
