@@ -3,6 +3,14 @@
 This project is a rewrite of the 0.x crate. The 0.x releases remain available
 on [crates.io](https://crates.io/crates/rstorch), but they do not share this API.
 
+## Unreleased
+
+### Changed
+
+- `BpeTokenizer::train` updates its pair counts per merge instead of recounting
+  the corpus, and `encode` no longer scans the text once per merge. Merges and
+  ids are unchanged.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added

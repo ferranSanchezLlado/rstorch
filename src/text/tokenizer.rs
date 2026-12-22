@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use super::merge::{self, Merges};
 use crate::{Error, Result};
 
 /// Number of reserved special-token ids (`pad`, `unk`, `bos`, `eos`).
@@ -288,8 +289,8 @@ pub struct BpeTokenizer {
     merges: Vec<(usize, usize)>,
     /// Byte content of every token, indexed by id.
     token_bytes: Vec<Vec<u8>>,
-    /// Map from a merge pair to the id of its merged token.
-    pair_to_id: HashMap<(usize, usize), usize>,
+    /// The same merges, indexed for encoding.
+    rules: Merges,
 }
 
 impl BpeTokenizer {
@@ -310,33 +311,25 @@ impl BpeTokenizer {
             )));
         }
 
+        let mut token_len: Vec<usize> = initial_token_bytes().iter().map(Vec::len).collect();
+        let symbols = corpus.bytes().map(byte_id).collect();
+        let merges = merge::learn(symbols, &mut token_len, target_vocab);
+        Ok(Self::with_valid_merges(merges))
+    }
+
+    /// Builds the lookup tables for merges known to be well formed.
+    fn with_valid_merges(merges: Vec<(usize, usize)>) -> Self {
         let mut token_bytes = initial_token_bytes();
-        let mut symbols: Vec<usize> = corpus.bytes().map(byte_id).collect();
-        let mut merges = Vec::new();
-
-        while token_bytes.len() < target_vocab {
-            let Some(pair) = most_frequent_pair(&symbols) else {
-                break;
-            };
-            let merged_id = token_bytes.len();
-            let mut bytes = token_bytes[pair.0].clone();
-            bytes.extend_from_slice(&token_bytes[pair.1]);
-            token_bytes.push(bytes);
-            merges.push(pair);
-            symbols = apply_pair_merge(&symbols, pair, merged_id);
+        let mut rules = Merges::default();
+        for &pair in &merges {
+            rules.push(pair, token_bytes.len());
+            token_bytes.push([&token_bytes[pair.0][..], &token_bytes[pair.1]].concat());
         }
-
-        let pair_to_id = merges
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(rank, pair)| (pair, SPECIALS + BYTE_BASE + rank))
-            .collect();
-        Ok(Self {
+        Self {
             merges,
             token_bytes,
-            pair_to_id,
-        })
+            rules,
+        }
     }
 
     /// The learned merges in rank order.
@@ -352,12 +345,11 @@ impl Tokenizer for BpeTokenizer {
         if add_special_tokens && let Some(bos_id) = self.bos_id() {
             out.push(bos_id);
         }
-        let mut symbols: Vec<usize> = text.bytes().map(byte_id).collect();
-        for &pair in &self.merges {
-            let merged_id = self.pair_to_id[&pair];
-            symbols = apply_pair_merge(&symbols, pair, merged_id);
-        }
-        out.extend(symbols);
+        out.extend(merge::apply(
+            text.bytes().map(byte_id).collect(),
+            &self.rules,
+            |id| self.token_bytes[id].len(),
+        ));
         if add_special_tokens && let Some(eos_id) = self.eos_id() {
             out.push(eos_id);
         }
@@ -422,41 +414,6 @@ fn initial_token_bytes() -> Vec<Vec<u8>> {
 /// Maps a raw byte to its base token id.
 fn byte_id(byte: u8) -> usize {
     SPECIALS + byte as usize
-}
-
-/// Returns the most frequent adjacent symbol pair (count `>= 2`), breaking
-/// ties deterministically by preferring the lexicographically smaller pair.
-fn most_frequent_pair(symbols: &[usize]) -> Option<(usize, usize)> {
-    let mut counts = HashMap::new();
-    for pair in symbols.windows(2) {
-        *counts.entry((pair[0], pair[1])).or_insert(0) += 1;
-    }
-    counts
-        .into_iter()
-        .filter(|(_, count)| *count >= 2)
-        .max_by(|(left_pair, left_count), (right_pair, right_count)| {
-            left_count
-                .cmp(right_count)
-                .then_with(|| right_pair.cmp(left_pair))
-        })
-        .map(|(pair, _)| pair)
-}
-
-/// Replaces every non-overlapping occurrence of `pair` in `symbols` with
-/// `merged_id`.
-fn apply_pair_merge(symbols: &[usize], pair: (usize, usize), merged_id: usize) -> Vec<usize> {
-    let mut out = Vec::with_capacity(symbols.len());
-    let mut idx = 0;
-    while idx < symbols.len() {
-        if idx + 1 < symbols.len() && (symbols[idx], symbols[idx + 1]) == pair {
-            out.push(merged_id);
-            idx += 2;
-        } else {
-            out.push(symbols[idx]);
-            idx += 1;
-        }
-    }
-    out
 }
 
 #[cfg(test)]
