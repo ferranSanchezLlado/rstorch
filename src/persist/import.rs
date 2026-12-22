@@ -266,7 +266,7 @@ impl<'a> WeightImporter<'a> {
                 })?;
             }
         }
-        replace_model_state(model, current, tensors, options)?;
+        replace_model_state(model, &current, tensors, options)?;
         Ok(report)
     }
 

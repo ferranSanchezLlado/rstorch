@@ -18,6 +18,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 - Loading a model checkpoint makes one fewer copy of every tensor.
 
+### Fixed
+
+- A model load that allows missing paths no longer rewrites the leaves the
+  checkpoint omits, and a rolled-back load restores buffers with their autograd
+  history. Both used to detach traced buffers.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added
