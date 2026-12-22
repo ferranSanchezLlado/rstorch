@@ -1,17 +1,16 @@
 //! A config-driven decoder-only transformer with incremental KV caching.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::device::Device;
-use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::nn::{
-    Embedding, Forward, LayerNorm, Linear, Mode, ModuleExt, MultiHeadAttention,
+    Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, init,
     scaled_dot_product_attention,
 };
-use crate::persist::{Envelope, Limits, LoadOptions};
+use crate::persist::{Envelope, Limits, reserved_optimizer_path};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -259,17 +258,18 @@ impl TransformerConfig {
         Ok(config)
     }
 
-    /// Check that `envelope` holds every tensor this architecture owns, in the
-    /// shape the config implies, and return the float dtype they all share.
+    /// Check that `envelope` holds exactly the tensors this architecture owns, in
+    /// the shapes the config implies and in one shared float dtype.
     ///
     /// The config is untrusted text, while the tensors have already passed the
     /// reader's [`Limits`]. Matching each dimension against a tensor that is
     /// actually present means a model built from this config needs no more
     /// elements than the file contained. The walk stops at the first absent
     /// tensor, so `num_layers` cannot drive it past the file's contents either.
-    fn check_tensors(&self, envelope: &Envelope) -> Result<DType> {
+    fn check_tensors(&self, envelope: &Envelope) -> Result<()> {
         let (width, hidden) = (self.embed_dim, self.feed_forward_dim);
         let mut shared = None;
+        let mut expected = HashSet::new();
         let mut check = |path: &str, dims: &[usize]| -> Result<()> {
             let tensor = envelope.tensor(path).ok_or_else(|| {
                 Error::persistence(format!(
@@ -283,13 +283,14 @@ impl TransformerConfig {
                 )));
             }
             let dtype = tensor.dtype();
-            let expected = *shared.get_or_insert(dtype);
-            if !dtype.is_float() || dtype != expected {
+            let first = *shared.get_or_insert(dtype);
+            if !dtype.is_float() || dtype != first {
                 return Err(Error::persistence(format!(
                     "tensor `{path}` has dtype {dtype}: model tensors must share one float \
-                     dtype (the first is {expected})"
+                     dtype (the first is {first})"
                 )));
             }
+            expected.insert(path.to_string());
             Ok(())
         };
 
@@ -314,7 +315,18 @@ impl TransformerConfig {
         check("final_norm.bias", &[width])?;
         check("output.weight", &[self.vocab_size, width])?;
         check("output.bias", &[self.vocab_size])?;
-        Ok(shared.expect("at least one tensor was checked"))
+
+        let extra = envelope
+            .tensors()
+            .keys()
+            .find(|path| !reserved_optimizer_path(path) && !expected.contains(*path));
+        match extra {
+            Some(path) => Err(Error::persistence(format!(
+                "unexpected tensor `{path}` (not part of the architecture in the \
+                 checkpoint's config)"
+            ))),
+            None => Ok(()),
+        }
     }
 }
 #[derive(rstorch::Module)]
@@ -712,16 +724,16 @@ impl DecoderTransformer {
     /// Load an [`Envelope`] from disk, reconstruct the architecture from its
     /// config section, and load its exact model tensor state on `device`.
     ///
-    /// The model comes back in the float dtype it was saved in. The config is
-    /// checked against the tensors in the file before anything is built, so a
-    /// corrupt or hostile one cannot make construction allocate more elements
-    /// than the file holds.
+    /// The model comes back in the float dtype its tensors were saved in, so
+    /// `device` has to support that dtype. The config is checked against the
+    /// tensors in the file before anything is built, so a corrupt or hostile one
+    /// cannot make construction allocate more elements than the file holds.
     ///
     /// # Errors
     ///
     /// [`Error::Persistence`] if the config is missing or invalid, disagrees
-    /// with the file's tensors, or those tensors do not share one float dtype.
-    /// Model state conversion, exact state-dict matching, reader-limit, and
+    /// with the file's tensors, or if those tensors do not share one float dtype
+    /// or cannot be placed on `device`. Construction, reader-limit, and
     /// filesystem errors propagate.
     pub fn load_checkpoint(
         path: impl AsRef<Path>,
@@ -733,15 +745,25 @@ impl DecoderTransformer {
             .section("config")
             .ok_or_else(|| Error::persistence("checkpoint has no config section"))?;
         let config = TransformerConfig::decode(encoded)?;
-        let dtype = config.check_tensors(&envelope)?;
+        config.check_tensors(&envelope)?;
         let mut model = Self::new(config, device, &mut Rng::seed(0))?;
-        // Layers are always constructed in F32, while strict loading requires
-        // the target's dtype to match the file's.
-        if dtype != DType::F32 {
-            model.to_dtype(dtype)?;
-        }
-        let options = LoadOptions::strict().with_limits(*limits);
-        crate::persist::load_model_state(&mut model, &envelope, &options)?;
+        // Every parameter is replaced by the stored tensor as it is, dtype
+        // included. Layers are constructed in F32, and casting them first would
+        // tie loading to the casts a device happens to implement.
+        init::apply(&mut model, |path, _| {
+            let host = envelope.tensor(path).ok_or_else(|| {
+                Error::persistence(format!("missing tensor `{path}` in the checkpoint"))
+            })?;
+            crate::checkpoint::from_host_tensor(host, device).map_err(|source| {
+                Error::persistence_with(
+                    format!(
+                        "cannot place tensor `{path}` of dtype {} on {device}",
+                        host.dtype()
+                    ),
+                    source,
+                )
+            })
+        })?;
         Ok(model)
     }
 }
@@ -780,6 +802,8 @@ fn checked_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtype::DType;
+    use crate::nn::ModuleExt;
 
     const CPU: Device = Device::Cpu;
 
@@ -1047,5 +1071,72 @@ mod tests {
             .expect("mixed dtypes must not load");
         assert!(matches!(error, Error::Persistence { .. }), "{error}");
         assert!(error.to_string().contains(path), "{error}");
+    }
+
+    /// Extra tensors must be refused from the file alone. Building the model
+    /// first and letting the state dict disagree afterwards gives the same
+    /// verdict at the cost of a whole model.
+    #[test]
+    fn tensors_the_config_does_not_account_for_are_rejected_before_construction() {
+        let model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(10)).unwrap();
+        let mut envelope = Envelope::new();
+        crate::persist::save_model_state(&model, &mut envelope).unwrap();
+
+        let error = config()
+            .with_num_layers(1)
+            .check_tensors(&envelope)
+            .unwrap_err();
+        assert!(matches!(error, Error::Persistence { .. }), "{error}");
+        assert!(error.to_string().contains("blocks.1."), "{error}");
+
+        // Optimizer tensors share the envelope without belonging to the model.
+        let moment = envelope.tensor("output.bias").unwrap().clone();
+        envelope.insert_tensor("optim.output.bias.m", moment);
+        config().check_tensors(&envelope).unwrap();
+    }
+
+    /// The loader never casts, so any dtype the device can store loads, and the
+    /// calling thread's fusion setting cannot change the outcome.
+    #[test]
+    fn an_f64_checkpoint_loads_the_same_with_and_without_fusion() {
+        let model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(11)).unwrap();
+        let mut envelope = Envelope::new();
+        for (path, tensor) in model.state_dict().unwrap() {
+            let wide = tensor.to_vec::<f32>().unwrap();
+            let wide = wide.into_iter().map(f64::from).collect();
+            let wide = Tensor::from_vec(wide, tensor.dims(), &CPU).unwrap();
+            envelope.insert_tensor(path, crate::checkpoint::to_host_tensor(&wide).unwrap());
+        }
+        envelope.set_section("config", config().encode()).unwrap();
+        let file = Scratch::new("f64");
+        envelope.save(&file.0, &Limits::default()).unwrap();
+
+        for fusion in [false, true] {
+            let _guard = crate::lazy::set_fusion(fusion);
+            let mut restored =
+                DecoderTransformer::load_checkpoint(&file.0, &CPU, &Limits::default()).unwrap();
+            let ids = Tensor::from_vec(vec![1i64, 2, 3], [1, 3], &CPU).unwrap();
+            let logits = restored.logits(&ids, Mode::EVAL).unwrap();
+            assert_eq!(logits.to_vec::<f64>().unwrap().len(), 3 * 11);
+            let mut loaded = Envelope::new();
+            crate::persist::save_model_state(&restored, &mut loaded).unwrap();
+            assert_eq!(loaded.tensors(), envelope.tensors(), "fusion {fusion}");
+
+            // Metal cannot store F64: the refusal says which dtype and device.
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            {
+                let metal = Device::Metal(0);
+                if Tensor::zeros([1], DType::F32, &metal).is_err() {
+                    continue; // no usable Metal device on this machine
+                }
+                let error =
+                    DecoderTransformer::load_checkpoint(&file.0, &metal, &Limits::default())
+                        .err()
+                        .expect("Metal has no F64 storage");
+                assert!(matches!(error, Error::Persistence { .. }), "{error}");
+                let text = error.to_string();
+                assert!(text.contains("f64") && text.contains("metal"), "{text}");
+            }
+        }
     }
 }

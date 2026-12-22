@@ -10,9 +10,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `DecoderTransformer::load_checkpoint` checks the stored configuration against
   the tensors in the file before it builds the model. A corrupt or hostile
   configuration is now an `Error::Persistence`; it used to panic or abort the
-  process on an oversized allocation.
-- `DecoderTransformer::load_checkpoint` restores a model saved in `f16` or
-  `bf16` in that dtype instead of rejecting it.
+  process on an oversized allocation. Tensors the configuration does not account
+  for are refused at the same point.
+- `DecoderTransformer::load_checkpoint` restores a model in the float dtype its
+  tensors were saved in instead of accepting only `f32`. A dtype the device
+  cannot store is an `Error::Persistence` naming both.
 - `Tensor::zeros`, `ones`, `full`, `arange`, `rand`, and `randn`, and
   `nn::Linear::new`, return `Error::Backend` when the host cannot allocate the
   requested size instead of aborting the process.
