@@ -74,7 +74,7 @@ fn record_refuses_to_trace_a_non_float_output() {
 fn make_leaf_shares_storage_and_carries_the_key() {
     let value = t(&[1.0, 2.0, 3.0], [3]);
     let key = GradKey::fresh();
-    let leaf = make_leaf(value.clone(), key);
+    let leaf = make_leaf("traced", value.clone(), key);
     assert_eq!(leaf.node().unwrap().key, Some(key));
     assert_eq!(v(&leaf), v(&value));
     assert_eq!(leaf.dims(), value.dims());
@@ -531,8 +531,103 @@ fn anomaly_detection_names_the_first_op_with_a_non_finite_gradient() {
     assert_eq!(
         blame(&big().add(&big()).unwrap()).unwrap(),
         "backward_with: non-finite gradient at `mul_scalar`: the accumulated gradient of its \
-         output"
+         output, as f16"
     );
+}
+
+#[test]
+fn anomaly_detection_covers_leaves_the_seed_and_every_accumulation() {
+    let checked = BackwardOptions::new().with_anomaly_detection(true);
+    let blame = |t: &Tensor| match t.backward_with(&checked) {
+        Err(Error::NonFiniteGrad { node, msg, .. }) => (node, msg),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("the anomaly went unnoticed"),
+    };
+
+    // Two finite contributions overflow in the leaf itself.
+    let z = t(&[0.0, 0.0], [2]).traced().unwrap();
+    let big = |x: &Tensor, by: f64| x.mul_scalar(by).unwrap();
+    let y = big(&z, 3e38).add(&big(&z, 3e38)).unwrap();
+    let (node, msg) = blame(&y.sum_all().unwrap());
+    assert_eq!(node, "traced");
+    assert!(
+        msg.contains("shape [2]") && msg.contains("mul_scalar"),
+        "{msg}"
+    );
+
+    // Two leaves of one parameter, either side of a `set`, overflow only when
+    // their gradients meet under the shared key.
+    let mut p = Param::new(t(&[1.0], [1]));
+    let before = big(&p.get(Mode::TRAIN), 3e38);
+    p.set(t(&[2.0], [1])).unwrap();
+    let y = before.sub(&big(&p.get(Mode::TRAIN), -3e38)).unwrap();
+    assert_eq!(blame(&y).0, "Param::get");
+
+    // The root is a leaf, so no rule ever runs: only the seed can be wrong.
+    let seed = |c: &[f32]| {
+        z.backward_with(&checked.clone().with_cotangent(t(c, [2])))
+            .err()
+            .map(|e| e.to_string())
+    };
+    assert_eq!(
+        seed(&[f32::NAN, 1.0]).unwrap(),
+        "backward_with: non-finite gradient at `traced`: the cotangent the walk starts from"
+    );
+    assert_eq!(seed(&[2.0, 1.0]), None);
+}
+
+#[test]
+fn anomaly_detection_names_the_earliest_of_several_anomalies() {
+    // Three rules feed `mid`, in this order: two finite gradients whose sum
+    // overflows, then one that is infinite by itself.
+    let x = t(&[1.0], [1]).traced().unwrap();
+    let mid = x.mul_scalar(1.0).unwrap();
+    let rule = |op, by: f64| {
+        Tensor::with_gradient(op, &mid, &[&mid], move |_, g| {
+            Ok(vec![Some(g.mul_scalar(by)?)])
+        })
+        .unwrap()
+    };
+    let y = Tensor::cat(
+        &[
+            &rule("first", 2e38),
+            &rule("second", 2e38),
+            &rule("third", 1e39),
+        ],
+        0,
+    );
+    let checked = BackwardOptions::new().with_anomaly_detection(true);
+    match y.unwrap().backward_with(&checked) {
+        Err(Error::NonFiniteGrad { node, msg, .. }) => {
+            assert_eq!(node, "mul_scalar");
+            assert!(msg.contains("`second`"), "{msg}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+#[test]
+fn options_do_not_keep_the_graph_of_their_cotangent() {
+    let c = t(&[1.0], [1]).traced().unwrap();
+    let node = Arc::downgrade(c.node().unwrap());
+    let _options = BackwardOptions::new().with_cotangent(c);
+    assert!(node.upgrade().is_none());
+}
+
+#[test]
+fn accumulation_errors_name_the_method_that_was_called() {
+    // The parameter changes dtype between two reads that share a gradient.
+    let mut p = Param::new(t(&[1.0], [1]));
+    let wide = p.get(Mode::TRAIN).to_dtype(DType::F16).unwrap();
+    p.set(p.value().to_dtype(DType::F16).unwrap()).unwrap();
+    let y = wide.add(&p.get(Mode::TRAIN)).unwrap();
+    assert!(matches!(
+        y.into_backward(),
+        Err(Error::DTypeMismatch {
+            op: "into_backward",
+            ..
+        })
+    ));
 }
 
 #[test]

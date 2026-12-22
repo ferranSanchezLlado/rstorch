@@ -72,7 +72,7 @@ use crate::error::{Error, Result};
 use crate::shape::Shape;
 use crate::tensor::Tensor;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -152,7 +152,8 @@ pub(crate) type BackwardFn =
 /// That keeps the struct free of an id field and makes "the same value used
 /// twice" literally the same node.
 pub(crate) struct Node {
-    /// The public op name that created this node (for diagnostics).
+    /// The public op name that created this node (for diagnostics); on a leaf,
+    /// the method that hands it out.
     op: &'static str,
     /// Set on **leaf** nodes (from [`make_leaf`]); `None` on interior nodes.
     key: Option<GradKey>,
@@ -354,9 +355,12 @@ fn require_like(
 /// One `Param` has **one** leaf node, so using it twice in a forward pass
 /// (weight tying) reaches the same node along two paths and [`backward`]
 /// accumulates both contributions under the one `key`.
-pub(crate) fn make_leaf(value: Tensor, key: GradKey) -> Tensor {
+///
+/// `op` is the public method the leaf comes from, which is all a diagnostic
+/// can say about it: a parameter does not know its path.
+pub(crate) fn make_leaf(op: &'static str, value: Tensor, key: GradKey) -> Tensor {
     let node = Arc::new(Node {
-        op: "leaf",
+        op,
         key: Some(key),
         inputs: Vec::new(),
         backward: None,
@@ -394,7 +398,7 @@ pub(crate) fn traced(t: &Tensor) -> Result<Tensor> {
             ),
         });
     }
-    Ok(make_leaf(t.clone(), GradKey::fresh()))
+    Ok(make_leaf("traced", t.clone(), GradKey::fresh()))
 }
 
 /// How a backward pass runs, for
@@ -451,6 +455,10 @@ impl BackwardOptions {
     /// each check waits for the device. To only learn *whether* a step
     /// diverged, use [`Grads::all_finite`].
     ///
+    /// A sum of several finite gradients can overflow too. The error then names
+    /// the op whose output they belong to, or `"Param::get"` or `"traced"` for
+    /// a parameter or a traced input, with its shape.
+    ///
     /// The walk goes from the output towards the inputs. When the forward pass
     /// itself already produced a non-finite value, the op named is the first
     /// one in that direction whose gradient reads it.
@@ -504,13 +512,26 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
     // synchronize only when this root is still pending; ordinary eager or
     // already-materialized paths remain asynchronous.
     crate::lazy::flush_tensors(&[&t])?;
+    let anomaly = |node: &Node, msg: String| Error::NonFiniteGrad {
+        op,
+        node: node.op,
+        msg,
+    };
     let seed = match &options.cotangent {
-        Some(cotangent) => cotangent.clone(),
+        Some(cotangent) => {
+            if options.detect_anomaly && !is_finite(cotangent)? {
+                return Err(anomaly(
+                    &root,
+                    "the cotangent the walk starts from".to_string(),
+                ));
+            }
+            cotangent.clone()
+        }
         None => Tensor::ones(t.dims(), t.dtype(), &t.device())?,
     };
 
     let mut cotangents: HashMap<usize, Accumulated> = HashMap::new();
-    accumulate_wide(&mut cotangents, node_id(&root), seed)?;
+    accumulate(op, &mut cotangents, node_id(&root), Accumulated::new(seed)?)?;
     drop(t);
     let order = topological_order(root);
     let mut grads: HashMap<GradKey, Accumulated> = HashMap::new();
@@ -526,24 +547,37 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
             continue;
         };
         if let Some(key) = node.key {
-            merge_accumulated(&mut grads, key, cotangent)?;
-            // Leaves have no parents and no backward closure.
+            // Leaves have no parents and no backward closure. Two of them
+            // share a key when a parameter was `set` between two reads.
+            let summed = accumulate(op, &mut grads, key, cotangent)?;
+            if let Some(sum) = summed
+                && options.detect_anomaly
+                && !is_finite(sum)?
+            {
+                return Err(anomaly(
+                    &node,
+                    format!(
+                        "the sum of the gradients of two reads, shape {}",
+                        sum.shape()
+                    ),
+                ));
+            }
             continue;
         }
         let Some(backward) = node.backward.as_ref() else {
             continue;
         };
+        let narrows = cotangent.value.dtype() != cotangent.dtype;
         let cotangent = cotangent.finish()?;
-        let anomaly = |msg: String| Error::NonFiniteGrad {
-            op,
-            node: node.op,
-            msg,
-        };
-        // The contributions summed here were each checked, but their sum can
-        // still overflow, above all when it narrows back to a reduced dtype.
-        if options.detect_anomaly && !is_finite(&cotangent)? {
+        // The wide sum was checked as it grew; only narrowing it can still
+        // overflow.
+        if options.detect_anomaly && narrows && !is_finite(&cotangent)? {
             return Err(anomaly(
-                "the accumulated gradient of its output".to_string(),
+                &node,
+                format!(
+                    "the accumulated gradient of its output, as {}",
+                    cotangent.dtype()
+                ),
             ));
         }
         let ctx = BackwardCtx {
@@ -556,11 +590,29 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
                 continue;
             };
             if options.detect_anomaly && !is_finite(&contribution)? {
-                return Err(anomaly(format!("the gradient it computed for input {i}")));
+                return Err(anomaly(
+                    &node,
+                    format!("the gradient it computed for input {i}"),
+                ));
             }
             // Detach defensively: a cotangent must never carry a graph of its
             // own, whatever a backward closure built it from.
-            accumulate_wide(&mut cotangents, node_id(parent), contribution.detach())?;
+            let contribution = Accumulated::new(contribution.detach())?;
+            let summed = accumulate(op, &mut cotangents, node_id(parent), contribution)?;
+            if let Some(sum) = summed
+                && options.detect_anomaly
+                && !is_finite(sum)?
+            {
+                return Err(anomaly(
+                    parent,
+                    format!(
+                        "the accumulated gradient of its output, shape {}, on adding the one \
+                         from `{}`",
+                        sum.shape(),
+                        node.op
+                    ),
+                ));
+            }
         }
     }
     let result = Grads { grads };
@@ -650,34 +702,18 @@ impl Accumulated {
         Ok(())
     }
 
-    fn add(&mut self, value: Tensor) -> Result<()> {
-        if value.dtype() != self.dtype {
-            return Err(Error::DTypeMismatch {
-                op: "backward",
-                expected: self.dtype,
-                got: value.dtype(),
-            });
-        }
-        let value = if self.value.dtype() != value.dtype() {
-            value.to_dtype(self.value.dtype())?
-        } else {
-            value
-        };
-        self.value = self.value.add(&value)?;
-        Ok(())
-    }
-
-    fn merge(&mut self, mut other: Accumulated) -> Result<()> {
+    /// Add `other`, reporting a mismatch as the public method `op`.
+    fn merge(&mut self, op: &'static str, mut other: Accumulated) -> Result<()> {
         if other.dtype != self.dtype {
             return Err(Error::DTypeMismatch {
-                op: "backward",
+                op,
                 expected: self.dtype,
                 got: other.dtype,
             });
         }
         self.ensure_wide()?;
         other.ensure_wide()?;
-        self.value = self.value.add(&other.value)?;
+        self.value = self.value.add(&other.value).map_err(|e| e.with_op(op))?;
         Ok(())
     }
 
@@ -713,38 +749,25 @@ impl Accumulated {
     }
 }
 
-fn accumulate_wide<K: std::hash::Hash + Eq>(
-    map: &mut HashMap<K, Accumulated>,
-    key: K,
-    value: Tensor,
-) -> Result<()> {
-    match map.remove(&key) {
-        Some(mut existing) => {
-            existing.add(value)?;
-            map.insert(key, existing);
-        }
-        None => {
-            map.insert(key, Accumulated::new(value)?);
-        }
-    }
-    Ok(())
-}
-
-fn merge_accumulated<K: std::hash::Hash + Eq>(
-    map: &mut HashMap<K, Accumulated>,
+/// Add `value` to the entry for `key`. Returns the new sum when there was one
+/// to add to, so that a caller can inspect what only the addition could spoil.
+fn accumulate<'m, K: std::hash::Hash + Eq>(
+    op: &'static str,
+    map: &'m mut HashMap<K, Accumulated>,
     key: K,
     value: Accumulated,
-) -> Result<()> {
-    match map.remove(&key) {
-        Some(mut existing) => {
-            existing.merge(value)?;
-            map.insert(key, existing);
+) -> Result<Option<&'m Tensor>> {
+    match map.entry(key) {
+        Entry::Occupied(entry) => {
+            let sum = entry.into_mut();
+            sum.merge(op, value)?;
+            Ok(Some(&sum.value))
         }
-        None => {
-            map.insert(key, value);
+        Entry::Vacant(entry) => {
+            entry.insert(value);
+            Ok(None)
         }
     }
-    Ok(())
 }
 
 /// The result of [`Tensor::backward`](crate::Tensor::backward): the
@@ -848,13 +871,13 @@ impl Grads {
     ///
     /// # Errors
     ///
-    /// Whatever the element-wise add reports for a key both sides hold with
-    /// incompatible shapes, dtypes or devices — that is, gradients from two
-    /// genuinely different models.
+    /// A shape, dtype or device mismatch (`op: "merge"`) for a key both sides
+    /// hold with incompatible values, such as one parameter's gradients from
+    /// before and after it moved to another device.
     pub fn merge(self, other: Grads) -> Result<Grads> {
         let mut grads = self.grads;
         for (key, value) in other.grads {
-            merge_accumulated(&mut grads, key, value)?;
+            accumulate("merge", &mut grads, key, value)?;
         }
         Ok(Grads { grads })
     }

@@ -197,10 +197,12 @@ pub enum Error {
     NonFiniteGrad {
         /// The backward method that was called.
         op: &'static str,
-        /// The operation whose backward rule met the value, by the name of
-        /// the method that recorded it (e.g. `"ln"`).
+        /// Where in the graph it was, by the name of the method that recorded
+        /// the operation (e.g. `"ln"`). `"Param::get"` and `"traced"` stand
+        /// for a parameter and for a traced input.
         node: &'static str,
-        /// Which of that operation's gradients it was.
+        /// Which gradient it was: one the operation's backward rule computed,
+        /// or the sum of those that reached its output.
         msg: String,
     },
 
