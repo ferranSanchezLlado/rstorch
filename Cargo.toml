@@ -64,6 +64,11 @@ trybuild = "1"
 name = "tensor_ops"
 harness = false
 
+# Matmul, convolution and two training steps at model-sized shapes.
+[[bench]]
+name = "cpu_kernels"
+harness = false
+
 [[bench]]
 name = "lazy"
 harness = false
