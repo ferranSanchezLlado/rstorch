@@ -46,7 +46,7 @@
 //! recording axis, through `Param::get`. [`BatchNorm2d`] reads **both**: see
 //! its docs for the two-branch table.
 
-use crate::autograd::{self, BackwardCtx};
+use crate::autograd;
 use crate::backend::{FusedOp, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -119,32 +119,18 @@ fn composed_layer_norm(
     affine(&xhat, weight, bias)
 }
 
-/// The detached values needed by the single-node fused `LayerNorm` backward.
-struct LayerNormBackward {
+/// The detached values needed for the input gradient of the single-node fused
+/// `LayerNorm`; the parameter gradients read at most `xhat`.
+struct LayerNormInputGrad {
     xhat: Tensor,
     inv_std: Tensor,
     weight: Tensor,
     stat_dims: Vec<usize>,
-    affine_dims: Vec<usize>,
     width: f64,
 }
 
-impl LayerNormBackward {
-    fn grad(&self, ctx: &BackwardCtx<'_>, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let g_wide = g.to_dtype(self.xhat.dtype())?;
-        Ok(vec![
-            ctx.grad(0, || self.input_grad(g, &g_wide))?,
-            ctx.grad(1, || {
-                g_wide
-                    .mul(&self.xhat)?
-                    .sum_to(&self.affine_dims)?
-                    .to_dtype(g.dtype())
-            })?,
-            ctx.grad(2, || g_wide.sum_to(&self.affine_dims)?.to_dtype(g.dtype()))?,
-        ])
-    }
-
-    fn input_grad(&self, g: &Tensor, g_wide: &Tensor) -> Result<Tensor> {
+impl LayerNormInputGrad {
+    fn grad(&self, g: &Tensor, g_wide: &Tensor) -> Result<Tensor> {
         let state_dtype = self.xhat.dtype();
         let weight_wide = if self.weight.dtype() == state_dtype {
             self.weight.clone()
@@ -197,7 +183,8 @@ impl LayerNormBackward {
 /// Last-axis `LayerNorm` through the optional fused backend contract.
 fn fused_layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
     const OP: &str = "LayerNorm::forward";
-    let save_stats = [x, weight, bias].iter().any(|input| input.node().is_some());
+    // The bias gradient is a plain sum of the cotangent.
+    let save_stats = [x, weight].iter().any(|input| input.node().is_some());
     let scalars = [eps, 1.0];
     let mut outputs = dispatch::backend(x.device()).fused(
         FusedOp::LayerNorm,
@@ -216,25 +203,41 @@ fn fused_layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Res
     }
     let out = Tensor::from_parts(outputs.remove(0), Layout::contiguous(x.shape().clone())?);
 
-    if !save_stats {
-        return Ok(out);
-    }
-
     let mut stat_dims = x.dims().to_vec();
     let width = stat_dims[stat_dims.len() - 1];
     *stat_dims.last_mut().expect("LayerNorm input has a suffix") = 1;
-    let xhat = Tensor::from_parts(outputs.remove(0), Layout::contiguous(x.shape().clone())?);
-    let inv_std = Tensor::from_parts(outputs.remove(0), Layout::contiguous(stat_dims.as_slice())?);
-    let backward_state = LayerNormBackward {
-        xhat,
-        inv_std,
-        weight: weight.detach(),
-        stat_dims,
-        affine_dims: weight.dims().to_vec(),
-        width: width as f64,
+    let (xhat, inv_std) = if save_stats {
+        let xhat = Tensor::from_parts(outputs.remove(0), Layout::contiguous(x.shape().clone())?);
+        let inv_std =
+            Tensor::from_parts(outputs.remove(0), Layout::contiguous(stat_dims.as_slice())?);
+        (Some(xhat), Some(inv_std))
+    } else {
+        (None, None)
     };
-    Ok(autograd::record(OP, out, &[x, weight, bias], |_| {
-        move |ctx, g| backward_state.grad(ctx, g)
+    Ok(autograd::record(OP, out, &[x, weight, bias], |ctx| {
+        let affine_dims = weight.dims().to_vec();
+        let input = match (&xhat, inv_std) {
+            (Some(xhat), Some(inv_std)) if ctx.needs(0) => Some(LayerNormInputGrad {
+                xhat: xhat.clone(),
+                inv_std,
+                weight: weight.detach(),
+                stat_dims,
+                width: width as f64,
+            }),
+            _ => None,
+        };
+        let xhat = xhat.filter(|_| ctx.needs(1));
+        move |ctx, g| {
+            let g_wide = g.to_dtype(g.dtype().accumulation_dtype())?;
+            let reduce = |d: &Tensor| d.sum_to(&affine_dims)?.to_dtype(g.dtype());
+            let dx = input.as_ref().map(|input| input.grad(g, &g_wide));
+            let dweight = xhat.as_ref().map(|xhat| reduce(&g_wide.mul(xhat)?));
+            Ok(vec![
+                dx.transpose()?,
+                dweight.transpose()?,
+                ctx.grad(2, || reduce(&g_wide))?,
+            ])
+        }
     }))
 }
 

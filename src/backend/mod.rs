@@ -579,7 +579,7 @@ impl BackendOps for CpuBackend {
     }
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
         #[cfg(test)]
-        launches::note(op);
+        launches::note(format_args!("{op:?}{scalars:?}"));
         cpu::fused::fused(op, inputs, scalars)
     }
 }

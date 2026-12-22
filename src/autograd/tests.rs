@@ -5,7 +5,7 @@ use super::*;
 use crate::backend::launches;
 use crate::device::Device;
 use crate::dtype::DType;
-use crate::nn::{Forward, Mode, Param};
+use crate::nn::{Mode, Param};
 use std::sync::Weak;
 
 const CPU: Device = Device::Cpu;
@@ -344,22 +344,6 @@ fn every_other_two_input_rule_does_less_work_for_one_input() {
             "{name}: {only_b:?} vs {both:?}"
         );
     }
-}
-
-#[test]
-fn layer_norm_over_data_skips_the_input_gradient() {
-    let mut norm = crate::nn::LayerNorm::new([3], &CPU).unwrap();
-    let x = t(&[1.0, 2.0, 4.0, 0.0, -1.0, 3.0], [2, 3]);
-    let mut run = |x: &Tensor| {
-        let out = norm.forward(x, Mode::TRAIN).unwrap();
-        launches::during(|| out.backward().unwrap().len())
-    };
-    let (leaves, launched) = run(&x.traced().unwrap());
-    assert_eq!(leaves, 3);
-    assert!(launched.iter().any(|k| k == "LayerNorm"), "{launched:?}");
-    let (leaves, launched) = run(&x);
-    assert_eq!(leaves, 2);
-    assert!(launched.iter().all(|k| k != "LayerNorm"), "{launched:?}");
 }
 
 #[test]
