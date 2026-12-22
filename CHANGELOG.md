@@ -3,6 +3,16 @@
 This project is a rewrite of the 0.x crate. The 0.x releases remain available
 on [crates.io](https://crates.io/crates/rstorch), but they do not share this API.
 
+## Unreleased
+
+### Added
+
+- Recurrent layers `nn::{Rnn, Lstm, Gru}` and their cells `RnnCell`, `LstmCell`
+  and `GruCell`, with stacked layers, both directions, dropout between layers,
+  an explicit initial state, and per-sequence lengths for padded batches.
+  Parameter names, shapes, gate order and initialization are PyTorch's, so its
+  `state_dict`s load unchanged.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added

@@ -20,6 +20,9 @@ pub use crate::data::{DataLoader, Dataset, TensorDataset, VecDataset};
 // Attention and embedding layers.
 pub use crate::nn::{AttentionInput, Embedding, MultiHeadAttention};
 
+// Recurrent layers.
+pub use crate::nn::{Gru, Lstm, LstmState, RecurrentConfig, RecurrentInput, Rnn};
+
 // The trait and derive macro intentionally share the name `Module`.
 pub use crate::Module;
 

@@ -51,7 +51,8 @@ stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.r
 - Dtypes are explicit. Missing backend kernels return an error instead of
   silently promoting or copying through the host.
 - A layer that needs extra per-call data can implement `Forward<Input>` with a
-  small input struct. `MultiHeadAttention` uses this for its optional mask.
+  small input struct. `MultiHeadAttention` uses this for its optional mask, and
+  the recurrent layers for their initial state.
 
 ## What is included
 
@@ -59,7 +60,7 @@ stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.r
 |---|---|
 | Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
 | Autograd | Reverse-mode gradients, input gradients, gradient norms, clipping, scaling, and merging |
-| `nn` | Linear, convolution/pooling, activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
+| `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
 | `text` | `CharTokenizer` and `BpeTokenizer` |
@@ -78,6 +79,7 @@ when loading files from an untrusted or transported source.
 cargo run --example tensors
 cargo run --example mlp
 cargo run --example custom_optimizer
+cargo run --release --example lstm
 cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
 cargo run --release --example tiny_shakespeare --features hub
