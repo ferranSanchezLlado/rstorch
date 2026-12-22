@@ -24,6 +24,9 @@
 //!   validate a loaded map against an [`Expected`] schema under
 //!   [`LoadOptions`], then hand the caller a value whose mere existence proves
 //!   every swap it is about to make will succeed.
+//! - [`WeightImporter`]: loads safetensors files written by other libraries
+//!   (one file or a sharded set) into a model, renaming and reshaping tensors
+//!   on the way.
 //! - [`Limits`] / [`LoadOptions`] / [`MissingPolicy`] / [`UnexpectedPolicy`]:
 //!   the safe-default reader limits and load policies for untrusted files.
 //!
@@ -37,6 +40,7 @@
 pub(crate) mod atomic;
 mod envelope;
 mod host_tensor;
+mod import;
 mod options;
 mod restore;
 mod safetensors_io;
@@ -45,10 +49,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::nn::{Module, ModuleExt};
+use crate::nn::{Module, ModuleExt, StateDict};
 
 pub use envelope::{Envelope, FORMAT_MAJOR, FORMAT_MINOR};
 pub use host_tensor::HostTensor;
+pub use import::{ImportReport, WeightImporter};
 pub use options::{Limits, LoadOptions, MissingPolicy, UnexpectedPolicy};
 pub use restore::{Expected, StagedTensors, stage};
 
@@ -189,11 +194,22 @@ pub fn load_model_state<M: Module + ?Sized>(
 
     let current = model.state_dict()?;
     reject_reserved_model_paths(current.paths(), "persist::load_model_state")?;
+    replace_model_state(model, current, model_tensors, options)
+}
+
+/// Stage `tensors` against `current` — the state dict just taken from `model`
+/// — and commit them all or not at all.
+fn replace_model_state<M: Module + ?Sized>(
+    model: &mut M,
+    current: StateDict,
+    tensors: BTreeMap<String, HostTensor>,
+    options: &LoadOptions,
+) -> Result<()> {
     let schema = current
         .iter()
         .map(|(path, tensor)| Expected::new(path, tensor.dtype(), tensor.dims().to_vec()))
         .collect::<Vec<_>>();
-    let staged = stage(&schema, &model_tensors, options)?;
+    let staged = restore::stage_owned(&schema, tensors, options)?;
 
     let mut replacements = current;
     for (path, host) in staged.into_entries() {

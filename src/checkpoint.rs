@@ -78,6 +78,48 @@ impl HostTensor {
     pub fn to_tensor(&self, device: &Device) -> Result<Tensor> {
         from_host_tensor(self, device)
     }
+
+    /// Convert between float dtypes, rounding to nearest. A no-op unless both
+    /// are floats, so a float never becomes an integer (or the reverse) by
+    /// accident.
+    ///
+    /// Done on the host because no backend is guaranteed to cast between every
+    /// pair of float dtypes.
+    pub(crate) fn cast_float(self, to: DType) -> Result<HostTensor> {
+        if self.dtype() == to || !self.dtype().is_float() || !to.is_float() {
+            return Ok(self);
+        }
+        // `f64` represents every value of the narrower floats exactly.
+        let bytes = match self.dtype() {
+            DType::F16 => cast_bytes(self.bytes(), |b| f16::from_le_bytes(b).to_f64(), to),
+            DType::BF16 => cast_bytes(self.bytes(), |b| bf16::from_le_bytes(b).to_f64(), to),
+            DType::F32 => cast_bytes(self.bytes(), |b| f64::from(f32::from_le_bytes(b)), to),
+            DType::F64 => cast_bytes(self.bytes(), f64::from_le_bytes, to),
+            DType::I64 | DType::Bool => unreachable!("checked to be a float dtype"),
+        };
+        HostTensor::from_bytes(to, self.dims().to_vec(), bytes)
+    }
+}
+
+fn cast_bytes<const N: usize>(bytes: &[u8], widen: impl Fn([u8; N]) -> f64, to: DType) -> Vec<u8> {
+    fn map<const N: usize, const M: usize>(
+        bytes: &[u8],
+        f: impl Fn([u8; N]) -> [u8; M],
+    ) -> Vec<u8> {
+        let elements = bytes.as_chunks::<N>().0;
+        let mut out = Vec::with_capacity(elements.len() * M);
+        for &element in elements {
+            out.extend_from_slice(&f(element));
+        }
+        out
+    }
+    match to {
+        DType::F16 => map(bytes, |b| f16::from_f64(widen(b)).to_le_bytes()),
+        DType::BF16 => map(bytes, |b| bf16::from_f64(widen(b)).to_le_bytes()),
+        DType::F32 => map(bytes, |b| (widen(b) as f32).to_le_bytes()),
+        DType::F64 => map(bytes, |b| widen(b).to_le_bytes()),
+        DType::I64 | DType::Bool => unreachable!("checked to be a float dtype"),
+    }
 }
 
 /// Copy `tensor` to the host as a canonical contiguous [`HostTensor`].

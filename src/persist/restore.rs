@@ -136,6 +136,34 @@ pub fn stage(
     loaded: &BTreeMap<String, HostTensor>,
     options: &LoadOptions,
 ) -> Result<StagedTensors> {
+    validate(schema, loaded, options)?;
+    let entries = schema
+        .iter()
+        .filter_map(|exp| Some((exp.path.clone(), loaded.get(&exp.path)?.clone())))
+        .collect();
+    Ok(StagedTensors { entries })
+}
+
+/// [`stage`] for a caller that owns the loaded map, so a model-sized set of
+/// tensors is moved rather than copied.
+pub(crate) fn stage_owned(
+    schema: &[Expected],
+    mut loaded: BTreeMap<String, HostTensor>,
+    options: &LoadOptions,
+) -> Result<StagedTensors> {
+    validate(schema, &loaded, options)?;
+    let entries = schema
+        .iter()
+        .filter_map(|exp| loaded.remove_entry(&exp.path))
+        .collect();
+    Ok(StagedTensors { entries })
+}
+
+fn validate(
+    schema: &[Expected],
+    loaded: &BTreeMap<String, HostTensor>,
+    options: &LoadOptions,
+) -> Result<()> {
     let mut expected_paths = BTreeSet::new();
     for expected in schema {
         if expected.path.is_empty() || expected.path.split('.').any(str::is_empty) {
@@ -172,7 +200,6 @@ pub fn stage(
         }
         UnexpectedPolicy::Allow => {}
     }
-    let mut entries = Vec::with_capacity(schema.len());
     for exp in schema {
         match loaded.get(&exp.path) {
             Some(tensor) => {
@@ -192,7 +219,6 @@ pub fn stage(
                         exp.dims
                     )));
                 }
-                entries.push((exp.path.clone(), tensor.clone()));
             }
             None => match options.missing {
                 MissingPolicy::Reject => {
@@ -206,8 +232,7 @@ pub fn stage(
             },
         }
     }
-
-    Ok(StagedTensors { entries })
+    Ok(())
 }
 
 #[cfg(test)]

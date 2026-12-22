@@ -7,8 +7,16 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Added
 
+- `persist::WeightImporter` loads safetensors weights written by PyTorch or
+  Hugging Face libraries, from one file or a sharded set, into any `Module`.
+  Ordered rules rename, ignore, duplicate, transpose, split, or map tensors,
+  and float casting is opt-in. A failed import leaves the model unchanged.
 - `HostTensor::from_tensor` and `HostTensor::to_tensor` convert between live
   tensors and their persisted form.
+
+### Changed
+
+- Loading a model checkpoint makes one fewer copy of every tensor.
 
 ## [1.0.0] - 2026-09-07
 
