@@ -3,6 +3,13 @@
 This project is a rewrite of the 0.x crate. The 0.x releases remain available
 on [crates.io](https://crates.io/crates/rstorch), but they do not share this API.
 
+## Unreleased
+
+### Fixed
+
+- `tril` and `triu` no longer overflow on diagonals far outside the matrix;
+  `tril(isize::MAX)` keeps every element.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added
