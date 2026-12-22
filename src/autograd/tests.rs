@@ -410,6 +410,35 @@ fn norm_is_the_value_clip_norm_measures_against_its_budget() {
     assert!((g.norm().unwrap() - 1.0).abs() < 1e-6);
 }
 
+/// The squares of these gradients overflow or underflow `f32`; the norms do
+/// not, so they are measured and clipped like any other.
+#[test]
+fn norm_survives_squares_outside_the_f32_range() {
+    for scale in [1e20, 1e30, 1e-25] {
+        let (xt, g) = grads_of(&t(&[1.0, 1.0, 1.0, 1.0], [4]), scale);
+        let norm = g.norm().unwrap();
+        assert!((norm / (2.0 * scale) - 1.0).abs() < 1e-6, "{norm}");
+
+        let g = g.clip_norm(scale).unwrap();
+        for got in v(&g.wrt_input(&xt).unwrap()) {
+            assert!((f64::from(got) / (0.5 * scale) - 1.0).abs() < 1e-6);
+        }
+    }
+
+    // A genuinely non-finite gradient is still refused, and zero is zero.
+    let (_, g) = grads_of(&t(&[1.0, 1.0], [2]), f64::INFINITY);
+    assert!(g.norm().unwrap().is_infinite());
+    assert!(matches!(
+        g.clip_norm(1.0),
+        Err(Error::InvalidArg {
+            op: "clip_norm",
+            ..
+        })
+    ));
+    let (_, g) = grads_of(&t(&[1.0, 1.0], [2]), 0.0);
+    assert_eq!(g.norm().unwrap(), 0.0);
+}
+
 #[test]
 fn norm_of_an_empty_grads_is_zero() {
     assert_eq!(Grads::from_pairs(HashMap::new()).norm().unwrap(), 0.0);

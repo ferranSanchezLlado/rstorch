@@ -27,6 +27,8 @@
 use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Sub};
 
+use crate::dtype::Element;
+
 /// Wide-accumulator arithmetic for the reduction, matmul, conv/pool, and
 /// index-accumulation kernels. See the [module docs](self) for which types
 /// implement it and why `bool` does not.
@@ -76,6 +78,42 @@ pub(crate) trait NumAcc: Copy {
     /// them consistent with `max`/`min` (both of which propagate NaN).
     fn is_nan(self) -> bool;
 }
+
+/// The running total of a sum over a whole axis.
+///
+/// Wider than [`Element::Acc`], which is `f32` for `f32`: an axis has no length
+/// bound, and once a sequential `f32` total dwarfs its addends each one loses
+/// its low bits, until at 2^24 ones the total stops moving altogether.
+pub(crate) trait SumElement: Element {
+    /// `f64` for every float, `i64` for `i64`.
+    type Total: NumAcc;
+    /// Widen one addend, exactly.
+    fn to_total(self) -> Self::Total;
+    /// Round the finished total back to the element type.
+    fn from_total(total: Self::Total) -> Self;
+}
+
+macro_rules! impl_sum_element {
+    ($ty:ty, $total:ty, $to:expr, $from:expr) => {
+        impl SumElement for $ty {
+            type Total = $total;
+            #[inline]
+            fn to_total(self) -> $total {
+                ($to)(self)
+            }
+            #[inline]
+            fn from_total(total: $total) -> Self {
+                ($from)(total)
+            }
+        }
+    };
+}
+
+impl_sum_element!(half::f16, f64, half::f16::to_f64, half::f16::from_f64);
+impl_sum_element!(half::bf16, f64, half::bf16::to_f64, half::bf16::from_f64);
+impl_sum_element!(f32, f64, f64::from, |total| total as f32);
+impl_sum_element!(f64, f64, |x| x, |total| total);
+impl_sum_element!(i64, i64, |x| x, |total| total);
 
 /// The float-only accumulator extras used by the fused kernels.
 ///

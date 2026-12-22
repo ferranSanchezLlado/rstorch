@@ -628,6 +628,34 @@ impl Grads {
     /// [`clip_norm`](Self::clip_norm) so the value that is logged and the value
     /// that is clipped against cannot drift apart.
     fn global_norm(&self) -> Result<f64> {
+        let total = self.sum_of_squares(None)?;
+        // Squaring doubles the exponent, so an ordinary `f32` gradient of 1e20
+        // has an infinite square. Outside the range where the squares are
+        // trustworthy, measure relative to the largest magnitude instead: the
+        // ratios are at most 1, whatever the device's widest float is.
+        if (1e-30..=f64::MAX).contains(&total) {
+            return Ok(total.sqrt());
+        }
+        let mut peak = 0.0f64;
+        for value in self.grads.values() {
+            let wide = value.wide()?;
+            if wide.num_elements() > 0 {
+                let largest = wide.abs()?.max_all()?.item()?;
+                if !largest.is_finite() {
+                    return Ok(largest);
+                }
+                peak = peak.max(largest);
+            }
+        }
+        if peak == 0.0 {
+            return Ok(total.sqrt());
+        }
+        Ok(self.sum_of_squares(Some(peak))?.sqrt() * peak)
+    }
+
+    /// `Σ (g / unit)²` over every element of every gradient, `unit` being 1
+    /// when absent.
+    fn sum_of_squares(&self, unit: Option<f64>) -> Result<f64> {
         // Accumulate the per-gradient sums of squares **on the device**, then
         // read once. Calling `item()` per gradient made the global norm cost
         // one full accelerator round trip per parameter — the single largest
@@ -642,7 +670,10 @@ impl Grads {
         // per dtype, still a constant rather than a per-parameter cost.
         let mut partials: Vec<(crate::DType, Tensor)> = Vec::new();
         for value in self.grads.values() {
-            let wide = value.wide()?;
+            let mut wide = value.wide()?;
+            if let Some(unit) = unit {
+                wide = wide.div_scalar(unit)?;
+            }
             let squared = wide.mul(&wide)?.sum_all()?;
             match partials
                 .iter_mut()
@@ -656,7 +687,7 @@ impl Grads {
         for (_, partial) in &partials {
             total += partial.item()?;
         }
-        Ok(total.sqrt())
+        Ok(total)
     }
 
     /// The gradient with respect to `param` (a clone of the stored handle;

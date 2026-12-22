@@ -122,9 +122,10 @@ mod sealed {
 ///
 /// # The `Acc` wide-accumulation contract
 ///
-/// `Acc` is the type kernels **must** accumulate in for reductions, matmul
+/// `Acc` is the narrowest type kernels may accumulate in for reductions, matmul
 /// inner products, and broadcast-reducing backward passes: for `f16`/`bf16`,
-/// `Acc = f32`; every other element accumulates as itself. Accumulating a
+/// `Acc = f32`; for every other element it is the element itself (the CPU
+/// `sum`/`mean` kernels go further and total floats in `f64`). Accumulating a
 /// long f16 sum in f16 saturates to infinity long before the true total is
 /// out of range, which is the failure this contract exists to prevent.
 /// Counts (e.g. `mean` divisors) are computed in `Acc` as well; the result

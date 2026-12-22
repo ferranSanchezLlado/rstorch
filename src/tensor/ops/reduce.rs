@@ -32,9 +32,11 @@
 //!
 //! # Numerics
 //!
-//! - Accumulation happens in the wide [`Acc`](crate::dtype::Element::Acc)
-//!   type inside the kernel, with a single cast at output, so a long `f16`
-//!   sum cannot saturate to infinity on its way to an in-range total.
+//! - Accumulation happens in at least the wide
+//!   [`Acc`](crate::dtype::Element::Acc) type inside the kernel, with a single
+//!   cast at output, so a long `f16` sum cannot saturate to infinity on its way
+//!   to an in-range total. The CPU totals `sum`/`mean` in `f64`, because an
+//!   `f32` total of ones stops growing at 2²⁴.
 //! - `var`/`std` use **`correction = 1`** (Bessel's correction), `PyTorch`'s
 //!   default, and are float-only.
 //! - `softmax`/`log_softmax` use the standard max-shifted formulas, so a row

@@ -16,6 +16,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `sum`, `mean` and everything built on them no longer lose precision over long
+  `F32` axes on the CPU. The running total is `f64` now; in `f32` the sum of 20
+  million ones stopped at 16 777 216.
+- `Grads::norm` and `clip_norm` handle finite gradients whose squares overflow
+  or underflow `f32`, instead of reporting an infinite or zero norm.
 - `tril` and `triu` no longer overflow on diagonals far outside the matrix;
   `tril(isize::MAX)` keeps every element.
 

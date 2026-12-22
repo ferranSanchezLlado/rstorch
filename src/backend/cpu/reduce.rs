@@ -3,14 +3,15 @@
 //! Semantics on [`BackendOps`](crate::backend::BackendOps).
 //!
 //! Every reduction walks the source view stride-aware (it never assumes a
-//! contiguous buffer), accumulates in the wide
-//! [`Acc`](crate::dtype::Element::Acc) type, and casts back to the element
+//! contiguous buffer), accumulates in a wide type, and casts back to the element
 //! type exactly once at output, so a long `f16` sum cannot saturate to
-//! infinity on its way to an in-range total. The reduced axis is dropped from the result shape;
-//! the op layer re-inserts it for the `_keepdim` spellings.
+//! infinity on its way to an in-range total. Sums and means run in
+//! [`SumElement::Total`], everything else in
+//! [`Acc`](crate::dtype::Element::Acc). The reduced axis is dropped from the
+//! result shape; the op layer re-inserts it for the `_keepdim` spellings.
 
 use super::cpu_storage;
-use crate::backend::cpu::acc::NumAcc;
+use crate::backend::cpu::acc::{NumAcc, SumElement};
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_numeric};
 use crate::backend::{ArgReduceOp, ReduceOp, View};
 use crate::dtype::Element;
@@ -64,57 +65,46 @@ fn reduced_shape(layout: &Layout, axis: usize) -> Shape {
     Shape::from(dims)
 }
 
-/// Generic reduction over one axis, accumulating in `E::Acc` and casting back
-/// once at output. `slice` is the whole backing buffer; `layout` addresses
-/// the logical view over it.
-fn reduce_generic<E>(op: ReduceOp, slice: &[E], layout: &Layout, axis: usize) -> Vec<E>
+/// `Sum`/`Mean` over one axis, totalled in [`SumElement::Total`]. An empty axis
+/// sums to zero.
+fn sum_generic<E: SumElement>(mean: bool, slice: &[E], layout: &Layout, axis: usize) -> Vec<E> {
+    let out_len = reduced_shape(layout, axis).num_elements();
+    let axis_len = layout.dims()[axis];
+    let mut out = Vec::with_capacity(out_len);
+    for outer in 0..out_len {
+        let mut total = <E::Total as NumAcc>::ZERO;
+        for_each_on_axis(layout, axis, outer, |_pos, idx| {
+            total = total.add(slice[idx].to_total());
+        });
+        if mean {
+            total = total.div_count(axis_len);
+        }
+        out.push(E::from_total(total));
+    }
+    out
+}
+
+/// `Max`/`Min`/`Prod` over one axis: fold `step` over the line, seeded from its
+/// first element. The op layer's empty-reduction policy keeps empty axes out;
+/// one that got here would yield zeros.
+fn fold_generic<E>(
+    slice: &[E],
+    layout: &Layout,
+    axis: usize,
+    step: impl Fn(E::Acc, E::Acc) -> E::Acc,
+) -> Vec<E>
 where
     E: Element,
     E::Acc: NumAcc,
 {
-    let out_shape = reduced_shape(layout, axis);
-    let out_len = out_shape.num_elements();
-    let axis_len = layout.dims()[axis];
+    let out_len = reduced_shape(layout, axis).num_elements();
     let mut out = Vec::with_capacity(out_len);
     for outer in 0..out_len {
-        // Seed per op: Sum/Mean from ZERO; Max/Min/Prod from the first
-        // element so an empty axis (guarded by the op layer's
-        // empty-reduction policy) never dereferences a missing element here.
         let mut acc = <E::Acc as NumAcc>::ZERO;
-        let mut first = true;
-        for_each_on_axis(layout, axis, outer, |_pos, idx| {
+        for_each_on_axis(layout, axis, outer, |pos, idx| {
             let v = slice[idx].to_acc();
-            acc = match op {
-                ReduceOp::Sum | ReduceOp::Mean => acc.add(v),
-                ReduceOp::Max => {
-                    if first {
-                        v
-                    } else {
-                        acc.max(v)
-                    }
-                }
-                ReduceOp::Min => {
-                    if first {
-                        v
-                    } else {
-                        acc.min(v)
-                    }
-                }
-                ReduceOp::Prod => {
-                    if first {
-                        v
-                    } else {
-                        acc.mul(v)
-                    }
-                }
-            };
-            first = false;
+            acc = if pos == 0 { v } else { step(acc, v) };
         });
-        let acc = if matches!(op, ReduceOp::Mean) {
-            acc.div_count(axis_len)
-        } else {
-            acc
-        };
         out.push(E::from_acc(acc));
     }
     out
@@ -173,7 +163,15 @@ pub(crate) fn reduce(op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> 
     );
     let cpu = cpu_storage(x);
     dispatch_numeric!(x.dtype(), "reduce", x.device(), E => {
-        Ok(E::storage(reduce_generic(op, E::slice(cpu), layout, axis)))
+        let data = E::slice(cpu);
+        Ok(E::storage(match op {
+            ReduceOp::Sum | ReduceOp::Mean => {
+                sum_generic(op == ReduceOp::Mean, data, layout, axis)
+            }
+            ReduceOp::Max => fold_generic(data, layout, axis, NumAcc::max),
+            ReduceOp::Min => fold_generic(data, layout, axis, NumAcc::min),
+            ReduceOp::Prod => fold_generic(data, layout, axis, NumAcc::mul),
+        }))
     })
 }
 
@@ -493,16 +491,14 @@ mod tests {
 
     #[test]
     fn large_count_f32_sum_exactness() {
-        // Sum of exactly-representable f32 integers whose total exceeds the
-        // f32 contiguous-integer range (2^24). Because f32's Acc is itself,
-        // this documents the native-precision behaviour; it is exact here
-        // because every partial sum stays an even integer within range.
-        let n = 1 << 20; // 1,048,576
-        let data = vec![2.0f32; n];
+        // The running total crosses 2^24, past which f32 cannot count in
+        // threes; the f64 total can, and the result is representable.
+        let n = 1 << 23;
+        let data = vec![3.0f32; n];
         let s = f32_storage(data);
         let l = Layout::contiguous([n]).unwrap();
         let r = reduce(ReduceOp::Sum, View::new(&s, &l), 0).unwrap();
-        assert_eq!(as_f32(&r)[0], (2 * n) as f32);
+        assert_eq!(as_f32(&r)[0], (3 * n) as f32);
     }
 
     #[test]

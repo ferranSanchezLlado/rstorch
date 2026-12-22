@@ -240,6 +240,29 @@ fn prod_multiplies_each_line_and_the_whole_tensor() {
     assert_eq!(i.prod_all().unwrap().to_scalar::<i64>().unwrap(), 24);
 }
 
+/// Adding one element at a time into an `f32` total loses the low bits of
+/// every addend once the total dwarfs it: a million `0.1`s came to 100 958.
+#[test]
+fn long_f32_sums_do_not_drift() {
+    const N: usize = 1_000_000;
+    let x = Tensor::full([N], 0.1, DType::F32, &CPU).unwrap();
+    let total = N as f64 * f64::from(0.1f32);
+    let near = |what: &str, got: Tensor, want: f64| {
+        let got = got.item().unwrap();
+        assert!((got / want - 1.0).abs() < 1e-7, "{what}: {got} vs {want}");
+    };
+    near("sum", x.sum(0).unwrap(), total);
+    near("sum_all", x.sum_all().unwrap(), total);
+    near("sum_to", x.sum_to(&[1]).unwrap(), total);
+    near("mean", x.mean(0).unwrap(), f64::from(0.1f32));
+    near("mean_all", x.mean_all().unwrap(), f64::from(0.1f32));
+    near(
+        "norm",
+        x.norm(0, 2.0).unwrap(),
+        f64::from(0.1f32) * (N as f64).sqrt(),
+    );
+}
+
 #[test]
 fn norm_is_the_p_norm_and_refuses_a_degenerate_p() {
     let x = t(&[3.0, 4.0], [2]);
