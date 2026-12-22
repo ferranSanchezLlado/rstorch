@@ -14,17 +14,33 @@
 //! - [`BpeTokenizer::train`] **validates** the requested vocabulary size
 //!   rather than silently clamping it up to the byte-plus-specials floor.
 //!
+//! A tokenizer is part of a trained model: save it next to the checkpoint
+//! ([`CharTokenizer::save`], [`BpeTokenizer::save`]), since retraining it needs
+//! the original corpus.
+//!
 //! Token ids are plain `usize` values.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use super::merge::{self, Merges};
+use crate::persist::atomic::write_atomic;
 use crate::{Error, Result};
 
 /// Number of reserved special-token ids (`pad`, `unk`, `bos`, `eos`).
 const SPECIALS: usize = 4;
 /// Number of single-byte base tokens the BPE vocabulary always contains.
 const BYTE_BASE: usize = 256;
+/// Most bytes the merged tokens of a restored tokenizer may expand to.
+const MAX_MERGED_BYTES: usize = 256 << 20;
+
+/// Identifies this crate's tokenizer files.
+const FILE_FORMAT: &str = "rstorch-tokenizer";
+/// The tokenizer file version this crate reads and writes.
+const FILE_VERSION: u64 = 1;
 
 /// A reversible mapping between text and integer token ids.
 ///
@@ -109,7 +125,7 @@ pub trait Tokenizer {
 /// ```
 #[derive(Debug, Clone)]
 pub struct CharTokenizer {
-    /// Distinct corpus characters, sorted; index `i` maps to id `i + SPECIALS`.
+    /// Distinct characters; index `i` maps to id `i + SPECIALS`.
     chars: Vec<char>,
     /// Reverse map from character to token id.
     ids: HashMap<char, usize>,
@@ -126,16 +142,45 @@ impl CharTokenizer {
     /// reserved special-token ids (`pad`, `unk`, `bos`, `eos`).
     #[must_use]
     pub fn from_text(text: &str) -> Self {
-        let mut set = BTreeSet::new();
-        for ch in text.chars() {
-            set.insert(ch);
+        let distinct: BTreeSet<char> = text.chars().collect();
+        Self::with_distinct_chars(distinct.into_iter().collect())
+    }
+
+    /// Rebuilds a tokenizer from the [`chars`](Self::chars) of another one,
+    /// without its corpus.
+    ///
+    /// Characters are assigned ids in the order given, starting after the four
+    /// reserved special-token ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tokenizer`] if a character is listed twice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::text::CharTokenizer;
+    ///
+    /// let original = CharTokenizer::from_text("hello");
+    /// let restored = CharTokenizer::from_chars(original.chars().to_vec())?;
+    /// assert_eq!(restored.encode("hole", false)?, original.encode("hole", false)?);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn from_chars(chars: Vec<char>) -> Result<Self> {
+        let mut seen = HashSet::new();
+        if let Some(repeated) = chars.iter().find(|&&ch| !seen.insert(ch)) {
+            return Err(Error::tokenizer(format!(
+                "the vocabulary lists {repeated:?} twice"
+            )));
         }
-        let chars: Vec<_> = set.into_iter().collect();
+        Ok(Self::with_distinct_chars(chars))
+    }
+
+    fn with_distinct_chars(chars: Vec<char>) -> Self {
         let ids = chars
             .iter()
-            .copied()
             .enumerate()
-            .map(|(idx, ch)| (ch, idx + SPECIALS))
+            .map(|(idx, &ch)| (ch, idx + SPECIALS))
             .collect();
         Self {
             chars,
@@ -145,6 +190,42 @@ impl CharTokenizer {
             bos_id: 2,
             eos_id: 3,
         }
+    }
+
+    /// Saves the tokenizer to a small versioned JSON file, replacing `path`
+    /// atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the file cannot be written.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        let chars: String = self.chars.iter().collect();
+        save_vocabulary(path.as_ref(), "char", self.vocab_size(), json!(chars))
+    }
+
+    /// Loads a tokenizer written by [`save`](Self::save).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the file cannot be read, and
+    /// [`Error::Tokenizer`] if it is not a character tokenizer file of a
+    /// supported version, if a character repeats, or if the characters disagree
+    /// with its recorded vocabulary size.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        load_vocabulary(
+            path.as_ref(),
+            "char",
+            |chars: String| Self::from_chars(chars.chars().collect()),
+            Self::vocab_size,
+        )
+    }
+
+    /// The vocabulary in id order, without the special tokens.
+    ///
+    /// [`from_chars`](Self::from_chars) turns it back into a tokenizer.
+    #[must_use]
+    pub fn chars(&self) -> &[char] {
+        &self.chars
     }
 
     /// The number of distinct token ids, including the four special tokens.
@@ -317,6 +398,55 @@ impl BpeTokenizer {
         Ok(Self::with_valid_merges(merges))
     }
 
+    /// Rebuilds a tokenizer from the [`merges`](Self::merges) of another one,
+    /// without its training corpus.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tokenizer`] if a merge names a special token or a token
+    /// that does not exist before it, if a pair is listed twice, or if the
+    /// tokens would expand to more than 256 MiB of text (each merge can double
+    /// the longest token, so a short malformed list could exhaust memory).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::text::{BpeTokenizer, Tokenizer};
+    ///
+    /// let trained = BpeTokenizer::train("hello hello hello", 264)?;
+    /// let restored = BpeTokenizer::from_merges(trained.merges().to_vec())?;
+    /// assert_eq!(restored.encode("hello", true)?, trained.encode("hello", true)?);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn from_merges(merges: Vec<(usize, usize)>) -> Result<Self> {
+        let mut token_len: Vec<usize> = initial_token_bytes().iter().map(Vec::len).collect();
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        for (rank, &pair) in merges.iter().enumerate() {
+            let known = SPECIALS..token_len.len();
+            if !known.contains(&pair.0) || !known.contains(&pair.1) {
+                return Err(Error::tokenizer(format!(
+                    "merge {rank} joins {pair:?}, but only ids {known:?} can be merged there"
+                )));
+            }
+            if !seen.insert(pair) {
+                return Err(Error::tokenizer(format!(
+                    "merge {rank} repeats the pair {pair:?}"
+                )));
+            }
+            // Bounded by `MAX_MERGED_BYTES` each, so the sums cannot overflow.
+            let merged = token_len[pair.0] + token_len[pair.1];
+            total += merged;
+            if total > MAX_MERGED_BYTES {
+                return Err(Error::tokenizer(format!(
+                    "merges expand to more than {MAX_MERGED_BYTES} bytes of tokens at merge {rank}"
+                )));
+            }
+            token_len.push(merged);
+        }
+        Ok(Self::with_valid_merges(merges))
+    }
+
     /// Builds the lookup tables for merges known to be well formed.
     fn with_valid_merges(merges: Vec<(usize, usize)>) -> Self {
         let mut token_bytes = initial_token_bytes();
@@ -332,7 +462,53 @@ impl BpeTokenizer {
         }
     }
 
+    /// Saves the tokenizer to a small versioned JSON file, replacing `path`
+    /// atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the file cannot be written.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::text::{BpeTokenizer, Tokenizer};
+    ///
+    /// let path = std::env::temp_dir().join(format!("bpe-{}.json", std::process::id()));
+    /// let trained = BpeTokenizer::train("hello hello hello", 264)?;
+    /// trained.save(&path)?;
+    ///
+    /// let restored = BpeTokenizer::load(&path)?;
+    /// assert_eq!(restored.encode("hello", true)?, trained.encode("hello", true)?);
+    /// # std::fs::remove_file(path)?;
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        save_vocabulary(
+            path.as_ref(),
+            "bpe",
+            self.token_bytes.len(),
+            json!(self.merges),
+        )
+    }
+
+    /// Loads a tokenizer written by [`save`](Self::save).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the file cannot be read, and
+    /// [`Error::Tokenizer`] if it is not a BPE tokenizer file of a supported
+    /// version, if its merges are rejected by [`from_merges`](Self::from_merges),
+    /// or if they disagree with its recorded vocabulary size.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        load_vocabulary(path.as_ref(), "bpe", Self::from_merges, |tokenizer| {
+            tokenizer.token_bytes.len()
+        })
+    }
+
     /// The learned merges in rank order.
+    ///
+    /// [`from_merges`](Self::from_merges) turns them back into a tokenizer.
     #[must_use]
     pub fn merges(&self) -> &[(usize, usize)] {
         &self.merges
@@ -414,6 +590,69 @@ fn initial_token_bytes() -> Vec<Vec<u8>> {
 /// Maps a raw byte to its base token id.
 fn byte_id(byte: u8) -> usize {
     SPECIALS + byte as usize
+}
+
+/// Writes a tokenizer file: `vocab` is all the state the `kind` needs.
+fn save_vocabulary(path: &Path, kind: &str, vocab_size: usize, vocab: Value) -> Result<()> {
+    let file = json!({
+        "format": FILE_FORMAT,
+        "version": FILE_VERSION,
+        "type": kind,
+        "vocab_size": vocab_size,
+        "vocab": vocab,
+    });
+    write_atomic(path, file.to_string().as_bytes())
+}
+
+/// Reads a tokenizer file written by [`save_vocabulary`] for the same `kind`.
+fn load_vocabulary<V: DeserializeOwned, T>(
+    path: &Path,
+    kind: &str,
+    build: impl FnOnce(V) -> Result<T>,
+    vocab_size: impl FnOnce(&T) -> usize,
+) -> Result<T> {
+    let mut file = read_json(path)?;
+    let invalid = |what: String| Error::tokenizer(format!("{}: {what}", path.display()));
+    if file["format"] != FILE_FORMAT {
+        return Err(invalid(format!("not an {FILE_FORMAT} file")));
+    }
+    if file["version"] != FILE_VERSION {
+        return Err(invalid(format!(
+            "file version {} is not supported (expected {FILE_VERSION})",
+            file["version"]
+        )));
+    }
+    if file["type"] != kind {
+        return Err(invalid(format!(
+            "holds a {} tokenizer, not \"{kind}\"",
+            file["type"]
+        )));
+    }
+    let vocab = serde_json::from_value(file["vocab"].take()).map_err(|err| {
+        Error::tokenizer_with(format!("{}: malformed vocabulary", path.display()), err)
+    })?;
+    let tokenizer = build(vocab)?;
+    let size = vocab_size(&tokenizer);
+    if file["vocab_size"] != size {
+        return Err(invalid(format!(
+            "records vocabulary size {}, but its vocabulary has {size} tokens",
+            file["vocab_size"]
+        )));
+    }
+    Ok(tokenizer)
+}
+
+/// Parses the JSON object in `path`.
+pub(super) fn read_json(path: &Path) -> Result<Value> {
+    let value: Value = serde_json::from_slice(&std::fs::read(path)?)
+        .map_err(|err| Error::tokenizer_with(format!("{}: not valid JSON", path.display()), err))?;
+    if !value.is_object() {
+        return Err(Error::tokenizer(format!(
+            "{}: expected a JSON object",
+            path.display()
+        )));
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

@@ -69,6 +69,7 @@ stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.r
 Model checkpoints contain model state. The transformer convenience checkpoint
 contains its config and model tensors, not optimizer, RNG, cache, tokenizer, or
 application state. Model and optimizer loads can be restored independently.
+Save the tokenizer next to it with `CharTokenizer::save` or `BpeTokenizer::save`.
 Checkpoint files have no checksum or authentication; add an integrity check
 when loading files from an untrusted or transported source.
 

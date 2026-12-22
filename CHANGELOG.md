@@ -5,6 +5,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ## Unreleased
 
+### Added
+
+- `CharTokenizer` and `BpeTokenizer` can be saved to and loaded from a versioned
+  JSON file, or rebuilt with `CharTokenizer::from_chars` and
+  `BpeTokenizer::from_merges`, so a trained text model can be restored without
+  its corpus.
+
 ### Changed
 
 - `BpeTokenizer::train` updates its pair counts per merge instead of recounting

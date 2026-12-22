@@ -153,3 +153,107 @@ fn bpe_matches_its_definition() {
         }
     }
 }
+
+/// A fresh path in the temp directory, removed when dropped.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let name = format!("rstorch-t14-{}-{name}.json", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+
+    fn containing(name: &str, contents: &str) -> Self {
+        let file = Self::new(name);
+        std::fs::write(&file.0, contents).unwrap();
+        file
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn saved_tokenizers_encode_and_decode_identically_without_the_corpus() {
+    let mut rng = Rng::seed(3);
+    let corpus = awkward_text(&mut rng, 300);
+    // Characters JSON must escape, and one outside the basic plane.
+    let chars = CharTokenizer::from_text(&format!("{corpus}\"\\\0\u{7f}\u{1F600}"));
+    let bpe = BpeTokenizer::train(&corpus, 320).unwrap();
+
+    let (chars_file, bpe_file) = (TempFile::new("chars"), TempFile::new("bpe"));
+    chars.save(&chars_file.0).unwrap();
+    bpe.save(&bpe_file.0).unwrap();
+    let restored_chars = CharTokenizer::load(&chars_file.0).unwrap();
+    let restored_bpe = BpeTokenizer::load(&bpe_file.0).unwrap();
+    assert_eq!(restored_chars.chars(), chars.chars());
+    assert_eq!(restored_bpe.merges(), bpe.merges());
+
+    let pairs: [(&dyn Tokenizer, &dyn Tokenizer); 2] =
+        [(&chars, &restored_chars), (&bpe, &restored_bpe)];
+    for (original, restored) in pairs {
+        assert_eq!(original.vocab_size(), restored.vocab_size());
+        for text in [corpus.as_str(), "", "\"\\\0", "unseen ẞ 中"] {
+            let ids = original.encode(text, true).unwrap();
+            assert_eq!(restored.encode(text, true).unwrap(), ids);
+            assert_eq!(
+                restored.decode(&ids).unwrap(),
+                original.decode(&ids).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_vocabularies_are_rejected() {
+    let doubling = (0..80).map(|n| if n == 0 { (4, 4) } else { (259 + n, 259 + n) });
+    for (merges, reason) in [
+        (vec![(4, 260)], "only ids 4..260"),
+        (vec![(4, 5), (260, 262)], "only ids 4..261"),
+        (vec![(3, 5)], "only ids 4..260"),
+        (vec![(4, usize::MAX)], "only ids 4..260"),
+        (vec![(4, 5), (6, 7), (4, 5)], "merge 2 repeats"),
+        (doubling.collect(), "expand to more than"),
+    ] {
+        let error = BpeTokenizer::from_merges(merges).unwrap_err();
+        assert!(matches!(error, Error::Tokenizer { .. }));
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+
+    let error = CharTokenizer::from_chars(vec!['a', 'b', 'a']).unwrap_err();
+    assert!(error.to_string().contains("lists 'a' twice"), "{error}");
+}
+
+#[test]
+fn malformed_tokenizer_files_are_rejected() {
+    let valid = r#"{"format":"rstorch-tokenizer","version":1,"type":"bpe","vocab_size":261,"vocab":[[4,5]]}"#;
+    let file = TempFile::containing("valid", valid);
+    assert_eq!(BpeTokenizer::load(&file.0).unwrap().merges(), [(4, 5)]);
+    let error = CharTokenizer::load(&file.0).unwrap_err();
+    assert!(error.to_string().contains("holds a \"bpe\" tokenizer"));
+
+    for (from, to, reason) in [
+        ("}", "", "not valid JSON"),
+        (valid, "[]", "expected a JSON object"),
+        (valid, "{}", "not an rstorch-tokenizer file"),
+        ("\"version\":1", "\"version\":2", "file version 2"),
+        ("[[4,5]]", "[[4,-5]]", "malformed vocabulary"),
+        ("[[4,5]]", "[[4]]", "malformed vocabulary"),
+        ("[[4,5]]", "[[4,999]]", "only ids"),
+        (
+            "261",
+            "300",
+            "records vocabulary size 300, but its vocabulary has 261",
+        ),
+    ] {
+        let file = TempFile::containing("malformed", &valid.replace(from, to));
+        let error = BpeTokenizer::load(&file.0).unwrap_err();
+        assert!(matches!(error, Error::Tokenizer { .. }));
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let missing = BpeTokenizer::load(&TempFile::new("missing").0).unwrap_err();
+    assert!(matches!(missing, Error::Io(_)));
+}
