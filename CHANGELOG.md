@@ -17,15 +17,16 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 ### Changed
 
 - Loading a model checkpoint makes one fewer copy of every tensor.
-- **Behaviour change, shipped as a bug fix:** scalar operations on an `I64`
-  tensor (`add_scalar`, `sub_scalar`, `mul_scalar`, `div_scalar`, `clamp`,
-  `masked_fill`, and the operator forms) now return `Error::InvalidArg` when the
-  scalar is not an exact `i64` value. They used to truncate it silently, so
-  `[2, 4, 6].mul_scalar(0.5)` was `[0, 0, 0]`. Cast to a float dtype first for
-  fractional arithmetic. Infinite `clamp` bounds still work.
 
 ### Fixed
 
+- Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
+  `mul_scalar`, `div_scalar` and the operators) returns `Error::InvalidArg` for
+  a NaN, infinite, or out-of-range scalar, and `masked_fill` does for NaN. NaN
+  used to act as `0`, and an infinity as the nearest limit. Finite fractions are
+  still truncated toward zero, as before.
+- `clamp` on an `I64` tensor rounds fractional bounds inwards, so the result
+  stays in the interval: `clamp(2.5, 5.0)` could return `2`.
 - A model load that allows missing paths no longer rewrites the leaves the
   checkpoint omits, and a rolled-back load restores buffers with their autograd
   history. Both used to detach traced buffers.
