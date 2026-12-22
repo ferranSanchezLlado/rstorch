@@ -9,6 +9,11 @@
 
 const MAX_RANK: u32 = 8u;
 
+// A grid is folded into rows of at most 65535 workgroups, the most one dispatch
+// dimension may hold. These recover the flat index.
+fn invocation(gid: vec3<u32>) -> u32 { return gid.x + gid.y * (65535u * 256u); }
+fn group_index(group: vec3<u32>) -> u32 { return group.x + group.y * 65535u; }
+
 fn address(logical: u32, base: u32) -> u32 {
     var rem = logical;
     var addr = p[base];
@@ -242,7 +247,7 @@ fn f32_to_i64(bits: u32) -> vec2<u32> {
 
 @compute @workgroup_size(256)
 fn copy_words(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let words = p[2];
     let src = address_fast(i, 8u, p[3] != 0u) * words;
@@ -253,7 +258,7 @@ fn copy_words(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn full(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     out[i * p[2]] = p[3];
     if (p[2] == 2u) { out[i * 2u + 1u] = p[4]; }
@@ -261,7 +266,7 @@ fn full(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn cast_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     // Dtype codes, for source p[2] and target p[4]: 0 F32, 1 Bool, 2 I64.
     let x = load_a(address_fast(i, 8u, p[3] != 0u), select(1u, 2u, p[2] == 2u));
@@ -274,7 +279,7 @@ fn cast_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn i64_binary(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = load_a(address_fast(i, 8u, p[5] != 0u), 2u);
     let y = load_b(address_fast(i, 26u, p[5] != 0u), 2u);
@@ -283,7 +288,7 @@ fn i64_binary(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn i64_binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = load_a(address_fast(i, 8u, p[5] != 0u), 2u);
     store(i, 2u, i64_apply(p[2], x, vec2<u32>(p[3], p[4])));
@@ -291,7 +296,7 @@ fn i64_binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn i64_unary(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = load_a(address_fast(i, 8u, p[5] != 0u), 2u);
     store(i, 2u, select(i64_abs(x), i64_neg(x), p[2] == 7u));
@@ -299,7 +304,7 @@ fn i64_unary(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn compare_words(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = load_a(address_fast(i, 8u, p[5] != 0u), p[3]);
     let y = load_b(address_fast(i, 26u, p[5] != 0u), p[3]);
@@ -317,7 +322,7 @@ fn compare_words(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn binary(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = bitcast<f32>(a[address_fast(i, 8u, p[5] != 0u)]);
     let y = bitcast<f32>(b[address_fast(i, 26u, p[5] != 0u)]);
@@ -335,7 +340,7 @@ fn binary(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = bitcast<f32>(a[address_fast(i, 8u, p[5] != 0u)]);
     let y = bitcast<f32>(p[3]);
@@ -353,7 +358,7 @@ fn binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn unary(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = bitcast<f32>(a[address_fast(i, 8u, p[5] != 0u)]);
     var z = nan_max(x, 0.0);
@@ -373,7 +378,7 @@ fn unary(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn compare(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = bitcast<f32>(a[address_fast(i, 8u, p[5] != 0u)]);
     let y = bitcast<f32>(b[address_fast(i, 26u, p[5] != 0u)]);
@@ -397,7 +402,7 @@ fn compare(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn where_cond(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let words = p[2];
     let yes = a[address_fast(i, 8u, p[5] != 0u)] != 0u;
@@ -409,7 +414,7 @@ fn where_cond(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn masked_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = load_a(address_fast(i, 8u, p[5] != 0u), p[4]);
     store(i, p[4], select(x, vec2<u32>(p[2], p[3]), b[address_fast(i, 26u, p[5] != 0u)] != 0u));
@@ -422,7 +427,7 @@ fn reduce(
     @builtin(local_invocation_id) local: vec3<u32>,
     @builtin(workgroup_id) group: vec3<u32>,
 ) {
-    let oi = group.x;
+    let oi = group_index(group);
     if (oi >= p[0]) { return; }
     let axis = p[3];
     let count = p[4];
@@ -470,7 +475,7 @@ fn reduce(
 
 @compute @workgroup_size(256)
 fn arg_reduce(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x;
+    let oi = invocation(gid);
     if (oi >= p[0]) { return; }
     let axis = p[3];
     let count = p[4];
@@ -499,7 +504,7 @@ fn softmax(
     @builtin(local_invocation_id) local: vec3<u32>,
     @builtin(workgroup_id) group: vec3<u32>,
 ) {
-    let row = group.x;
+    let row = group_index(group);
     if (row >= p[2]) { return; }
     let width = p[3];
     let start = row * width;
@@ -565,7 +570,7 @@ fn layer_norm(
     @builtin(local_invocation_id) local: vec3<u32>,
     @builtin(workgroup_id) group: vec3<u32>,
 ) {
-    let row = group.x;
+    let row = group_index(group);
     if (row >= p[2]) { return; }
     let width = p[3];
     let start = row * width;
@@ -624,7 +629,7 @@ fn layer_norm(
 // handles each row; hardware adapters use the workgroup implementations above.
 @compute @workgroup_size(256)
 fn softmax_serial(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row = gid.x;
+    let row = invocation(gid);
     if (row >= p[2]) { return; }
     let width = p[3];
     let start = row * width;
@@ -662,7 +667,7 @@ fn softmax_serial(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn layer_norm_serial(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row = gid.x;
+    let row = invocation(gid);
     if (row >= p[2]) { return; }
     let width = p[3];
     let start = row * width;
@@ -711,7 +716,7 @@ fn batch_address(batch: u32, base: u32) -> u32 {
 
 @compute @workgroup_size(256)
 fn matmul(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x;
+    let oi = invocation(gid);
     if (oi >= p[0]) { return; }
     let m_size = p[2]; let n_size = p[3]; let k_size = p[4];
     let n = oi % n_size; let m = (oi / n_size) % m_size; let batch = oi / (m_size * n_size);
@@ -746,7 +751,7 @@ fn index_from_b(logical: u32, bound: u32, axis: u32) -> u32 {
 
 @compute @workgroup_size(256)
 fn validate_indices(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x; if (i >= p[1]) { return; }
+    let i = invocation(gid); if (i >= p[1]) { return; }
     let at = address(i, 26u) * 2u;
     let lo = b[at]; let hi = b[at + 1u];
     if (hi != 0u || lo >= p[3]) { report_bad(lo, hi, p[2]); }
@@ -754,7 +759,7 @@ fn validate_indices(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x; if (oi >= p[0]) { return; }
+    let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let j = coord(oi, 44u, axis);
     let selected = index_from_b(j, p[3], axis);
     out[oi] = a[address_mapped(oi, 8u, 44u, axis, selected)];
@@ -762,7 +767,7 @@ fn index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn i64_index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x; if (oi >= p[0]) { return; }
+    let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let j = coord(oi, 44u, axis);
     let selected = index_from_b(j, p[3], axis);
     let source = address_mapped(oi, 8u, 44u, axis, selected) * 2u;
@@ -772,14 +777,14 @@ fn i64_index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x; if (oi >= p[0]) { return; }
+    let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let selected = index_from_b(oi, p[3], axis);
     out[oi] = a[address_mapped(oi, 8u, 26u, axis, selected)];
 }
 
 @compute @workgroup_size(256)
 fn index_add(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x; if (oi >= p[0]) { return; }
+    let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let wanted = coord(oi, 8u, axis); var sum = bitcast<f32>(a[address(oi, 8u)]);
     var j = 0u;
     loop {
@@ -793,7 +798,7 @@ fn index_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn scatter_add(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x; if (oi >= p[0]) { return; }
+    let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let wanted = coord(oi, 8u, axis); var sum = bitcast<f32>(a[address(oi, 8u)]);
     var j = 0u;
     loop {
@@ -813,7 +818,7 @@ fn addr4(base: u32, n: u32, ch: u32, y: u32, x: u32) -> u32 {
 // Geometry occupies descriptor slots unused by rank-4 operands.
 @compute @workgroup_size(256)
 fn conv(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x; if (oi >= p[0]) { return; }
+    let oi = invocation(gid); if (oi >= p[0]) { return; }
     let op=p[2]; let n_size=p[3]; let ic=p[4]; let ih=p[5]; let iw=p[6]; let oc=p[7];
     let kh_size=p[14]; let kw_size=p[15]; let oh_size=p[16]; let ow_size=p[17];
     let sh=p[22]; let sw=p[23]; let ph=p[24]; let pw=p[25]; let dh=p[32]; let dw=p[33];

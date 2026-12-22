@@ -1,0 +1,232 @@
+use super::*;
+
+fn adapter_available() -> bool {
+    if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
+        eprintln!("skipping WGPU hardware test: RSTORCH_SKIP_WGPU_TESTS is set");
+        return false;
+    }
+    context(0).unwrap_or_else(|error| {
+        panic!(
+            "WGPU feature enabled but adapter initialization failed: {error}. Set \
+             RSTORCH_SKIP_WGPU_TESTS=1 only when this test environment intentionally has no WGPU adapter"
+        )
+    });
+    true
+}
+
+#[test]
+fn transfer_and_compute_if_adapter_exists() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let x = crate::Tensor::from_vec(vec![1.0f32, -2.0, 3.0], [3], &device).unwrap();
+    assert_eq!(
+        x.relu().unwrap().to_vec::<f32>().unwrap(),
+        vec![1.0, 0.0, 3.0]
+    );
+    let indices = crate::Tensor::from_vec(vec![2i64, 0], [2], &device).unwrap();
+    assert_eq!(
+        x.index_select(0, &indices)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap(),
+        vec![3.0, 1.0]
+    );
+    assert_eq!(indices.to_vec::<i64>().unwrap(), vec![2, 0]);
+    assert_eq!(
+        indices
+            .index_select(
+                0,
+                &crate::Tensor::from_vec(vec![1i64, 0], [2], &device).unwrap(),
+            )
+            .unwrap()
+            .to_vec::<i64>()
+            .unwrap(),
+        vec![0, 2]
+    );
+    let wide = crate::Tensor::from_vec(
+        vec![i64::MIN, -1, i64::MAX, i64::from(u32::MAX) + 1],
+        [2, 2],
+        &device,
+    )?
+    .transpose(0, 1)?;
+    assert_eq!(
+        wide.index_select(0, &crate::Tensor::from_vec(vec![1i64, 0], [2], &device)?,)?
+            .to_vec::<i64>()?,
+        vec![-1, i64::from(u32::MAX) + 1, i64::MIN, i64::MAX]
+    );
+    let flags = crate::Tensor::from_vec(vec![true, false, true], [3], &device)?;
+    assert_eq!(
+        flags.index_select(0, &indices)?.to_vec::<bool>()?,
+        vec![true, true]
+    );
+
+    let narrowed = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &device)
+        .unwrap()
+        .narrow(0, 1, 1)
+        .unwrap();
+    assert_eq!(narrowed.to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
+    Ok(())
+}
+
+/// Runs `f` on both devices and requires bit-identical host results.
+fn assert_same_as_cpu(what: &str, f: impl Fn(&Device) -> Result<crate::Tensor>) {
+    let [cpu, gpu] = [Device::Cpu, Device::Wgpu(0)].map(|device| {
+        let result = f(&device).unwrap_or_else(|error| panic!("{what} on {device}: {error}"));
+        match result.dtype() {
+            DType::I64 => result.to_vec::<i64>().unwrap(),
+            DType::Bool => {
+                let values = result.to_vec::<bool>().unwrap();
+                values.into_iter().map(i64::from).collect()
+            }
+            _ => {
+                let values = result.to_vec::<f32>().unwrap();
+                values.into_iter().map(|v| i64::from(v.to_bits())).collect()
+            }
+        }
+    });
+    assert_eq!(cpu, gpu, "{what}");
+}
+
+/// Word carries, sign handling, and rounding only go wrong at particular
+/// magnitudes, so every bit width is visited with random low bits.
+#[test]
+fn i64_arithmetic_and_conversions_are_exact() {
+    if !adapter_available() {
+        return;
+    }
+    let mut rng = crate::Rng::seed(5);
+    let mut word = || (rng.uniform(0.0, 4_294_967_296.0) as u64) & 0xffff_ffff;
+    let mut wide = vec![0, 1, -1, i64::MIN, i64::MAX, i64::MIN + 1];
+    for shift in 0..64 {
+        let value = (((word() << 32) | word()) >> shift) as i64;
+        wide.extend([value, value.wrapping_neg()]);
+        // An exact tie at F32 precision and its two neighbours.
+        let tie = ((word() | 0x80_0000) & 0xff_ffff) << 1 | 1;
+        let tie = (tie << (shift % 39)) as i64;
+        wide.extend([tie - 1, tie, tie + 1, -tie]);
+    }
+    let n = wide.len();
+    let mut partner = wide.clone();
+    partner.rotate_left(n / 3 + 1);
+    let on = |values: &[i64], device: &Device| {
+        crate::Tensor::from_vec(values.to_vec(), [values.len()], device)
+    };
+    for op in ["add", "sub", "mul", "div", "maximum", "minimum", "lt", "eq"] {
+        assert_same_as_cpu(op, |device| {
+            let (x, y) = (on(&wide, device)?, on(&partner, device)?);
+            match op {
+                "add" => x.add(&y),
+                "sub" => x.sub(&y),
+                "mul" => x.mul(&y),
+                "div" => x.div(&y),
+                "maximum" => x.maximum(&y),
+                "minimum" => x.minimum(&y),
+                "lt" => x.lt(&y),
+                _ => x.eq(&y),
+            }
+        });
+    }
+    assert_same_as_cpu("i64 to f32", |device| {
+        on(&wide, device)?.to_dtype(DType::F32)
+    });
+    assert_same_as_cpu("i64 to bool", |device| {
+        on(&wide, device)?.to_dtype(DType::Bool)
+    });
+    // Every exponent, with both signs and a full mantissa.
+    let floats: Vec<f32> = (0..512u32)
+        .flat_map(|high| [high << 23, (high << 23) | (word() as u32 & 0x7f_ffff)])
+        .map(f32::from_bits)
+        .collect();
+    for dtype in [DType::I64, DType::Bool] {
+        assert_same_as_cpu(&format!("f32 to {dtype}"), |device| {
+            crate::Tensor::from_vec(floats.clone(), [floats.len()], device)?.to_dtype(dtype)
+        });
+    }
+    assert_same_as_cpu("bool to i64", |device| {
+        crate::Tensor::from_vec(vec![true, false], [2], device)?.to_dtype(DType::I64)
+    });
+}
+
+#[test]
+fn f16_is_native_or_loudly_unsupported() {
+    if !adapter_available() {
+        return;
+    }
+    let device = Device::Wgpu(0);
+    let result = crate::Tensor::from_vec(
+        vec![half::f16::from_f32(1.5), half::f16::from_f32(-2.0)],
+        [2],
+        &device,
+    );
+    if supports_f16(device) {
+        let values = result
+            .unwrap()
+            .relu()
+            .unwrap()
+            .to_vec::<half::f16>()
+            .unwrap();
+        assert_eq!(values, vec![half::f16::from_f32(1.5), half::f16::ZERO]);
+    } else {
+        assert!(matches!(
+            result,
+            Err(Error::Unsupported {
+                dtype: DType::F16,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn conformance_if_adapter_exists() {
+    if !adapter_available() {
+        return;
+    }
+    let report = crate::backend::conformance::run_device(Device::Wgpu(0));
+    assert!(
+        report.skipped.is_empty(),
+        "unexpected unsupported rows: {:?}",
+        report.skipped
+    );
+    report.into_result(Device::Wgpu(0)).unwrap();
+}
+
+/// One dispatch dimension holds 65535 workgroups, which a batched attention
+/// softmax (a workgroup per row) and any elementwise op above 16.7 million
+/// elements exceed.
+#[test]
+fn grids_larger_than_one_dispatch_dimension_are_covered() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    const ROWS: usize = 65_535 + 300;
+    let values: Vec<f32> = (0..ROWS * 2).map(|i| (i % 7) as f32).collect();
+    for op in ["softmax", "sum", "max", "layer_norm"] {
+        let [cpu, gpu] = [Device::Cpu, Device::Wgpu(0)].map(|device| {
+            let x = crate::Tensor::from_vec(values.clone(), [ROWS, 2], &device).unwrap();
+            match op {
+                "softmax" => x.softmax(1),
+                "sum" => x.sum(1),
+                "max" => x.max(1),
+                _ => {
+                    use crate::nn::Forward as _;
+                    let mut norm = crate::nn::LayerNorm::new([2], &device).unwrap();
+                    norm.forward(&x, crate::nn::Mode::EVAL)
+                }
+            }
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+        });
+        let same = cpu.iter().zip(&gpu).all(|(a, b)| (a - b).abs() < 1e-5);
+        assert!(same && cpu.len() == gpu.len(), "{op} differs from the CPU");
+    }
+
+    const LEN: usize = 65_535 * 256 + 300;
+    let x = crate::Tensor::full([LEN], 1.0, DType::F32, &Device::Wgpu(0))?.add_scalar(1.0)?;
+    let tail = x.narrow(0, LEN - 301, 301)?;
+    assert_eq!(tail.to_vec::<f32>()?, vec![2.0; 301]);
+    Ok(())
+}

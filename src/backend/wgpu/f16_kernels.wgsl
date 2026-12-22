@@ -7,6 +7,11 @@ enable f16;
 @group(0) @binding(4) var<storage, read> p: array<u32>;
 @group(0) @binding(5) var<storage, read_write> status: array<atomic<u32>>;
 
+// A grid is folded into rows of at most 65535 workgroups, the most one dispatch
+// dimension may hold. These recover the flat index.
+fn invocation(gid: vec3<u32>) -> u32 { return gid.x + gid.y * (65535u * 256u); }
+fn group_index(group: vec3<u32>) -> u32 { return group.x + group.y * 65535u; }
+
 fn address(logical: u32, base: u32) -> u32 {
     var rem = logical;
     var addr = p[base];
@@ -84,19 +89,19 @@ fn erf_approx(x: f32) -> f32 {
 
 @compute @workgroup_size(256)
 fn f16_copy(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     out[address_fast(i, 26u, p[4] != 0u)] = a[address_fast(i, 8u, p[3] != 0u)];
 }
 
 @compute @workgroup_size(256)
 fn f16_full(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x < p[0]) { out[gid.x] = f16(bitcast<f32>(p[3])); }
+    if (invocation(gid) < p[0]) { out[invocation(gid)] = f16(bitcast<f32>(p[3])); }
 }
 
 @compute @workgroup_size(256)
 fn f16_binary(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = f32(a[address_fast(i, 8u, p[5] != 0u)]);
     let y = f32(b[address_fast(i, 26u, p[5] != 0u)]);
@@ -114,7 +119,7 @@ fn f16_binary(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn f16_binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = f32(a[address_fast(i, 8u, p[5] != 0u)]);
     let y = bitcast<f32>(p[3]);
@@ -132,7 +137,7 @@ fn f16_binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn f16_unary(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = invocation(gid);
     if (i >= p[0]) { return; }
     let x = f32(a[address_fast(i, 8u, p[5] != 0u)]);
     var z = nan_max(x, 0.0);
@@ -154,7 +159,7 @@ var<workgroup> reduce_shared: array<f32, 256>;
 
 @compute @workgroup_size(256)
 fn f16_reduce(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
-    let oi = group.x;
+    let oi = group_index(group);
     if (oi >= p[0]) { return; }
     let count = p[4];
     var value = select(bitcast<f32>(0x7f800000u), bitcast<f32>(0xff800000u), p[2] == 2u);
@@ -196,7 +201,7 @@ fn f16_reduce(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup
 
 @compute @workgroup_size(256)
 fn f16_matmul(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x;
+    let oi = invocation(gid);
     if (oi >= p[0]) { return; }
     let m_size = p[2]; let n_size = p[3]; let k_size = p[4];
     let n = oi % n_size; let m = (oi / n_size) % m_size; let batch = oi / (m_size * n_size);
@@ -217,7 +222,7 @@ var<workgroup> row_shared: array<f32, 256>;
 
 @compute @workgroup_size(256)
 fn f16_softmax(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
-    let row = group.x;
+    let row = group_index(group);
     if (row >= p[2]) { return; }
     let width = p[3]; let start = row * width;
     var maximum = bitcast<f32>(0xff800000u);
@@ -261,7 +266,7 @@ fn f16_softmax(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgrou
 
 @compute @workgroup_size(256)
 fn f16_layer_norm(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
-    let row = group.x;
+    let row = group_index(group);
     if (row >= p[2]) { return; }
     let width = p[3]; let start = row * width;
     var partial = 0.0;
@@ -291,7 +296,7 @@ fn addr4(base: u32, n: u32, ch: u32, y: u32, x: u32) -> u32 {
 
 @compute @workgroup_size(256)
 fn f16_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = gid.x; if (oi >= p[0]) { return; }
+    let oi = invocation(gid); if (oi >= p[0]) { return; }
     let op=p[2]; let n_size=p[3]; let ic=p[4]; let ih=p[5]; let iw=p[6]; let oc=p[7];
     let kh_size=p[14]; let kw_size=p[15]; let oh_size=p[16]; let ow_size=p[17];
     let sh=p[22]; let sw=p[23]; let ph=p[24]; let pw=p[25]; let dh=p[32]; let dw=p[33];

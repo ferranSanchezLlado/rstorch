@@ -12,6 +12,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   `cumsum`, `one_hot`, and on-device accuracy now run there, so the README
   classifier and `DecoderTransformer` train on WGPU.
 
+### Fixed
+
+- WGPU row-wise operations (softmax, layer norm, reductions) over more than
+  65,535 rows, and elementwise operations over more than 16.7 million elements,
+  no longer panic in the driver validation layer.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added

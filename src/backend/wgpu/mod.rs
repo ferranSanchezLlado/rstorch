@@ -22,6 +22,8 @@ const F16_OUTPUT_SOURCE: &str = include_str!("f16_output.wgsl");
 const F16_INPUT_SOURCE: &str = include_str!("f16_input.wgsl");
 const MAX_RANK: usize = 8;
 const WORKGROUP: u32 = 256;
+/// Most workgroups one dispatch dimension may hold.
+const MAX_GROUPS: u32 = 65_535;
 
 pub(crate) struct WgpuBackend {
     ordinal: usize,
@@ -331,6 +333,12 @@ fn scalar_words(dtype: DType, value: f64) -> [u32; 2] {
     [bits as u32, (bits >> 32) as u32]
 }
 
+/// `groups` workgroups as a two-dimensional grid; the kernels skip the unused
+/// tail of the last row.
+fn grid(groups: u32) -> [u32; 2] {
+    [groups.min(MAX_GROUPS), groups.div_ceil(MAX_GROUPS)]
+}
+
 fn u32_checked(value: usize, op: &'static str) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::InvalidArg {
         op,
@@ -477,7 +485,7 @@ impl Context {
         output_dtype: DType,
         params: &[u32; 64],
         validate_indices: bool,
-        workgroups: Option<[u32; 3]>,
+        workgroups: Option<u32>,
     ) -> Result<WgpuStorage> {
         let pipeline = self.pipeline(entry);
         let params_buffer = self
@@ -562,21 +570,22 @@ impl Context {
                 };
                 pass.set_pipeline(&self.pipeline(validation_entry));
                 pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(params[1].div_ceil(WORKGROUP), 1, 1);
+                let [x, y] = grid(params[1].div_ceil(WORKGROUP));
+                pass.dispatch_workgroups(x, y, 1);
             }
             if dispatch_len != 0 {
-                let groups = workgroups.unwrap_or([
-                    u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
-                    1,
-                    1,
-                ]);
+                let groups = match workgroups {
+                    Some(groups) => groups,
+                    None => u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
+                };
+                let [x, y] = grid(groups);
                 let mut pass = encoder.begin_compute_pass(&::wgpu::ComputePassDescriptor {
                     label: Some(entry),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                pass.dispatch_workgroups(x, y, 1);
             }
             self.queue.submit([encoder.finish()]);
         }
@@ -1323,7 +1332,7 @@ impl BackendOps for WgpuBackend {
                 dtype,
                 &p,
                 false,
-                Some([u32_checked(len, "reduce")?, 1, 1]),
+                Some(u32_checked(len, "reduce")?),
             )
             .map(Storage::Wgpu)
     }
@@ -1746,9 +1755,9 @@ impl BackendOps for WgpuBackend {
             &params,
             false,
             Some(if context.serial_row_kernels && dtype == DType::F32 {
-                [u32_checked(rows, entry)?.div_ceil(WORKGROUP), 1, 1]
+                u32_checked(rows, entry)?.div_ceil(WORKGROUP)
             } else {
-                [u32_checked(rows, entry)?, 1, 1]
+                u32_checked(rows, entry)?
             }),
         )?;
         Ok(vec![Storage::Wgpu(result)])
@@ -1756,199 +1765,4 @@ impl BackendOps for WgpuBackend {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn adapter_available() -> bool {
-        if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
-            eprintln!("skipping WGPU hardware test: RSTORCH_SKIP_WGPU_TESTS is set");
-            return false;
-        }
-        context(0).unwrap_or_else(|error| {
-            panic!(
-                "WGPU feature enabled but adapter initialization failed: {error}. Set \
-                 RSTORCH_SKIP_WGPU_TESTS=1 only when this test environment intentionally has no WGPU adapter"
-            )
-        });
-        true
-    }
-
-    #[test]
-    fn transfer_and_compute_if_adapter_exists() -> Result<()> {
-        if !adapter_available() {
-            return Ok(());
-        }
-        let device = Device::Wgpu(0);
-        let x = crate::Tensor::from_vec(vec![1.0f32, -2.0, 3.0], [3], &device).unwrap();
-        assert_eq!(
-            x.relu().unwrap().to_vec::<f32>().unwrap(),
-            vec![1.0, 0.0, 3.0]
-        );
-        let indices = crate::Tensor::from_vec(vec![2i64, 0], [2], &device).unwrap();
-        assert_eq!(
-            x.index_select(0, &indices)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap(),
-            vec![3.0, 1.0]
-        );
-        assert_eq!(indices.to_vec::<i64>().unwrap(), vec![2, 0]);
-        assert_eq!(
-            indices
-                .index_select(
-                    0,
-                    &crate::Tensor::from_vec(vec![1i64, 0], [2], &device).unwrap(),
-                )
-                .unwrap()
-                .to_vec::<i64>()
-                .unwrap(),
-            vec![0, 2]
-        );
-        let wide = crate::Tensor::from_vec(
-            vec![i64::MIN, -1, i64::MAX, i64::from(u32::MAX) + 1],
-            [2, 2],
-            &device,
-        )?
-        .transpose(0, 1)?;
-        assert_eq!(
-            wide.index_select(0, &crate::Tensor::from_vec(vec![1i64, 0], [2], &device)?,)?
-                .to_vec::<i64>()?,
-            vec![-1, i64::from(u32::MAX) + 1, i64::MIN, i64::MAX]
-        );
-        let flags = crate::Tensor::from_vec(vec![true, false, true], [3], &device)?;
-        assert_eq!(
-            flags.index_select(0, &indices)?.to_vec::<bool>()?,
-            vec![true, true]
-        );
-
-        let narrowed = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &device)
-            .unwrap()
-            .narrow(0, 1, 1)
-            .unwrap();
-        assert_eq!(narrowed.to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
-        Ok(())
-    }
-
-    /// Runs `f` on both devices and requires bit-identical host results.
-    fn assert_same_as_cpu(what: &str, f: impl Fn(&Device) -> Result<crate::Tensor>) {
-        let [cpu, gpu] = [Device::Cpu, Device::Wgpu(0)].map(|device| {
-            let result = f(&device).unwrap_or_else(|error| panic!("{what} on {device}: {error}"));
-            match result.dtype() {
-                DType::I64 => result.to_vec::<i64>().unwrap(),
-                DType::Bool => {
-                    let values = result.to_vec::<bool>().unwrap();
-                    values.into_iter().map(i64::from).collect()
-                }
-                _ => {
-                    let values = result.to_vec::<f32>().unwrap();
-                    values.into_iter().map(|v| i64::from(v.to_bits())).collect()
-                }
-            }
-        });
-        assert_eq!(cpu, gpu, "{what}");
-    }
-
-    /// Word carries, sign handling, and rounding only go wrong at particular
-    /// magnitudes, so every bit width is visited with random low bits.
-    #[test]
-    fn i64_arithmetic_and_conversions_are_exact() {
-        if !adapter_available() {
-            return;
-        }
-        let mut rng = crate::Rng::seed(5);
-        let mut word = || (rng.uniform(0.0, 4_294_967_296.0) as u64) & 0xffff_ffff;
-        let mut wide = vec![0, 1, -1, i64::MIN, i64::MAX, i64::MIN + 1];
-        for shift in 0..64 {
-            let value = (((word() << 32) | word()) >> shift) as i64;
-            wide.extend([value, value.wrapping_neg()]);
-            // An exact tie at F32 precision and its two neighbours.
-            let tie = ((word() | 0x80_0000) & 0xff_ffff) << 1 | 1;
-            let tie = (tie << (shift % 39)) as i64;
-            wide.extend([tie - 1, tie, tie + 1, -tie]);
-        }
-        let n = wide.len();
-        let mut partner = wide.clone();
-        partner.rotate_left(n / 3 + 1);
-        let on = |values: &[i64], device: &Device| {
-            crate::Tensor::from_vec(values.to_vec(), [values.len()], device)
-        };
-        for op in ["add", "sub", "mul", "div", "maximum", "minimum", "lt", "eq"] {
-            assert_same_as_cpu(op, |device| {
-                let (x, y) = (on(&wide, device)?, on(&partner, device)?);
-                match op {
-                    "add" => x.add(&y),
-                    "sub" => x.sub(&y),
-                    "mul" => x.mul(&y),
-                    "div" => x.div(&y),
-                    "maximum" => x.maximum(&y),
-                    "minimum" => x.minimum(&y),
-                    "lt" => x.lt(&y),
-                    _ => x.eq(&y),
-                }
-            });
-        }
-        assert_same_as_cpu("i64 to f32", |device| {
-            on(&wide, device)?.to_dtype(DType::F32)
-        });
-        assert_same_as_cpu("i64 to bool", |device| {
-            on(&wide, device)?.to_dtype(DType::Bool)
-        });
-        // Every exponent, with both signs and a full mantissa.
-        let floats: Vec<f32> = (0..512u32)
-            .flat_map(|high| [high << 23, (high << 23) | (word() as u32 & 0x7f_ffff)])
-            .map(f32::from_bits)
-            .collect();
-        for dtype in [DType::I64, DType::Bool] {
-            assert_same_as_cpu(&format!("f32 to {dtype}"), |device| {
-                crate::Tensor::from_vec(floats.clone(), [floats.len()], device)?.to_dtype(dtype)
-            });
-        }
-        assert_same_as_cpu("bool to i64", |device| {
-            crate::Tensor::from_vec(vec![true, false], [2], device)?.to_dtype(DType::I64)
-        });
-    }
-
-    #[test]
-    fn f16_is_native_or_loudly_unsupported() {
-        if !adapter_available() {
-            return;
-        }
-        let device = Device::Wgpu(0);
-        let result = crate::Tensor::from_vec(
-            vec![half::f16::from_f32(1.5), half::f16::from_f32(-2.0)],
-            [2],
-            &device,
-        );
-        if supports_f16(device) {
-            let values = result
-                .unwrap()
-                .relu()
-                .unwrap()
-                .to_vec::<half::f16>()
-                .unwrap();
-            assert_eq!(values, vec![half::f16::from_f32(1.5), half::f16::ZERO]);
-        } else {
-            assert!(matches!(
-                result,
-                Err(Error::Unsupported {
-                    dtype: DType::F16,
-                    ..
-                })
-            ));
-        }
-    }
-
-    #[test]
-    fn conformance_if_adapter_exists() {
-        if !adapter_available() {
-            return;
-        }
-        let report = crate::backend::conformance::run_device(Device::Wgpu(0));
-        assert!(
-            report.skipped.is_empty(),
-            "unexpected unsupported rows: {:?}",
-            report.skipped
-        );
-        report.into_result(Device::Wgpu(0)).unwrap();
-    }
-}
+mod tests;
