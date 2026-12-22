@@ -193,6 +193,122 @@ fn conformance_if_adapter_exists() {
     report.into_result(Device::Wgpu(0)).unwrap();
 }
 
+/// Two selected elements, the second through index `bad`.
+fn selected(bad: i64) -> crate::Tensor {
+    let device = Device::Wgpu(0);
+    let x = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &device).unwrap();
+    let ids = crate::Tensor::from_vec(vec![0, bad], [2], &device).unwrap();
+    x.index_select(0, &ids).unwrap()
+}
+
+fn bad_index(result: Result<Vec<f32>>) -> i64 {
+    match result {
+        Err(Error::IndexOutOfBounds { index, .. }) => index,
+        other => panic!("expected an out-of-bounds index, got {other:?}"),
+    }
+}
+
+fn pending(tensor: &crate::Tensor) -> usize {
+    match tensor.storage() {
+        Storage::Wgpu(storage) => storage.validations.len(),
+        other => panic!("expected WGPU storage, got {}", other.device()),
+    }
+}
+
+#[test]
+fn a_bounds_check_is_carried_once_however_often_its_result_is_used() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let mut x = selected(1);
+    for _ in 0..12 {
+        x = x.add(&x)?;
+    }
+    assert_eq!(pending(&x), 1);
+    assert_eq!(x.to_vec::<f32>()?, vec![4096.0, 8192.0]);
+    // The verdict is known now, so nothing downstream needs to carry it.
+    assert_eq!(pending(&x.add(&selected(2))?), 1);
+    Ok(())
+}
+
+#[test]
+fn every_part_of_a_concatenation_keeps_its_bounds_check() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let valid = crate::Tensor::zeros([2], DType::F32, &Device::Wgpu(0))?;
+    for parts in [
+        [&selected(7), &valid, &valid],
+        [&valid, &selected(7), &valid],
+        [&selected(0), &selected(7), &selected(1)],
+    ] {
+        assert_eq!(bad_index(crate::Tensor::cat(&parts, 0)?.to_vec()), 7);
+        assert_eq!(bad_index(crate::Tensor::stack(&parts, 0)?.to_vec()), 7);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_operand_with_a_bad_index_is_the_one_reported() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let (first, second) = (selected(7), selected(8));
+    let sum = second.add(&first)?;
+    assert_eq!(bad_index(sum.to_vec()), 8);
+    // Reading a failure does not consume it, here or downstream.
+    assert_eq!(bad_index(sum.to_vec()), 8);
+    assert_eq!(bad_index(first.add(&sum)?.to_vec()), 7);
+    assert_eq!(
+        bad_index(crate::Tensor::cat(&[&sum, &first], 0)?.to_vec()),
+        8
+    );
+    Ok(())
+}
+
+#[test]
+fn a_bad_index_is_reported_under_the_operation_name_for_every_dtype() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let ids = crate::Tensor::from_vec(vec![5i64], [1], &device)?;
+    for dtype in [DType::F32, DType::I64, DType::F16] {
+        if dtype == DType::F16 && !supports_f16(device) {
+            continue;
+        }
+        let picked = crate::Tensor::zeros([3], dtype, &device)?.index_select(0, &ids)?;
+        let error = picked.to_device(&Device::Cpu).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::IndexOutOfBounds {
+                    op: "index_select",
+                    ..
+                }
+            ),
+            "{dtype}: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// A loop that never reads its result back must not accumulate checks.
+#[test]
+fn unread_bounds_checks_stay_bounded() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let mut x = selected(1);
+    let ids = crate::Tensor::from_vec(vec![1i64, 0], [2], &Device::Wgpu(0))?;
+    for _ in 0..2 * MAX_PENDING_VALIDATIONS + 1 {
+        x = x.index_select(0, &ids)?;
+        assert!(pending(&x) <= MAX_PENDING_VALIDATIONS);
+    }
+    assert_eq!(x.to_vec::<f32>()?, vec![2.0, 1.0]);
+    Ok(())
+}
+
 /// One dispatch dimension holds 65535 workgroups, which a batched attention
 /// softmax (a workgroup per row) and any elementwise op above 16.7 million
 /// elements exceed.

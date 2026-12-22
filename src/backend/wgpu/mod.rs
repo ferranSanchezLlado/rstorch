@@ -1,6 +1,6 @@
 //! Portable native WebGPU backend.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use ::wgpu::util::DeviceExt;
@@ -22,6 +22,9 @@ const F16_OUTPUT_SOURCE: &str = include_str!("f16_output.wgsl");
 const F16_INPUT_SOURCE: &str = include_str!("f16_input.wgsl");
 const MAX_RANK: usize = 8;
 const WORKGROUP: u32 = 256;
+const STATUS_BYTES: usize = 16;
+/// Unread bounds verdicts a storage may depend on before they are read early.
+const MAX_PENDING_VALIDATIONS: usize = 256;
 /// Most workgroups one dispatch dimension may hold.
 const MAX_GROUPS: u32 = 65_535;
 
@@ -35,15 +38,67 @@ pub(crate) struct WgpuStorage {
     dtype: DType,
     len: usize,
     context: Arc<Context>,
-    validations: Arc<Vec<Validation>>,
+    validations: Validations,
 }
 
-#[derive(Clone)]
+/// The bounds check of one indexing dispatch, shared by every storage computed
+/// from its result.
 struct Validation {
-    buffer: Arc<::wgpu::Buffer>,
+    buffer: ::wgpu::Buffer,
     op: &'static str,
     axis: usize,
     bound: usize,
+    /// The offending index, or `None` if there was none; unset until the
+    /// status buffer has been read back.
+    verdict: OnceLock<Option<i64>>,
+}
+
+type Validations = Arc<Vec<Arc<Validation>>>;
+
+impl Validation {
+    fn check(&self) -> Result<()> {
+        match self.verdict.get() {
+            Some(&Some(index)) => Err(Error::IndexOutOfBounds {
+                op: self.op,
+                index,
+                axis: self.axis,
+                size: self.bound,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The checks a result of `sources` depends on, each once, in first-seen
+/// order: the host boundary reports the first one that failed. Checks known to
+/// have passed are dropped, as are those after a known failure, which could
+/// never be the one reported.
+fn merge_validations(sources: &[&Validations]) -> Validations {
+    let mut sources = sources.iter().filter(|source| !source.is_empty());
+    let Some(&first) = sources.next() else {
+        return Validations::default();
+    };
+    let passed = |validation: &Validation| validation.verdict.get() == Some(&None);
+    if sources.clone().all(|source| Arc::ptr_eq(source, first))
+        && !first.iter().any(|validation| passed(validation))
+    {
+        return Arc::clone(first);
+    }
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for validation in std::iter::once(&first)
+        .chain(sources)
+        .flat_map(|v| v.iter())
+    {
+        if passed(validation) || !seen.insert(Arc::as_ptr(validation)) {
+            continue;
+        }
+        merged.push(Arc::clone(validation));
+        if validation.check().is_err() {
+            break;
+        }
+    }
+    Arc::new(merged)
 }
 
 struct Context {
@@ -496,16 +551,13 @@ impl Context {
                 usage: ::wgpu::BufferUsages::STORAGE,
             });
         let validation = validate_indices.then(|| {
-            Arc::new(
-                self.device
-                    .create_buffer_init(&::wgpu::util::BufferInitDescriptor {
-                        label: Some("rstorch index status"),
-                        contents: &[0; 16],
-                        usage: ::wgpu::BufferUsages::STORAGE
-                            | ::wgpu::BufferUsages::COPY_SRC
-                            | ::wgpu::BufferUsages::COPY_DST,
-                    }),
-            )
+            // WebGPU zero-initializes buffers, and zero means "no bad index".
+            self.device.create_buffer(&::wgpu::BufferDescriptor {
+                label: Some("rstorch index status"),
+                size: STATUS_BYTES as u64,
+                usage: ::wgpu::BufferUsages::STORAGE | ::wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
         });
         let buffers = [
             inputs
@@ -545,7 +597,7 @@ impl Context {
                 ::wgpu::BindGroupEntry {
                     binding: 5,
                     resource: validation
-                        .as_deref()
+                        .as_ref()
                         .unwrap_or(&self.status)
                         .as_entire_binding(),
                 },
@@ -589,29 +641,53 @@ impl Context {
             }
             self.queue.submit([encoder.finish()]);
         }
-        let mut validations = Vec::new();
-        for input in inputs {
-            validations.extend(input.validations.iter().cloned());
-        }
-        if let Some(value) = validation {
-            validations.push(Validation {
-                buffer: value,
-                op: entry,
+        let mut sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
+        let own = validation.map(|buffer| {
+            // The kernel's name without its dtype is the operation's.
+            let op = entry
+                .strip_prefix("f16_")
+                .or_else(|| entry.strip_prefix("i64_"))
+                .unwrap_or(entry);
+            Validations::new(vec![Arc::new(Validation {
+                buffer,
+                op,
                 axis: params[2] as usize,
                 bound: params[3] as usize,
-            });
+                verdict: OnceLock::new(),
+            })])
+        });
+        sources.extend(&own);
+        let mut validations = merge_validations(&sources);
+        if validations.len() > MAX_PENDING_VALIDATIONS {
+            self.read(&validations, &output, 0)?;
+            validations = merge_validations(&[&validations]);
         }
         Ok(WgpuStorage {
             buffer: output,
             dtype: output_dtype,
             len: output_len,
             context: Arc::clone(self),
-            validations: Arc::new(validations),
+            validations,
         })
     }
 
-    fn read(&self, source: &::wgpu::Buffer, bytes: usize) -> Result<Vec<u8>> {
-        let requested = bytes.max(4).next_multiple_of(4) as u64;
+    /// Settles the verdicts in `validations` that are still unread and returns
+    /// the first `bytes` bytes of `source`, all in one round trip.
+    fn read(
+        &self,
+        validations: &[Arc<Validation>],
+        source: &::wgpu::Buffer,
+        bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let unread: Vec<_> = validations
+            .iter()
+            .filter(|validation| validation.verdict.get().is_none())
+            .collect();
+        let data_at = unread.len() * STATUS_BYTES;
+        let requested = (data_at + bytes).next_multiple_of(4) as u64;
+        if requested == 0 {
+            return Ok(Vec::new());
+        }
         let size = requested
             .checked_add(255)
             .map_or(requested, |rounded| rounded / 256 * 256);
@@ -636,7 +712,14 @@ impl Context {
             }
         };
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, requested);
+        for (slot, validation) in unread.iter().enumerate() {
+            let at = (slot * STATUS_BYTES) as u64;
+            encoder.copy_buffer_to_buffer(&validation.buffer, 0, &staging, at, STATUS_BYTES as u64);
+        }
+        if bytes != 0 {
+            let at = data_at as u64;
+            encoder.copy_buffer_to_buffer(source, 0, &staging, at, requested - at);
+        }
         self.queue.submit([encoder.finish()]);
         let (send, recv) = mpsc::sync_channel(1);
         staging
@@ -661,7 +744,13 @@ impl Context {
             })?;
         let result = {
             let mapped = staging.slice(..).get_mapped_range();
-            mapped[..bytes].to_vec()
+            for (validation, status) in unread.iter().zip(mapped.chunks_exact(STATUS_BYTES)) {
+                let word = |at: usize| u32::from_ne_bytes(status[at..at + 4].try_into().unwrap());
+                let index = (u64::from(word(4)) | (u64::from(word(8)) << 32)) as i64;
+                // Another reader may have settled it first, to the same value.
+                let _ = validation.verdict.set((word(0) != 0).then_some(index));
+            }
+            mapped[data_at..data_at + bytes].to_vec()
         };
         staging.unmap();
         Ok(result)
@@ -842,7 +931,7 @@ impl BackendOps for WgpuBackend {
             dtype,
             len,
             context,
-            validations: Arc::new(Vec::new()),
+            validations: Validations::default(),
         }))
     }
 
@@ -859,28 +948,14 @@ impl BackendOps for WgpuBackend {
                 _ => unreachable!(),
             }
         };
-        for validation in dense.validations.iter() {
-            let bytes = dense.context.read(&validation.buffer, 16)?;
-            let fields: Vec<u32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&v| u32::from_ne_bytes(v))
-                .collect();
-            if fields[0] != 0 {
-                let bits = u64::from(fields[1]) | (u64::from(fields[2]) << 32);
-                return Err(Error::IndexOutOfBounds {
-                    op: validation.op,
-                    index: bits as i64,
-                    axis: validation.axis,
-                    size: validation.bound,
-                });
-            }
-        }
         let bytes = dense.context.read(
+            &dense.validations,
             &dense.buffer,
             dense.len * element_bytes(dense.dtype).unwrap(),
         )?;
+        for validation in dense.validations.iter() {
+            validation.check()?;
+        }
         if dense.dtype == DType::F16 {
             return Ok(CpuStorage::F16(Arc::new(
                 bytes
@@ -1029,7 +1104,8 @@ impl BackendOps for WgpuBackend {
             false,
             None,
         )?;
-        target.validations = updated.validations;
+        // The rest of the destination still depends on what was written before.
+        target.validations = merge_validations(&[&target.validations, &updated.validations]);
         Ok(())
     }
 
