@@ -15,6 +15,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `DecoderTransformer::load_checkpoint` restores a model in the float dtype its
   tensors were saved in instead of accepting only `f32`. A dtype the device
   cannot store is an `Error::Persistence` naming both.
+- A shape such as `[usize::MAX, 2, 0]` is refused like `[0, usize::MAX, 2]`
+  instead of panicking.
 - `Tensor::zeros`, `ones`, `full`, `arange`, `rand`, and `randn`, and
   `nn::Linear::new`, return `Error::Backend` when the host cannot allocate the
   requested size instead of aborting the process.

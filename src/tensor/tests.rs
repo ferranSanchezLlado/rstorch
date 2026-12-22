@@ -813,3 +813,35 @@ fn constructors_report_an_unallocatable_size() {
         "a refused draw must not consume randomness"
     );
 }
+
+/// Whether an oversized shape is refused must not depend on where its zero
+/// sits: the element count is zero either way, but products over the remaining
+/// axes, which strides and kernels do compute, overflow.
+#[test]
+fn a_zero_axis_does_not_hide_an_overflowing_shape() {
+    let mut rng = Rng::seed(0);
+    for shape in [
+        [usize::MAX, 2, 0],
+        [usize::MAX, 0, 2],
+        [0, usize::MAX, 2],
+        [2, usize::MAX, 0],
+    ] {
+        for result in [
+            Tensor::zeros(shape, DType::F32, &CPU),
+            Tensor::rand(shape, DType::F32, &CPU, &mut rng),
+            Tensor::randn(shape, DType::F32, &CPU, &mut rng),
+            Tensor::from_vec(Vec::<f32>::new(), shape, &CPU),
+            Tensor::zeros([1, 1, 1], DType::F32, &CPU).and_then(|t| t.broadcast_to(shape)),
+            Tensor::zeros([0], DType::F32, &CPU).and_then(|t| t.reshape(shape)),
+        ] {
+            assert!(result.is_err(), "{shape:?}");
+        }
+    }
+
+    // Ordinary empty shapes, and a large axis that overflows nothing, are fine.
+    for shape in [[0, 3, 2], [3, 2, 0], [usize::MAX, 1, 0]] {
+        let empty = Tensor::zeros(shape, DType::F32, &CPU).unwrap();
+        assert_eq!(empty.num_elements(), 0);
+        assert!(empty.to_vec::<f32>().unwrap().is_empty());
+    }
+}
