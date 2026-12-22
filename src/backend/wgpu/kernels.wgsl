@@ -135,6 +135,111 @@ fn erf_approx(x: f32) -> f32 {
     return sign * (1.0 - poly * exp(-(z * z)));
 }
 
+// ---- I64: two's-complement (lo, hi) word pairs --------------------------------
+
+// One element of `a` or `b` as a word pair; the high word of a one-word dtype
+// is zero, so Bool shares the integer comparisons.
+fn load_a(at: u32, words: u32) -> vec2<u32> {
+    if (words == 2u) { return vec2<u32>(a[at * 2u], a[at * 2u + 1u]); }
+    return vec2<u32>(a[at], 0u);
+}
+fn load_b(at: u32, words: u32) -> vec2<u32> {
+    if (words == 2u) { return vec2<u32>(b[at * 2u], b[at * 2u + 1u]); }
+    return vec2<u32>(b[at], 0u);
+}
+fn store(at: u32, words: u32, value: vec2<u32>) {
+    out[at * words] = value.x;
+    if (words == 2u) { out[at * 2u + 1u] = value.y; }
+}
+
+fn u64_less(x: vec2<u32>, y: vec2<u32>) -> bool { return x.y < y.y || (x.y == y.y && x.x < y.x); }
+fn u64_shl(x: vec2<u32>, by: u32) -> vec2<u32> {
+    if (by == 0u) { return x; }
+    if (by >= 32u) { return vec2<u32>(0u, x.x << (by - 32u)); }
+    return vec2<u32>(x.x << by, (x.y << by) | (x.x >> (32u - by)));
+}
+fn i64_less(x: vec2<u32>, y: vec2<u32>) -> bool {
+    let sign = vec2<u32>(0u, 0x80000000u);
+    return u64_less(x ^ sign, y ^ sign);
+}
+fn i64_add(x: vec2<u32>, y: vec2<u32>) -> vec2<u32> {
+    let lo = x.x + y.x;
+    return vec2<u32>(lo, x.y + y.y + select(0u, 1u, lo < x.x));
+}
+fn i64_sub(x: vec2<u32>, y: vec2<u32>) -> vec2<u32> {
+    return vec2<u32>(x.x - y.x, x.y - y.y - select(0u, 1u, x.x < y.x));
+}
+fn i64_neg(x: vec2<u32>) -> vec2<u32> { return i64_sub(vec2<u32>(0u, 0u), x); }
+fn i64_abs(x: vec2<u32>) -> vec2<u32> { return select(x, i64_neg(x), x.y >= 0x80000000u); }
+fn i64_mul(x: vec2<u32>, y: vec2<u32>) -> vec2<u32> {
+    // WGSL has no widening multiply: the carry out of the low product comes
+    // from its 16-bit halves.
+    let xl = x.x & 0xffffu; let xh = x.x >> 16u;
+    let yl = y.x & 0xffffu; let yh = y.x >> 16u;
+    let lh = xl * yh; let hl = xh * yl;
+    let middle = ((xl * yl) >> 16u) + (lh & 0xffffu) + (hl & 0xffffu);
+    let carry = xh * yh + (lh >> 16u) + (hl >> 16u) + (middle >> 16u);
+    return vec2<u32>(x.x * y.x, carry + x.x * y.y + x.y * y.x);
+}
+// Truncating, wrapping division; a zero divisor yields zero, as on CPU.
+fn i64_div(x: vec2<u32>, y: vec2<u32>) -> vec2<u32> {
+    if ((y.x | y.y) == 0u) { return vec2<u32>(0u, 0u); }
+    // Magnitudes are at most 2^63, so the shifted remainder never overflows.
+    var bits = i64_abs(x);
+    let divisor = i64_abs(y);
+    var quotient = vec2<u32>(0u, 0u);
+    var remainder = vec2<u32>(0u, 0u);
+    for (var i = 0u; i < 64u; i += 1u) {
+        remainder = u64_shl(remainder, 1u);
+        remainder.x |= bits.y >> 31u;
+        bits = u64_shl(bits, 1u);
+        quotient = u64_shl(quotient, 1u);
+        if (!u64_less(remainder, divisor)) {
+            remainder = i64_sub(remainder, divisor);
+            quotient.x |= 1u;
+        }
+    }
+    return select(quotient, i64_neg(quotient), ((x.y ^ y.y) & 0x80000000u) != 0u);
+}
+fn i64_apply(op: u32, x: vec2<u32>, y: vec2<u32>) -> vec2<u32> {
+    switch op {
+        case 0u: { return i64_add(x, y); }
+        case 1u: { return i64_sub(x, y); }
+        case 2u: { return i64_mul(x, y); }
+        case 3u: { return i64_div(x, y); }
+        case 4u: { return select(x, y, i64_less(x, y)); }
+        default: { return select(x, y, i64_less(y, x)); }
+    }
+}
+
+// Both conversions work on bits: a float expression over the two words would
+// round twice, and out-of-range float-to-integer conversion is not portable.
+fn i64_to_f32(x: vec2<u32>) -> u32 {
+    let magnitude = i64_abs(x);
+    if ((magnitude.x | magnitude.y) == 0u) { return 0u; }
+    let zeros = select(32u + countLeadingZeros(magnitude.x), countLeadingZeros(magnitude.y), magnitude.y != 0u);
+    let normal = u64_shl(magnitude, zeros);
+    let mantissa = normal.y >> 8u;
+    let sticky = (normal.y & 0x7fu) | normal.x | (mantissa & 1u);
+    let round_up = (normal.y & 0x80u) != 0u && sticky != 0u;
+    // The mantissa's leading one, and any rounding carry, add into the exponent.
+    return (x.y & 0x80000000u) | (((189u - zeros) << 23u) + mantissa + select(0u, 1u, round_up));
+}
+fn f32_to_i64(bits: u32) -> vec2<u32> {
+    let magnitude = bits & 0x7fffffffu;
+    let negative = bits != magnitude;
+    if (magnitude > 0x7f800000u || magnitude < 0x3f800000u) { return vec2<u32>(0u, 0u); }
+    if (magnitude >= 0x5f000000u) {
+        return select(vec2<u32>(0xffffffffu, 0x7fffffffu), vec2<u32>(0u, 0x80000000u), negative);
+    }
+    let exponent = (magnitude >> 23u) - 127u;
+    let mantissa = (magnitude & 0x7fffffu) | 0x800000u;
+    var value = vec2<u32>(0u, 0u);
+    if (exponent >= 23u) { value = u64_shl(vec2<u32>(mantissa, 0u), exponent - 23u); }
+    else { value.x = mantissa >> (23u - exponent); }
+    return select(value, i64_neg(value), negative);
+}
+
 @compute @workgroup_size(256)
 fn copy_words(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -158,9 +263,56 @@ fn full(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn cast_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p[0]) { return; }
-    let src = a[address_fast(i, 8u, p[3] != 0u)];
-    if (p[2] == 0u) { out[i] = bitcast<u32>(select(0.0, 1.0, src != 0u)); }
-    else { out[i] = select(0u, 1u, (src & 0x7fffffffu) != 0u); }
+    // Dtype codes, for source p[2] and target p[4]: 0 F32, 1 Bool, 2 I64.
+    let x = load_a(address_fast(i, 8u, p[3] != 0u), select(1u, 2u, p[2] == 2u));
+    switch p[4] {
+        case 0u: { out[i] = select(select(0u, 0x3f800000u, x.x != 0u), i64_to_f32(x), p[2] == 2u); }
+        case 1u: { out[i] = select(0u, 1u, (select(x.x, x.x & 0x7fffffffu, p[2] == 0u) | x.y) != 0u); }
+        default: { store(i, 2u, select(vec2<u32>(x.x, 0u), f32_to_i64(x.x), p[2] == 0u)); }
+    }
+}
+
+@compute @workgroup_size(256)
+fn i64_binary(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p[0]) { return; }
+    let x = load_a(address_fast(i, 8u, p[5] != 0u), 2u);
+    let y = load_b(address_fast(i, 26u, p[5] != 0u), 2u);
+    store(i, 2u, i64_apply(p[2], x, y));
+}
+
+@compute @workgroup_size(256)
+fn i64_binary_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p[0]) { return; }
+    let x = load_a(address_fast(i, 8u, p[5] != 0u), 2u);
+    store(i, 2u, i64_apply(p[2], x, vec2<u32>(p[3], p[4])));
+}
+
+@compute @workgroup_size(256)
+fn i64_unary(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p[0]) { return; }
+    let x = load_a(address_fast(i, 8u, p[5] != 0u), 2u);
+    store(i, 2u, select(i64_abs(x), i64_neg(x), p[2] == 7u));
+}
+
+@compute @workgroup_size(256)
+fn compare_words(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p[0]) { return; }
+    let x = load_a(address_fast(i, 8u, p[5] != 0u), p[3]);
+    let y = load_b(address_fast(i, 26u, p[5] != 0u), p[3]);
+    var yes = all(x == y);
+    switch p[2] {
+        case 1u: { yes = !yes; }
+        case 2u: { yes = i64_less(x, y); }
+        case 3u: { yes = !i64_less(y, x); }
+        case 4u: { yes = i64_less(y, x); }
+        case 5u: { yes = !i64_less(x, y); }
+        default: {}
+    }
+    out[i] = select(0u, 1u, yes);
 }
 
 @compute @workgroup_size(256)
@@ -247,14 +399,20 @@ fn compare(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn where_cond(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p[0]) { return; }
-    out[i] = select(c[address_fast(i, 44u, p[5] != 0u)], b[address_fast(i, 26u, p[5] != 0u)], a[address_fast(i, 8u, p[5] != 0u)] != 0u);
+    let words = p[2];
+    let yes = a[address_fast(i, 8u, p[5] != 0u)] != 0u;
+    let on_true = address_fast(i, 26u, p[5] != 0u) * words;
+    let on_false = address_fast(i, 44u, p[5] != 0u) * words;
+    out[i * words] = select(c[on_false], b[on_true], yes);
+    if (words == 2u) { out[i * 2u + 1u] = select(c[on_false + 1u], b[on_true + 1u], yes); }
 }
 
 @compute @workgroup_size(256)
 fn masked_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p[0]) { return; }
-    out[i] = select(a[address_fast(i, 8u, p[5] != 0u)], p[2], b[address_fast(i, 26u, p[5] != 0u)] != 0u);
+    let x = load_a(address_fast(i, 8u, p[5] != 0u), p[4]);
+    store(i, p[4], select(x, vec2<u32>(p[2], p[3]), b[address_fast(i, 26u, p[5] != 0u)] != 0u));
 }
 
 var<workgroup> reduce_shared: array<f32, 256>;

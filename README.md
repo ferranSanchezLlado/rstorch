@@ -96,7 +96,7 @@ The examples that download data need network access. The hub cache uses
 | `hub` | off | Dataset downloads |
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |
-| `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, and lossless I64/Bool storage |
+| `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, exact I64 elementwise operations, and lossless I64/Bool storage |
 | `testing` | off | The finite-difference gradient helper used by the test suite |
 | `bench-resnet` | off | Enables the long `resnet_mnist` benchmark |
 
@@ -116,8 +116,9 @@ CPU is the reference backend. Metal supports F16/F32 arithmetic and
 F16/F32/I64/Bool storage; BF16 and F64 are unsupported. CUDA supports F16/F32
 compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
-`SHADER_F16`, and lossless I64/Bool storage. Individual operations can support
-fewer dtype combinations and return `Error::Unsupported` for the rest.
+`SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
+I64/Bool storage. Individual operations can support fewer dtype combinations
+and return `Error::Unsupported` for the rest.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU

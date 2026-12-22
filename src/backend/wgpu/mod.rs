@@ -321,6 +321,16 @@ fn bytes_of_f16(values: &[half::f16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 2) }
 }
 
+/// `value` narrowed to `dtype`, as the storage words a kernel writes.
+fn scalar_words(dtype: DType, value: f64) -> [u32; 2] {
+    let bits = match dtype {
+        DType::I64 => (value as i64) as u64,
+        DType::Bool => u64::from(value != 0.0),
+        _ => u64::from((value as f32).to_bits()),
+    };
+    [bits as u32, (bits >> 32) as u32]
+}
+
 fn u32_checked(value: usize, op: &'static str) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::InvalidArg {
         op,
@@ -736,15 +746,38 @@ impl WgpuBackend {
             .map(Storage::Wgpu)
     }
 
-    fn float_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+    /// The dtype all `views` share, if it is one of `allowed` and this adapter
+    /// can compute in it.
+    fn shared_dtype(
+        &self,
+        op: &'static str,
+        views: &[View<'_>],
+        allowed: &[DType],
+    ) -> Result<DType> {
         let dtype = views.first().map_or(DType::F32, View::dtype);
-        if !matches!(dtype, DType::F16 | DType::F32)
+        if !allowed.contains(&dtype)
             || views.iter().any(|view| view.dtype() != dtype)
             || (dtype == DType::F16 && !supports_f16(Device::Wgpu(self.ordinal)))
         {
             return Err(Error::unsupported(op, Device::Wgpu(self.ordinal), dtype));
         }
         Ok(dtype)
+    }
+
+    fn float_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+        self.shared_dtype(op, views, &[DType::F16, DType::F32])
+    }
+
+    fn numeric_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+        self.shared_dtype(op, views, &[DType::F16, DType::F32, DType::I64])
+    }
+
+    fn stored_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+        self.shared_dtype(
+            op,
+            views,
+            &[DType::F16, DType::F32, DType::I64, DType::Bool],
+        )
     }
 }
 
@@ -1006,16 +1039,9 @@ impl BackendOps for WgpuBackend {
         }
         let count = words(dtype)
             .ok_or_else(|| Error::unsupported("full", Device::Wgpu(self.ordinal), dtype))?;
-        let bits = match dtype {
-            DType::F32 => (value as f32).to_bits() as u64,
-            DType::Bool => u64::from(value != 0.0),
-            DType::I64 => (value as i64) as u64,
-            _ => unreachable!(),
-        };
         let mut params = [0; 64];
         params[2] = count as u32;
-        params[3] = bits as u32;
-        params[4] = (bits >> 32) as u32;
+        params[3..5].copy_from_slice(&scalar_words(dtype, value));
         self.compute("full", &[], dtype, len, params, false)
     }
 
@@ -1067,14 +1093,15 @@ impl BackendOps for WgpuBackend {
                 false,
             );
         }
-        if !matches!(
-            (x.dtype(), to),
-            (DType::F32, DType::Bool) | (DType::Bool, DType::F32)
-        ) {
-            return Err(Error::unsupported("cast", x.device(), x.dtype()));
-        }
+        let code = |dtype| match dtype {
+            DType::F32 => Ok(0),
+            DType::Bool => Ok(1),
+            DType::I64 => Ok(2),
+            _ => Err(Error::unsupported("cast", x.device(), x.dtype())),
+        };
         let mut params = [0; 64];
-        params[2] = u32::from(to == DType::Bool);
+        params[2] = code(x.dtype())?;
+        params[4] = code(to)?;
         params[3] = u32::from(x.layout().is_contiguous());
         self.compute(
             "cast_kernel",
@@ -1087,7 +1114,7 @@ impl BackendOps for WgpuBackend {
     }
 
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("binary", &[lhs, rhs])?;
+        let dtype = self.numeric_dtype("binary", &[lhs, rhs])?;
         // No WGSL kernel yet for `Pow` — a loud decline, not a silent CPU
         // fallback.
         if matches!(op, BinaryOp::Pow) {
@@ -1097,10 +1124,10 @@ impl BackendOps for WgpuBackend {
         p[2] = op_code_binary(op);
         p[5] = u32::from(lhs.layout().is_contiguous() && rhs.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_binary"
-            } else {
-                "binary"
+            match dtype {
+                DType::F16 => "f16_binary",
+                DType::I64 => "i64_binary",
+                _ => "binary",
             },
             &[lhs, rhs],
             dtype,
@@ -1110,19 +1137,19 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn binary_scalar(&self, op: BinaryOp, x: View<'_>, scalar: f64) -> Result<Storage> {
-        let dtype = self.float_dtype("binary_scalar", &[x])?;
+        let dtype = self.numeric_dtype("binary_scalar", &[x])?;
         if matches!(op, BinaryOp::Pow) {
             return Err(Error::unsupported("binary_scalar", x.device(), dtype));
         }
         let mut p = [0; 64];
         p[2] = op_code_binary(op);
-        p[3] = (scalar as f32).to_bits();
+        p[3..5].copy_from_slice(&scalar_words(dtype, scalar));
         p[5] = u32::from(x.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_binary_scalar"
-            } else {
-                "binary_scalar"
+            match dtype {
+                DType::F16 => "f16_binary_scalar",
+                DType::I64 => "i64_binary_scalar",
+                _ => "binary_scalar",
             },
             &[x],
             dtype,
@@ -1132,7 +1159,10 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("unary", &[x])?;
+        let dtype = self.numeric_dtype("unary", &[x])?;
+        if dtype == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs) {
+            return Err(Error::unsupported("unary", x.device(), dtype));
+        }
         // No WGSL kernel yet for these — a loud decline, not a silent CPU
         // fallback.
         if matches!(
@@ -1150,10 +1180,10 @@ impl BackendOps for WgpuBackend {
         p[2] = op_code_unary(op);
         p[5] = u32::from(x.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_unary"
-            } else {
-                "unary"
+            match dtype {
+                DType::F16 => "f16_unary",
+                DType::I64 => "i64_unary",
+                _ => "unary",
             },
             &[x],
             dtype,
@@ -1163,15 +1193,16 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn compare(&self, op: CmpOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("compare", &[lhs, rhs])?;
+        let dtype = self.stored_dtype("compare", &[lhs, rhs])?;
         let mut p = [0; 64];
         p[2] = op_code_cmp(op);
+        p[3] = words(dtype).unwrap_or(1) as u32;
         p[5] = u32::from(lhs.layout().is_contiguous() && rhs.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_compare"
-            } else {
-                "compare"
+            match dtype {
+                DType::F16 => "f16_compare",
+                DType::F32 => "compare",
+                _ => "compare_words",
             },
             &[lhs, rhs],
             DType::Bool,
@@ -1181,11 +1212,12 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn where_cond(&self, cond: View<'_>, on_true: View<'_>, on_false: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("where", &[on_true, on_false])?;
+        let dtype = self.stored_dtype("where", &[on_true, on_false])?;
         if cond.dtype() != DType::Bool {
             return Err(Error::unsupported("where", cond.device(), cond.dtype()));
         }
         let mut p = [0; 64];
+        p[2] = words(dtype).unwrap_or(1) as u32;
         p[5] = u32::from(
             cond.layout().is_contiguous()
                 && on_true.layout().is_contiguous()
@@ -1206,7 +1238,7 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f64) -> Result<Storage> {
-        let dtype = self.float_dtype("masked_fill", &[x])?;
+        let dtype = self.stored_dtype("masked_fill", &[x])?;
         if mask.dtype() != DType::Bool {
             return Err(Error::unsupported(
                 "masked_fill",
@@ -1215,7 +1247,8 @@ impl BackendOps for WgpuBackend {
             ));
         }
         let mut p = [0; 64];
-        p[2] = (value as f32).to_bits();
+        p[2..4].copy_from_slice(&scalar_words(dtype, value));
+        p[4] = words(dtype).unwrap_or(1) as u32;
         p[5] = u32::from(x.layout().is_contiguous() && mask.layout().is_contiguous());
         self.compute(
             if dtype == DType::F16 {
@@ -1794,6 +1827,85 @@ mod tests {
             .unwrap();
         assert_eq!(narrowed.to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
         Ok(())
+    }
+
+    /// Runs `f` on both devices and requires bit-identical host results.
+    fn assert_same_as_cpu(what: &str, f: impl Fn(&Device) -> Result<crate::Tensor>) {
+        let [cpu, gpu] = [Device::Cpu, Device::Wgpu(0)].map(|device| {
+            let result = f(&device).unwrap_or_else(|error| panic!("{what} on {device}: {error}"));
+            match result.dtype() {
+                DType::I64 => result.to_vec::<i64>().unwrap(),
+                DType::Bool => {
+                    let values = result.to_vec::<bool>().unwrap();
+                    values.into_iter().map(i64::from).collect()
+                }
+                _ => {
+                    let values = result.to_vec::<f32>().unwrap();
+                    values.into_iter().map(|v| i64::from(v.to_bits())).collect()
+                }
+            }
+        });
+        assert_eq!(cpu, gpu, "{what}");
+    }
+
+    /// Word carries, sign handling, and rounding only go wrong at particular
+    /// magnitudes, so every bit width is visited with random low bits.
+    #[test]
+    fn i64_arithmetic_and_conversions_are_exact() {
+        if !adapter_available() {
+            return;
+        }
+        let mut rng = crate::Rng::seed(5);
+        let mut word = || (rng.uniform(0.0, 4_294_967_296.0) as u64) & 0xffff_ffff;
+        let mut wide = vec![0, 1, -1, i64::MIN, i64::MAX, i64::MIN + 1];
+        for shift in 0..64 {
+            let value = (((word() << 32) | word()) >> shift) as i64;
+            wide.extend([value, value.wrapping_neg()]);
+            // An exact tie at F32 precision and its two neighbours.
+            let tie = ((word() | 0x80_0000) & 0xff_ffff) << 1 | 1;
+            let tie = (tie << (shift % 39)) as i64;
+            wide.extend([tie - 1, tie, tie + 1, -tie]);
+        }
+        let n = wide.len();
+        let mut partner = wide.clone();
+        partner.rotate_left(n / 3 + 1);
+        let on = |values: &[i64], device: &Device| {
+            crate::Tensor::from_vec(values.to_vec(), [values.len()], device)
+        };
+        for op in ["add", "sub", "mul", "div", "maximum", "minimum", "lt", "eq"] {
+            assert_same_as_cpu(op, |device| {
+                let (x, y) = (on(&wide, device)?, on(&partner, device)?);
+                match op {
+                    "add" => x.add(&y),
+                    "sub" => x.sub(&y),
+                    "mul" => x.mul(&y),
+                    "div" => x.div(&y),
+                    "maximum" => x.maximum(&y),
+                    "minimum" => x.minimum(&y),
+                    "lt" => x.lt(&y),
+                    _ => x.eq(&y),
+                }
+            });
+        }
+        assert_same_as_cpu("i64 to f32", |device| {
+            on(&wide, device)?.to_dtype(DType::F32)
+        });
+        assert_same_as_cpu("i64 to bool", |device| {
+            on(&wide, device)?.to_dtype(DType::Bool)
+        });
+        // Every exponent, with both signs and a full mantissa.
+        let floats: Vec<f32> = (0..512u32)
+            .flat_map(|high| [high << 23, (high << 23) | (word() as u32 & 0x7f_ffff)])
+            .map(f32::from_bits)
+            .collect();
+        for dtype in [DType::I64, DType::Bool] {
+            assert_same_as_cpu(&format!("f32 to {dtype}"), |device| {
+                crate::Tensor::from_vec(floats.clone(), [floats.len()], device)?.to_dtype(dtype)
+            });
+        }
+        assert_same_as_cpu("bool to i64", |device| {
+            crate::Tensor::from_vec(vec![true, false], [2], device)?.to_dtype(DType::I64)
+        });
     }
 
     #[test]

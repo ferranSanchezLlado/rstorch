@@ -632,32 +632,23 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     if matches!(device, Device::Wgpu(_)) {
         let f16 = crate::backend::wgpu::supports_f16(device);
         let float_supported = |dtype| dtype == DType::F32 || (dtype == DType::F16 && f16);
+        let stored = |dtype| float_supported(dtype) || matches!(dtype, DType::I64 | DType::Bool);
         let supported = match (&case.call, input_dtype) {
-            (Call::Full { dtype, .. }, _) => {
-                matches!(dtype, DType::F32 | DType::I64 | DType::Bool)
-                    || (*dtype == DType::F16 && f16)
+            (Call::Full { dtype, .. }, _) => stored(*dtype),
+            (
+                Call::CopyStrided
+                | Call::CopyInto { .. }
+                | Call::IndexSelect(_)
+                | Call::Compare(_)
+                | Call::MaskedFill(_),
+                Some(dtype),
+            ) => stored(dtype),
+            (Call::Cast(to), Some(from)) => stored(from) && stored(*to),
+            (Call::WhereCond, _) => case.operands.get(1).is_some_and(|o| stored(o.host.dtype())),
+            // Bool arithmetic is outside the common contract, checked above.
+            (Call::Binary(_) | Call::BinaryScalar(..) | Call::Unary(_), Some(dtype)) => {
+                stored(dtype)
             }
-            (Call::CopyStrided | Call::CopyInto { .. }, Some(dtype)) => {
-                matches!(dtype, DType::F32 | DType::I64 | DType::Bool)
-                    || (dtype == DType::F16 && f16)
-            }
-            (Call::IndexSelect(_), Some(dtype)) => {
-                matches!(dtype, DType::F32 | DType::I64 | DType::Bool)
-                    || (dtype == DType::F16 && f16)
-            }
-            (Call::Cast(to), Some(from)) => {
-                matches!(
-                    (from, to),
-                    (DType::F32, DType::Bool) | (DType::Bool, DType::F32)
-                ) || (f16
-                    && (from == DType::F16 || *to == DType::F16)
-                    && matches!(from, DType::F16 | DType::F32 | DType::I64 | DType::Bool)
-                    && matches!(to, DType::F16 | DType::F32 | DType::I64 | DType::Bool))
-            }
-            (Call::WhereCond, _) => case
-                .operands
-                .get(1)
-                .is_some_and(|o| float_supported(o.host.dtype())),
             (Call::Fused(FusedOp::Softmax, scalars), Some(dtype)) => {
                 scalars.is_empty() && float_supported(dtype)
             }
