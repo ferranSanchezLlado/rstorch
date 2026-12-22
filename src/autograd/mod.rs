@@ -19,8 +19,8 @@
 //! It holds each node only until it is processed, so
 //! [`Tensor::into_backward`], which gives up the caller's handle too, frees the
 //! graph as it goes.
-//! Dropping a graph is iterative too, so long chains do not recurse on the
-//! stack.
+//! Dropping a graph is iterative too, whether a node is held by its consumers
+//! or by a closure that captured it, so long chains do not recurse on the stack.
 //!
 //! Backward closures that need the output must capture a detached copy. Holding
 //! the traced output would create a reference cycle and keep the graph alive.
@@ -71,7 +71,9 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::shape::Shape;
 use crate::tensor::Tensor;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -169,25 +171,62 @@ fn node_id(node: &Arc<Node>) -> usize {
     Arc::as_ptr(node) as usize
 }
 
+/// What a dead node still owned: its parents and its backward closure, either
+/// of which may hold the last reference to further nodes.
+type Remains = (Vec<Option<Arc<Node>>>, Option<BackwardFn>);
+
+thread_local! {
+    /// Remains waiting for the outermost [`Node`] drop on this thread, or
+    /// `None` when no drop is running. `ManuallyDrop` keeps the slot free of a
+    /// destructor, so a graph that dies in another thread-local's destructor
+    /// still finds it; the drop that installs a queue always takes it out.
+    static DYING: RefCell<Option<ManuallyDrop<Vec<Remains>>>> = const { RefCell::new(None) };
+}
+
 /// Free a graph **iteratively**.
 ///
-/// The natural recursive drop of `inputs: Vec<Option<Arc<Node>>>` costs one
-/// stack frame per node, so a 100k-op chain (a long unrolled RNN, a deep
-/// residual stack) would overflow the stack when its head tensor goes out of
-/// scope. Instead the node's parents move onto an explicit worklist: each
-/// `Arc` whose last reference this drop removes is unwrapped, its own parents
-/// are pushed, and the emptied `Node` is dropped with nothing left to recurse
-/// into.
+/// The natural recursive drop costs stack frames per node, so a 100k-op chain
+/// (a long unrolled RNN, a deep residual stack) would overflow the stack when
+/// its head tensor goes out of scope. A node can die through its consumer's
+/// `inputs` or through a closure that captured a traced tensor, and the engine
+/// cannot see into the latter. So a node never frees what it owned itself:
+/// the outermost drop on the thread works through a queue, and every node that
+/// dies meanwhile, by whichever path, only adds to it.
 impl Drop for Node {
     fn drop(&mut self) {
-        let mut work: Vec<Arc<Node>> = self.inputs.drain(..).flatten().collect();
-        while let Some(parent) = work.pop() {
-            // `Err` = other references remain; that `Arc` is simply released.
-            if let Ok(mut node) = Arc::try_unwrap(parent) {
-                work.extend(node.inputs.drain(..).flatten());
-                // `node` drops here with `inputs` already empty, so its own
-                // `Drop` finds no parents and cannot recurse.
+        /// Uninstalls the queue, also when a captured value's drop panics.
+        struct Uninstall;
+        impl Drop for Uninstall {
+            fn drop(&mut self) {
+                let rest = DYING.with_borrow_mut(Option::take);
+                drop(rest.map(ManuallyDrop::into_inner));
             }
+        }
+
+        if self.inputs.is_empty() && self.backward.is_none() {
+            return;
+        }
+        let mut remains = Some((std::mem::take(&mut self.inputs), self.backward.take()));
+        // Where thread-locals do get torn down, `remains` just drops here.
+        let outermost = DYING
+            .try_with(|dying| {
+                let mut dying = dying.borrow_mut();
+                if let Some(queue) = dying.as_mut() {
+                    queue.extend(remains.take());
+                    return false;
+                }
+                *dying = Some(ManuallyDrop::new(Vec::new()));
+                true
+            })
+            .unwrap_or(false);
+        if !outermost {
+            return;
+        }
+        let _uninstall = Uninstall;
+        while let Some(dead) = remains {
+            // The queue is not borrowed here: dropping `dead` may push to it.
+            drop(dead);
+            remains = DYING.with_borrow_mut(|dying| dying.as_mut()?.pop());
         }
     }
 }

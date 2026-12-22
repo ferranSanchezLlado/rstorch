@@ -899,6 +899,55 @@ fn backward_over_a_100k_node_graph_is_iterative() {
     });
 }
 
+/// A chain of custom ops whose rules hold the traced input they differentiate,
+/// so that every node is reachable through its consumer's closure as well.
+fn capturing_chain(depth: usize) -> Tensor {
+    let mut y = Tensor::ones((), DType::F32, &CPU)
+        .unwrap()
+        .traced()
+        .unwrap();
+    for _ in 0..depth {
+        let input = y.clone();
+        y = Tensor::with_gradient("capturing", &y, &[&y], move |_, g| {
+            assert!(input.dims().is_empty());
+            Ok(vec![Some(g.clone())])
+        })
+        .unwrap();
+    }
+    y
+}
+
+#[test]
+fn dropping_a_graph_held_by_its_own_closures_is_iterative() {
+    on_a_small_stack(|| {
+        let y = capturing_chain(100_000);
+        let leaf = {
+            let mut node = Arc::clone(y.node().unwrap());
+            while let Some(Some(parent)) = node.inputs.first() {
+                node = Arc::clone(parent);
+            }
+            Arc::downgrade(&node)
+        };
+        assert_eq!(y.backward().unwrap().len(), 1);
+        drop(y);
+        assert!(leaf.upgrade().is_none(), "the chain must be freed");
+
+        assert_eq!(capturing_chain(100_000).into_backward().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn a_graph_freed_by_thread_exit_is_dropped_iteratively() {
+    thread_local! {
+        static HELD: std::cell::RefCell<Option<Tensor>> = const { std::cell::RefCell::new(None) };
+    }
+    on_a_small_stack(|| {
+        // Run one drop first, so the engine's own thread-local is in use.
+        drop(capturing_chain(2));
+        HELD.set(Some(capturing_chain(100_000)));
+    });
+}
+
 #[test]
 fn a_long_chain_of_real_ops_walks_and_drops_iteratively() {
     // The same stress through the op layer, at a size where 20k kernel
