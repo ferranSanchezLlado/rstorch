@@ -18,11 +18,10 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The recorded input and the output `PyTorch` gave for it.
-fn expected(name: &str) -> (Tensor, Tensor) {
+/// What `PyTorch` recorded: an `input`, its `output`, and any other tensors.
+fn expected(name: &str) -> impl Fn(&str) -> Tensor {
     let (tensors, _) = load_safetensors(fixture(name), &Limits::defaults()).unwrap();
-    let get = |key: &str| tensors[key].to_tensor(&CPU).unwrap();
-    (get("input"), get("output"))
+    move |key| tensors[key].to_tensor(&CPU).unwrap()
 }
 
 fn assert_close(got: &Tensor, want: &Tensor) {
@@ -66,8 +65,9 @@ fn a_pytorch_cnn_needs_no_transforms() {
         .ignore(|name| name.ends_with("num_batches_tracked"))
         .load_into(&mut model, &LoadOptions::strict())
         .unwrap();
-    let (x, y) = expected("cnn_expected.safetensors");
-    assert_close(&model.forward(&x, Mode::EVAL).unwrap(), &y);
+    let expected = expected("cnn_expected.safetensors");
+    let output = model.forward(&expected("input"), Mode::EVAL).unwrap();
+    assert_close(&output, &expected("output"));
 }
 
 const WIDTH: usize = 8;
@@ -158,6 +158,23 @@ fn a_sharded_bf16_gpt2_style_checkpoint_matches_pytorch() {
         .cast_floats()
         .load_into(&mut model, &LoadOptions::strict())
         .unwrap();
-    let (tokens, logits) = expected("gpt_expected.safetensors");
-    assert_close(&model.forward(&tokens, Mode::EVAL).unwrap(), &logits);
+    let expected = expected("gpt_expected.safetensors");
+    let output = model.forward(&expected("input"), Mode::EVAL).unwrap();
+    assert_close(&output, &expected("output"));
+
+    // The output cannot vouch for every slice: a key bias cancels in the
+    // softmax.
+    let state = model.state_dict().unwrap();
+    for part in ["q_proj", "k_proj", "v_proj"] {
+        for leaf in ["weight", "bias"] {
+            let got = &state[format!("blocks.0.attention.{part}.{leaf}").as_str()];
+            let want = expected(&format!("{part}.{leaf}"));
+            assert_eq!(got.dims(), want.dims(), "{part}.{leaf}");
+            assert_eq!(
+                got.to_vec::<f32>().unwrap(),
+                want.to_vec::<f32>().unwrap(),
+                "{part}.{leaf}"
+            );
+        }
+    }
 }

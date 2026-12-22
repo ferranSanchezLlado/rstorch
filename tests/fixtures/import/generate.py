@@ -109,6 +109,15 @@ class Gpt(nn.Module):
         return self.transformer["ln_f"](x) @ self.transformer["wte"].weight.T
 
 
+def randomize_norms(model):
+    """Move every affine norm parameter off its default of ones and zeros, so
+    that an import which skips or swaps them changes the output."""
+    for module in model.modules():
+        if isinstance(module, (nn.BatchNorm2d, nn.LayerNorm)):
+            module.weight.copy_(1 + 0.5 * torch.randn_like(module.weight))
+            module.bias.copy_(0.5 * torch.randn_like(module.bias))
+
+
 def save(tensors, name):
     tensors = {key: value.detach().contiguous().clone() for key, value in tensors.items()}
     save_file(tensors, HERE / name, metadata={"format": "pt"})
@@ -118,6 +127,7 @@ def save(tensors, name):
 def cnn():
     torch.manual_seed(0)
     model = Cnn()
+    randomize_norms(model)
     for _ in range(3):  # move the running statistics off their defaults
         model(torch.randn(8, 2, 6, 6) * 2 + 1)
     model.eval()
@@ -130,13 +140,25 @@ def cnn():
 def gpt():
     torch.manual_seed(1)
     model = Gpt()
+    randomize_norms(model)
     # Round the weights to BF16, then compute the expected output in F32 from
     # the rounded values: that is what a BF16 file loaded into an F32 model is.
     for tensor in model.parameters():
         tensor.copy_(tensor.to(torch.bfloat16).float())
     model.eval()
     tokens = torch.randint(0, VOCAB, (2, CONTEXT))
-    save({"input": tokens, "output": model(tokens)}, "gpt_expected.safetensors")
+    # The projections as separate [out, in] linear layers. The output alone
+    # cannot check them all: a key bias cancels in the softmax.
+    fused = model.transformer["h"][0].attn.c_attn
+    projections = {}
+    for index, name in enumerate(["q_proj", "k_proj", "v_proj"]):
+        columns = slice(index * WIDTH, (index + 1) * WIDTH)
+        projections[f"{name}.weight"] = fused.weight[:, columns].T
+        projections[f"{name}.bias"] = fused.bias[columns]
+    save(
+        {"input": tokens, "output": model(tokens), **projections},
+        "gpt_expected.safetensors",
+    )
 
     state = {
         name: tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
