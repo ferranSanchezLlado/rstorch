@@ -110,7 +110,7 @@ The examples that download data need network access. The hub cache uses
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |
 | `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, and lossless I64/Bool storage |
-| `testing` | off | The finite-difference gradient helper used by the test suite |
+| `testing` | off | Test helpers: the finite-difference `check_grad`, and a `CountingAllocator` that a test binary can install as its global allocator |
 | `bench-resnet` | off | Enables the long `resnet_mnist` benchmark |
 
 Dense elementwise chains can also use the experimental deferred executor:

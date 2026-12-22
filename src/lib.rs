@@ -23,7 +23,7 @@
 //! | `metal` | The macOS Metal backend |
 //! | `cuda` | Native NVIDIA CUDA on Linux and Windows |
 //! | `wgpu` | Portable native WebGPU |
-//! | `testing` | The finite-difference gradient helper |
+//! | `testing` | Test helpers: a finite-difference gradient check, and a `CountingAllocator` a test binary can install |
 //!
 //! The `rstorch::lazy` namespace is an experimental deferred executor and is
 //! disabled unless enabled at runtime.

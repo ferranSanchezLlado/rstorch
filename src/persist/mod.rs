@@ -122,7 +122,8 @@ pub fn load_safetensors(
     safetensors_io::load_tensors(path.as_ref(), limits)
 }
 
-fn reserved_optimizer_path(path: &str) -> bool {
+/// Whether `path` belongs to the optimizer rather than to the model.
+pub(crate) fn reserved_optimizer_path(path: &str) -> bool {
     path == "optim" || path.starts_with("optim.")
 }
 

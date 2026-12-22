@@ -14,6 +14,7 @@ mod fmt;
 pub(crate) mod ops;
 
 use crate::autograd::{self, Grads};
+use crate::backend::cpu::host::try_from_fn;
 use crate::backend::{ReduceOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::{DType, Element, HostConv};
@@ -287,7 +288,9 @@ impl Tensor {
     /// # Errors
     ///
     /// Returns [`Error::InvalidArg`](crate::Error::InvalidArg) if `shape`'s
-    /// element count overflows `usize`.
+    /// element count overflows `usize`, or
+    /// [`Error::Backend`](crate::Error::Backend) if the host cannot allocate
+    /// that many elements.
     pub fn full(
         shape: impl Into<Shape>,
         value: f64,
@@ -394,7 +397,9 @@ impl Tensor {
     /// # Errors
     ///
     /// Returns [`Error::InvalidArg`](crate::Error::InvalidArg) if `dtype` is
-    /// not a float dtype, or if `shape`'s element count overflows `usize`.
+    /// not a float dtype, or if `shape`'s element count overflows `usize`, and
+    /// [`Error::Backend`](crate::Error::Backend) if the host cannot allocate
+    /// that many elements. `rng` is not advanced in any of these cases.
     pub fn rand(
         shape: impl Into<Shape>,
         dtype: DType,
@@ -448,14 +453,14 @@ impl Tensor {
         let layout = Layout::contiguous(shape)?;
         let len = layout.num_elements();
         let host = match dtype {
-            DType::F16 => CpuStorage::F16(Arc::new(
-                (0..len).map(|_| half::f16::from_f64(draw(rng))).collect(),
-            )),
-            DType::BF16 => CpuStorage::BF16(Arc::new(
-                (0..len).map(|_| half::bf16::from_f64(draw(rng))).collect(),
-            )),
-            DType::F32 => CpuStorage::F32(Arc::new((0..len).map(|_| draw(rng) as f32).collect())),
-            DType::F64 => CpuStorage::F64(Arc::new((0..len).map(|_| draw(rng)).collect())),
+            DType::F16 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| {
+                half::f16::from_f64(draw(rng))
+            })?),
+            DType::BF16 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| {
+                half::bf16::from_f64(draw(rng))
+            })?),
+            DType::F32 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| draw(rng) as f32)?),
+            DType::F64 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| draw(rng))?),
             // Guarded by the `is_float` check above; the two integer/bool
             // dtypes never reach here.
             DType::I64 | DType::Bool => unreachable!("non-float dtype passed is_float check"),
@@ -482,7 +487,8 @@ impl Tensor {
     /// Returns [`Error::InvalidArg`](crate::Error::InvalidArg) if any of
     /// `start`/`end`/`step` is not finite, if `step` is zero, if `dtype` is
     /// [`Bool`](crate::DType::Bool), or if the resulting element count would
-    /// not fit in `usize`.
+    /// not fit in `usize`. Returns [`Error::Backend`](crate::Error::Backend) if
+    /// the host cannot allocate that many elements.
     pub fn arange(
         start: f64,
         end: f64,
@@ -529,17 +535,21 @@ impl Tensor {
         } else {
             0
         };
-        let values: Vec<f64> = (0..count).map(|i| start + (i as f64) * step).collect();
+        let value = |i: usize| start + (i as f64) * step;
         let host = match dtype {
-            DType::F16 => CpuStorage::F16(Arc::new(
-                values.iter().map(|&v| half::f16::from_f64(v)).collect(),
-            )),
-            DType::BF16 => CpuStorage::BF16(Arc::new(
-                values.iter().map(|&v| half::bf16::from_f64(v)).collect(),
-            )),
-            DType::F32 => CpuStorage::F32(Arc::new(values.iter().map(|&v| v as f32).collect())),
-            DType::F64 => CpuStorage::F64(Arc::new(values)),
-            DType::I64 => CpuStorage::I64(Arc::new(values.iter().map(|&v| v as i64).collect())),
+            DType::F16 => HostConv::into_cpu_storage(try_from_fn("arange", count, |i| {
+                half::f16::from_f64(value(i))
+            })?),
+            DType::BF16 => HostConv::into_cpu_storage(try_from_fn("arange", count, |i| {
+                half::bf16::from_f64(value(i))
+            })?),
+            DType::F32 => {
+                HostConv::into_cpu_storage(try_from_fn("arange", count, |i| value(i) as f32)?)
+            }
+            DType::F64 => HostConv::into_cpu_storage(try_from_fn("arange", count, value)?),
+            DType::I64 => {
+                HostConv::into_cpu_storage(try_from_fn("arange", count, |i| value(i) as i64)?)
+            }
             DType::Bool => unreachable!("bool rejected above"),
         };
         let layout = Layout::contiguous([count])?;

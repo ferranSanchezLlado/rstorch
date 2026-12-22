@@ -505,7 +505,7 @@ impl BackendOps for CpuBackend {
         cpu::host::copy_into(src, dst, dst_layout)
     }
     fn full(&self, len: usize, dtype: DType, value: f64) -> Result<Storage> {
-        Ok(cpu::host::full(len, dtype, value))
+        cpu::host::full(len, dtype, value)
     }
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage> {
         cpu::host::cast(x, to)
