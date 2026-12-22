@@ -64,7 +64,7 @@ stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.r
 | `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
 | `text` | `CharTokenizer` and `BpeTokenizer` |
 | `models` | `DecoderTransformer` and its generation cache |
-| `persist` | Safetensors state and versioned checkpoint envelopes |
+| `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
 
 Model checkpoints contain model state. The transformer convenience checkpoint
 contains its config and model tensors, not optimizer, RNG, cache, tokenizer, or
@@ -72,12 +72,25 @@ application state. Model and optimizer loads can be restored independently.
 Checkpoint files have no checksum or authentication; add an integrity check
 when loading files from an untrusted or transported source.
 
+`persist::WeightImporter` loads safetensors files that other libraries wrote,
+including sharded sets, into any `Module`. It can rename, skip, transpose, split
+and cast tensors on the way, and leaves the model unchanged if anything fails:
+
+```rust,ignore
+WeightImporter::new("model.safetensors.index.json")
+    .strip_prefix("model.")
+    .ignore(|name| name.ends_with("num_batches_tracked"))
+    .cast_floats() // for example a BF16 file into an F32 model
+    .load_into(&mut model, &LoadOptions::strict())?;
+```
+
 ## Examples
 
 ```sh
 cargo run --example tensors
 cargo run --example mlp
 cargo run --example custom_optimizer
+cargo run --example import_weights
 cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
 cargo run --release --example tiny_shakespeare --features hub

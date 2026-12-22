@@ -99,6 +99,7 @@ pub(crate) use norm::{
 pub use param::Param;
 pub use sequential::Sequential;
 // Model-level utilities, discoverable as methods via `ModuleExt`.
+pub(crate) use util::load_partial_state_dict;
 pub use util::{ModuleExt, StateDict};
 pub use visit::{Visitor, VisitorMut};
 
