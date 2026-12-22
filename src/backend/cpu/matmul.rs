@@ -1,51 +1,24 @@
-//! Matmul CPU kernel.
-//!
-//! Accumulation follows the `Element::Acc` contract, batched over leading
-//! dims. Semantics on [`BackendOps`](crate::backend::BackendOps).
+//! Matmul CPU kernel. Semantics on [`BackendOps`](crate::backend::BackendOps).
 //!
 //! Both operands are rank ≥ 2. The trailing two axes are the matrix axes
 //! (`[..., m, k]` × `[..., k, n]` → `[..., m, n]`); the leading axes are
 //! batch dims that broadcast against each other under NumPy/PyTorch rules
-//! (right-aligned; a size-1 batch axis repeats). Inner products accumulate in
-//! the wide [`Acc`](crate::dtype::Element::Acc) type and cast back to the
-//! element type exactly once per output element. The walk is stride-aware, so
-//! transposed / narrowed / broadcast operand views are handled directly with
+//! (right-aligned; a size-1 batch axis repeats). Every kernel is stride-aware,
+//! so transposed / narrowed / broadcast operand views are handled directly with
 //! no pre-materialization.
 //!
-//! # Loop order
-//!
-//! A naive `i` → `j` → `p` nest makes the innermost step
-//! `rhs[rhs_col + p * rhs_k_stride]`, striding `rhs` by `n` per multiply. That
-//! the dominant cost at 1024², so the order is instead picked from the `rhs`
-//! strides:
-//!
-//! - **`rhs_n_stride == 1`** (row-major `rhs`, the plain `a @ b` case) —
-//!   `i` → `p` → `j`, accumulating output rows against consecutive `rhs`
-//!   rows. F32 handles four rows together so each `rhs` value is loaded once;
-//!   the generic path uses one bounds-check-free, vectorizable row `axpy`.
-//! - **otherwise** — `i` → `j` → `p` dot products, `COL_BLOCK` output columns
-//!   at a time. The case that matters is a transposed `rhs` view
-//!   (`rhs_k_stride == 1`), which is what
-//!   [`Linear`](crate::nn::Linear)'s `x @ w.T` produces: `p` is already the
-//!   contiguous axis there, so the naive nest was cache-friendly but
-//!   latency-bound on one dependent add chain. Blocking over `j` gives
-//!   `COL_BLOCK` independent chains and reuses each `lhs` load across them.
-//!   F32 with a contiguous matrix axis on both inputs instead uses a 4×4
-//!   output tile, reusing both activation and weight loads.
-//!
-//! Both orders accumulate every output element's `k` terms in ascending `p`
-//! into one `Acc` slot and narrow once, so each is bitwise-identical to the
-//! other and to the naive nest, for every dtype. Nothing here reassociates a
-//! sum — blocking is only ever over independent output elements, never within
-//! one element's inner product. That is the property the file is written
-//! around, and `both_loop_orders_are_bitwise_identical_to_the_naive_nest`
-//! pins it.
+//! F32 and F64 go through [`gemm`](super::gemm), whose module docs state what
+//! is and is not reproducible about the result. The other dtypes run
+//! [`matmul_generic`], which accumulates each inner product in the wide
+//! [`Acc`](crate::dtype::Element::Acc) type, in ascending `k`, and casts back to
+//! the element type exactly once per output element.
 
 use super::cpu_storage;
 use crate::backend::View;
 use crate::backend::cpu::acc::NumAcc;
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_numeric};
-use crate::dtype::{DType, Element};
+use crate::backend::cpu::gemm::{Dims, Mat, Out, Real, Threads, Write, dispatch_real, gemm};
+use crate::dtype::Element;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::storage::Storage;
@@ -160,45 +133,23 @@ fn plan(lhs: &Layout, rhs: &Layout) -> Result<Plan> {
 /// exposes independent multiply-add chains.
 const COL_BLOCK: usize = 8;
 
-/// Adjacent logical rows processed together on the F32 row-major-rhs path.
-/// This reuses each rhs load and also turns the strided lhs walk used by
-/// weight-gradient products (`x.T @ grad`) into adjacent loads, without
-/// changing any output element's ascending-`k` accumulation order.
-const ROW_BLOCK: usize = 4;
-
 /// Split the output across threads by whole rows and hand each contiguous run
 /// to `fill`.
 ///
-/// Every matmul kernel below shares this driver, so the blocking, the batch
-/// decode, and the threading rule are stated once. `fill(rows, batch, first)`
-/// receives a slice holding `rows.len() / n` complete output rows, the batch
-/// index they belong to, and the logical row `first` at which they start; a run
-/// never straddles a batch boundary.
-///
-/// `unit_rows` is the row blocking the kernel wants preserved: every run except
-/// the last in a window starts at a multiple of it, so the blocked inner loops
-/// stay on their fast path instead of degrading to the scalar tail. Work is
-/// costed at `k` per output element — the length of the inner product — which
-/// is what keeps a small matmul off the thread pool entirely.
-fn for_each_row_run<F>(out: &mut [f32], plan: &Plan, unit_rows: usize, fill: F)
-where
-    F: Fn(&mut [f32], usize, usize) + Send + Sync,
-{
-    for_each_row_run_generic(out, plan, unit_rows, fill);
-}
-
-/// [`for_each_row_run`] over any element type (the generic kernel's output is
-/// `E`, not `f32`).
-fn for_each_row_run_generic<E, F>(out: &mut [E], plan: &Plan, unit_rows: usize, fill: F)
+/// `fill(rows, batch, first)` receives a slice holding `rows.len() / n` complete
+/// output rows, the batch index they belong to, and the logical row `first` at
+/// which they start; a run never straddles a batch boundary. Work is costed at
+/// `k` per output element — the length of the inner product — which is what
+/// keeps a small matmul off the thread pool entirely.
+fn for_each_row_run<E, F>(out: &mut [E], plan: &Plan, fill: F)
 where
     E: Send,
     F: Fn(&mut [E], usize, usize) + Send + Sync,
 {
     let (m, n) = (plan.m, plan.n);
-    crate::backend::parallel::for_each_window_mut(out, unit_rows * n, plan.k, |base, window| {
-        // `base` and every window length are multiples of `n`: the window unit
-        // is `unit_rows * n` and the total is `batch_count * m * n`, so no
-        // window can split a row.
+    crate::backend::parallel::for_each_window_mut(out, n, plan.k, |base, window| {
+        // `base` and every window length are multiples of `n`, the window unit,
+        // so no window can split a row.
         let mut row = base / n;
         let mut pos = 0;
         while pos < window.len() {
@@ -214,142 +165,40 @@ where
     });
 }
 
-/// F32's common row-major-rhs path. Keeping the output in its final allocation
-/// avoids the generic accumulator row's refill/copy and reuses rhs values
-/// across four independent output rows.
-fn matmul_f32_row_major_rhs(lhs: &[f32], rhs: &[f32], plan: &Plan) -> Vec<f32> {
+/// The f32/f64 path: every batch item is one product of strided matrices.
+fn matmul_real<T: Real>(lhs: &[T], rhs: &[T], plan: &Plan) -> Vec<T> {
     let (m, k, n) = (plan.m, plan.k, plan.n);
-    let batch_count: usize = plan.batch.iter().product();
-    if batch_count == 0 || m == 0 || n == 0 {
-        return Vec::new();
-    }
-
-    let mut out = vec![0.0; batch_count * m * n];
-    for_each_row_run(&mut out, plan, ROW_BLOCK, |rows, batch, first| {
+    let count: usize = plan.batch.iter().product();
+    let mut out = vec![T::ZERO; count * m * n];
+    let operands = |batch| {
         let (lhs_base, rhs_base) = batch_bases(plan, batch);
-        let count = rows.len() / n;
-        let mut i = 0;
-        while i + ROW_BLOCK <= count {
-            let block = &mut rows[i * n..(i + ROW_BLOCK) * n];
-            let (out0, rest) = block.split_at_mut(n);
-            let (out1, rest) = rest.split_at_mut(n);
-            let (out2, out3) = rest.split_at_mut(n);
-            let row = first + i;
-            for p in 0..k {
-                let rhs_row = &rhs[rhs_base + p * plan.rhs_k_stride..][..n];
-                let lhs_col = lhs_base + p * plan.lhs_k_stride;
-                let a0 = lhs[lhs_col + row * plan.lhs_m_stride];
-                let a1 = lhs[lhs_col + (row + 1) * plan.lhs_m_stride];
-                let a2 = lhs[lhs_col + (row + 2) * plan.lhs_m_stride];
-                let a3 = lhs[lhs_col + (row + 3) * plan.lhs_m_stride];
-                for j in 0..n {
-                    let value = rhs_row[j];
-                    out0[j] += a0 * value;
-                    out1[j] += a1 * value;
-                    out2[j] += a2 * value;
-                    out3[j] += a3 * value;
-                }
-            }
-            i += ROW_BLOCK;
-        }
-        while i < count {
-            let lhs_row = lhs_base + (first + i) * plan.lhs_m_stride;
-            let out_row = &mut rows[i * n..(i + 1) * n];
-            for p in 0..k {
-                let a = lhs[lhs_row + p * plan.lhs_k_stride];
-                let rhs_row = &rhs[rhs_base + p * plan.rhs_k_stride..][..n];
-                for (slot, &value) in out_row.iter_mut().zip(rhs_row) {
-                    *slot += a * value;
-                }
-            }
-            i += 1;
-        }
-    });
-    out
-}
-
-/// F32 kernel for the `Linear` forward layout: a row-major lhs multiplied by
-/// a transposed row-major weight. A 4x4 output tile reuses each activation and
-/// weight load while every one of its 16 accumulators still visits `k` in
-/// ascending order.
-fn matmul_f32_transposed_rhs(lhs: &[f32], rhs: &[f32], plan: &Plan) -> Vec<f32> {
-    const TILE: usize = 4;
-    let (m, k, n) = (plan.m, plan.k, plan.n);
-    let batch_count: usize = plan.batch.iter().product();
-    if batch_count == 0 || m == 0 || n == 0 {
-        return Vec::new();
-    }
-
-    let mut out = vec![0.0; batch_count * m * n];
-    for_each_row_run(&mut out, plan, TILE, |rows, batch, first| {
-        let (lhs_base, rhs_base) = batch_bases(plan, batch);
-        let count = rows.len() / n;
-        let mut i = 0;
-        while i + TILE <= count {
-            let row = first + i;
-            let mut j = 0;
-            while j + TILE <= n {
-                let mut acc = [[0.0f32; TILE]; TILE];
-                for p in 0..k {
-                    let lhs_col = lhs_base + p * plan.lhs_k_stride;
-                    let rhs_row = rhs_base + p * plan.rhs_k_stride;
-                    let av = [
-                        lhs[lhs_col + row * plan.lhs_m_stride],
-                        lhs[lhs_col + (row + 1) * plan.lhs_m_stride],
-                        lhs[lhs_col + (row + 2) * plan.lhs_m_stride],
-                        lhs[lhs_col + (row + 3) * plan.lhs_m_stride],
-                    ];
-                    let bv = [
-                        rhs[rhs_row + j * plan.rhs_n_stride],
-                        rhs[rhs_row + (j + 1) * plan.rhs_n_stride],
-                        rhs[rhs_row + (j + 2) * plan.rhs_n_stride],
-                        rhs[rhs_row + (j + 3) * plan.rhs_n_stride],
-                    ];
-                    for (acc_row, a) in acc.iter_mut().zip(av) {
-                        for (cell, b) in acc_row.iter_mut().zip(bv) {
-                            *cell += a * b;
-                        }
-                    }
-                }
-                for (ii, acc_row) in acc.iter().enumerate() {
-                    let start = (i + ii) * n + j;
-                    rows[start..start + TILE].copy_from_slice(acc_row);
-                }
-                j += TILE;
-            }
-            while j < n {
-                for ii in 0..TILE {
-                    let mut acc = 0.0;
-                    for p in 0..k {
-                        acc += lhs
-                            [lhs_base + (row + ii) * plan.lhs_m_stride + p * plan.lhs_k_stride]
-                            * rhs[rhs_base + p * plan.rhs_k_stride + j * plan.rhs_n_stride];
-                    }
-                    rows[(i + ii) * n + j] = acc;
-                }
-                j += 1;
-            }
-            i += TILE;
-        }
-        while i < count {
-            let lhs_row = lhs_base + (first + i) * plan.lhs_m_stride;
-            for j in 0..n {
-                let mut acc = 0.0;
-                for p in 0..k {
-                    acc += lhs[lhs_row + p * plan.lhs_k_stride]
-                        * rhs[rhs_base + p * plan.rhs_k_stride + j * plan.rhs_n_stride];
-                }
-                rows[i * n + j] = acc;
-            }
-            i += 1;
-        }
-    });
+        (
+            Mat::new(&lhs[lhs_base..], plan.lhs_m_stride, plan.lhs_k_stride),
+            Mat::new(&rhs[rhs_base..], plan.rhs_k_stride, plan.rhs_n_stride),
+        )
+    };
+    gemm(
+        Dims { m, k, n },
+        operands,
+        Write::Replace,
+        Threads::Pool,
+        Out {
+            data: &mut out,
+            rs: n,
+            count,
+        },
+    );
     out
 }
 
 /// Generic batched matmul accumulating each inner product in `E::Acc` and
-/// casting once at output. `lhs`/`rhs` are the whole backing buffers. See the
-/// module docs for why the loop order is chosen from the `rhs` strides.
+/// casting once at output. `lhs`/`rhs` are the whole backing buffers.
+///
+/// The loop order follows the `rhs` strides, so the innermost step never jumps
+/// a whole `rhs` row: output rows accumulate against consecutive `rhs` rows
+/// when those are contiguous, and otherwise [`COL_BLOCK`] dot products advance
+/// together. Both add an element's `k` terms in ascending order, so both give
+/// the same bits.
 fn matmul_generic<E>(lhs: &[E], rhs: &[E], plan: &Plan) -> Vec<E>
 where
     E: Element,
@@ -370,9 +219,7 @@ where
     }
     let zero = E::from_acc(<E::Acc as NumAcc>::ZERO);
     let mut out = vec![zero; batch_count * m * n];
-    // One output row at a time either way, so the run driver preserves no
-    // blocking here and asks only that a run not split a row.
-    for_each_row_run_generic(&mut out, plan, 1, |rows, batch, first| {
+    for_each_row_run(&mut out, plan, |rows, batch, first| {
         let (lhs_base, rhs_base) = batch_bases(plan, batch);
         let count = rows.len() / n;
         if plan.rhs_n_stride == 1 {
@@ -467,19 +314,10 @@ pub(crate) fn matmul(lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
     let plan = plan(lhs.layout(), rhs.layout())?;
     let lhs_cpu = cpu_storage(lhs);
     let rhs_cpu = cpu_storage(rhs);
-    // F32 is the one dtype with dedicated stride-specialized kernels, so it is
-    // taken before the dispatch rather than inside it: which of the three runs
-    // is a property of the plan, not of the element type.
-    if lhs.dtype() == DType::F32 {
-        let (a, b) = (f32::slice(lhs_cpu), f32::slice(rhs_cpu));
-        let out = if plan.rhs_n_stride == 1 {
-            matmul_f32_row_major_rhs(a, b, &plan)
-        } else if plan.lhs_k_stride == 1 && plan.rhs_k_stride == 1 {
-            matmul_f32_transposed_rhs(a, b, &plan)
-        } else {
-            matmul_generic(a, b, &plan)
-        };
-        return Ok(f32::storage(out));
+    if let Some(out) = dispatch_real!(lhs.dtype(), E => {
+        E::storage(matmul_real(E::slice(lhs_cpu), E::slice(rhs_cpu), &plan))
+    }) {
+        return Ok(out);
     }
     dispatch_numeric!(lhs.dtype(), "matmul", lhs.device(), E => {
         Ok(E::storage(matmul_generic(E::slice(lhs_cpu), E::slice(rhs_cpu), &plan)))

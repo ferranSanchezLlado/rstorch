@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::backend::View;
+use crate::dtype::DType;
 use crate::layout::Layout;
 use crate::shape::Shape;
 use crate::storage::CpuStorage;
@@ -294,6 +295,69 @@ fn matmul_matches_naive_reference_random() {
         }
         for (g, e) in got.iter().zip(expected.iter()) {
             assert!((g - e).abs() < 1e-3, "matmul mismatch {g} vs {e}");
+        }
+    }
+}
+
+/// F32 and F64 take [`gemm`]; the generic kernel, which the other dtypes run,
+/// is the reference. Batched, broadcast and transposed operands, within the
+/// `k · eps · Σ|a·b|` either summation order is allowed.
+#[test]
+fn matmul_agrees_with_the_generic_kernel() {
+    let mut rng = Prng(0x0BAD_CAFE_1234_5678);
+    let (m, k, n) = (13, 40, 21);
+    for (lhs_batch, rhs_batch) in [
+        (vec![], vec![]),
+        (vec![3], vec![3]),
+        (vec![], vec![2]),
+        (vec![2, 1], vec![3]),
+    ] {
+        for transpose_rhs in [false, true] {
+            let tail = if transpose_rhs { [n, k] } else { [k, n] };
+            let la = Layout::contiguous([&lhs_batch[..], &[m, k]].concat()).unwrap();
+            let mut lb = Layout::contiguous([&rhs_batch[..], &tail].concat()).unwrap();
+            if transpose_rhs {
+                lb = lb.transpose(lb.rank() - 2, lb.rank() - 1).unwrap();
+            }
+            let a: Vec<f32> = (0..la.shape().num_elements()).map(|_| rng.f()).collect();
+            let b: Vec<f32> = (0..lb.shape().num_elements()).map(|_| rng.f()).collect();
+            let plan = plan(&la, &lb).unwrap();
+            let expected = matmul_generic(&a, &b, &plan);
+            // Inputs are below 2 in magnitude, so `Σ|a·b| <= 4k`.
+            let bound = (2 * k * 4 * k) as f64;
+
+            let (wide_a, wide_b) = (
+                a.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+                b.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+            );
+            let wide_expected = matmul_generic(&wide_a, &wide_b, &plan);
+
+            let got = as_f32(
+                &matmul(
+                    View::new(&f32_storage(a), &la),
+                    View::new(&f32_storage(b), &lb),
+                )
+                .unwrap(),
+            );
+            assert_eq!(got.len(), expected.len());
+            for (g, e) in got.iter().zip(&expected) {
+                let error = f64::from((g - e).abs());
+                assert!(error <= bound * f64::from(f32::EPSILON), "{g} vs {e}");
+            }
+
+            let f64_storage = |data| Storage::Cpu(CpuStorage::F64(Arc::new(data)));
+            let wide = matmul(
+                View::new(&f64_storage(wide_a), &la),
+                View::new(&f64_storage(wide_b), &lb),
+            )
+            .unwrap();
+            let Storage::Cpu(CpuStorage::F64(wide)) = wide else {
+                panic!("expected f64 storage")
+            };
+            assert_eq!(wide.len(), wide_expected.len());
+            for (g, e) in wide.iter().zip(&wide_expected) {
+                assert!((g - e).abs() <= bound * f64::EPSILON, "{g} vs {e}");
+            }
         }
     }
 }

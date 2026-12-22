@@ -35,6 +35,9 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 
 [dependencies]
 half = "2"
+# The packed f32/f64 kernel under CPU matmul and convolution: pure Rust, SIMD
+# picked at runtime. Its own `threading` feature stays off; `rayon` is ours.
+matrixmultiply = "0.3.10"
 rayon = { version = "1", optional = true }
 rstorch-derive = { version = "=1.0.0", path = "rstorch-derive" }
 safetensors = "0.8"

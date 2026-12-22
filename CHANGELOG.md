@@ -3,6 +3,16 @@
 This project is a rewrite of the 0.x crate. The 0.x releases remain available
 on [crates.io](https://crates.io/crates/rstorch), but they do not share this API.
 
+## Unreleased
+
+### Changed
+
+- CPU `matmul` on F32 and F64 uses a packed, cache-blocked kernel (the new
+  `matrixmultiply` dependency, SIMD picked at runtime), and a separate path for
+  products of up to four rows, such as a cached decode step. Results differ from
+  1.0.0 in the last bits. They are the same for any thread count, with or
+  without `rayon`, on one machine.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added
