@@ -454,14 +454,14 @@ fn sharded(dir: &Dir) -> PathBuf {
 fn a_sharded_set_loads_as_one_file() {
     let dir = Dir::new("shards");
     let index = sharded(&dir);
-    let mut model = model();
+    let mut target = model();
     let strict = LoadOptions::strict();
     let report = WeightImporter::new(&index)
-        .load_into(&mut model, &strict)
+        .load_into(&mut target, &strict)
         .unwrap();
     assert_eq!(report.loaded, ["a", "b", "stat"]);
-    assert_eq!(values(&model, "a"), A);
-    assert_eq!(values(&model, "stat"), [9.0]);
+    assert_eq!(values(&target, "a"), A);
+    assert_eq!(values(&target, "stat"), [9.0]);
 
     // 24 bytes in one shard and 12 in the other: each fits, the set does not.
     let limits = Limits::defaults().with_max_total_bytes(30);
@@ -477,12 +477,193 @@ fn a_sharded_set_loads_as_one_file() {
         "record count 3 exceeds limit 2",
     );
 
-    // The same tensor in two shards has no single right value.
+    // Only the index says what the set contains. The shard's own `b` is not
+    // part of it, whether the index puts `b` elsewhere or leaves it out.
+    let stray = [
+        ("a", &tensor(&A, &[2, 3])),
+        ("b", &tensor(&[42.0; 2], &[2])),
+    ];
+    dir.save("1.safetensors", &stray);
+    let mut target = model();
+    WeightImporter::new(&index)
+        .load_into(&mut target, &strict)
+        .unwrap();
+    assert_eq!(values(&target, "b"), [7.0, 8.0]);
+
+    let index = dir.write("a.json", r#"{"weight_map": {"a": "1.safetensors"}}"#);
+    let mut target = model();
+    let report = WeightImporter::new(index)
+        .load_into(&mut target, &strict.allow_missing())
+        .unwrap();
+    assert_eq!(report.loaded, ["a"]);
+    assert_eq!(report.missing, ["b", "stat"]);
+    assert!(report.unexpected.is_empty());
+    assert_eq!(values(&target, "b"), [0.0; 2]);
+}
+
+/// A file with every tensor of `model()`: `a` counts from one, the rest hold
+/// ones.
+fn complete(dir: &Dir) -> PathBuf {
     dir.save(
-        "1.safetensors",
-        &[("a", &tensor(&A, &[2, 3])), ("b", &tensor(&[0.0; 2], &[2]))],
+        "complete.safetensors",
+        &[
+            ("a", &tensor(&A, &[2, 3])),
+            ("b", &tensor(&[1.0; 2], &[2])),
+            ("stat", &tensor(&[1.0], &[1])),
+        ],
+    )
+}
+
+#[test]
+fn leaves_the_file_omits_keep_their_graph() {
+    let dir = Dir::new("partial");
+    let path = dir.save("m.safetensors", &[("a", &tensor(&A, &[2, 3]))]);
+    let mut model = model();
+    model.stat = model.stat.traced().unwrap();
+    WeightImporter::new(path)
+        .load_into(&mut model, &LoadOptions::strict().allow_missing())
+        .unwrap();
+    assert_eq!(values(&model, "a"), A);
+    assert!(model.stat.backward().is_ok());
+}
+
+#[test]
+fn a_map_runs_once_per_tensor_it_sees() {
+    let dir = Dir::new("once");
+    let path = dir.save(
+        "m.safetensors",
+        &[
+            ("fused", &tensor(&A, &[6])),
+            ("one", &tensor(&[1.0], &[1])),
+            ("other", &tensor(&[1.0], &[1])),
+        ],
     );
-    fails(&WeightImporter::new(&index), &strict, "both import as `b`");
+    #[derive(crate::Module)]
+    struct Pieces {
+        x: Tensor,
+        y: Tensor,
+        z: Tensor,
+        one: Tensor,
+        tied: Tensor,
+    }
+    let zeros = |n: usize| tensor(&vec![0.0; n], &[n]);
+    let mut model = Pieces {
+        x: zeros(2),
+        y: zeros(1),
+        z: zeros(3),
+        one: zeros(1),
+        tied: zeros(1),
+    };
+    let seen = std::sync::Mutex::new(Vec::new());
+    WeightImporter::new(path)
+        .map(|name, t| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(name.to_owned());
+            t.add_scalar(seen.len() as f64 * 10.0)
+        })
+        .split(0, |name| {
+            let pieces = [("x", 2), ("y", 1), ("z", 3)];
+            (name == "fused").then(|| pieces.map(|(p, n)| (p.to_owned(), n)).to_vec())
+        })
+        .duplicate("one", "tied")
+        .load_into(&mut model, &LoadOptions::strict().allow_unexpected())
+        .unwrap();
+    // `other` matches nothing in the model, so it is never read or mapped.
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort();
+    assert_eq!(seen, ["fused", "one"]);
+    let get = |t: &Tensor| t.to_vec::<f32>().unwrap();
+    assert_eq!(get(&model.one), get(&model.tied));
+    let joined = [get(&model.x), get(&model.y), get(&model.z)].concat();
+    let offset = joined[0] - A[0];
+    assert_eq!(joined, A.map(|v| v + offset));
+}
+
+#[test]
+fn duplicate_yields_to_a_tensor_the_file_already_has() {
+    let dir = Dir::new("duplicate");
+    let strict = LoadOptions::strict();
+    let a = tensor(&A, &[2, 3]);
+    let (b, stat) = (tensor(&[7.0, 8.0], &[2]), tensor(&[9.0], &[1]));
+    let tied = |path: PathBuf| {
+        WeightImporter::new(path)
+            .duplicate("b", "stat")
+            .map(|name, t| {
+                if name == "stat" {
+                    t.narrow(0, 0, 1)
+                } else {
+                    Ok(t)
+                }
+            })
+    };
+
+    let without = dir.save("without.safetensors", &[("a", &a), ("b", &b)]);
+    let mut target = model();
+    tied(without).load_into(&mut target, &strict).unwrap();
+    assert_eq!(values(&target, "stat"), [7.0]);
+
+    let with = dir.save("with.safetensors", &[("a", &a), ("b", &b), ("stat", &stat)]);
+    let mut target = model();
+    tied(with).load_into(&mut target, &strict).unwrap();
+    assert_eq!(values(&target, "stat"), [9.0]);
+
+    let neither = dir.save("neither.safetensors", &[("a", &a)]);
+    fails(&tied(neither), &strict, "missing `b`, `stat`");
+}
+
+#[test]
+fn colliding_names_fail_even_when_nothing_wants_them() {
+    let dir = Dir::new("collide");
+    let path = dir.save(
+        "m.safetensors",
+        &[
+            ("extra.1", &tensor(&[1.0], &[1])),
+            ("extra.2", &tensor(&[1.0], &[1])),
+        ],
+    );
+    let options = LoadOptions::strict().allow_missing().allow_unexpected();
+    let importer = || WeightImporter::new(&path).rename(|_| "extra".to_owned());
+    fails(&importer(), &options, "both import as `extra`");
+    importer()
+        .ignore(|name| name == "extra")
+        .load_into(&mut model(), &options)
+        .unwrap();
+}
+
+#[test]
+fn a_mismatch_stops_the_load_early() {
+    let dir = Dir::new("early");
+    let path = complete(&dir);
+    let strict = LoadOptions::strict();
+
+    // Reading `a` would fail in the split, so hearing about `stat` instead
+    // shows that headers are checked before any tensor is read.
+    let wide = HostTensor::from_tensor(&tensor(&[1.0], &[1]))
+        .unwrap()
+        .cast_float(DType::F64)
+        .unwrap()
+        .to_tensor(&CPU)
+        .unwrap();
+    let b = tensor(&[1.0; 2], &[2]);
+    let bad = dir.save(
+        "bad.safetensors",
+        &[("a", &tensor(&A, &[2, 3])), ("b", &b), ("stat", &wide)],
+    );
+    let importer =
+        WeightImporter::new(bad).split(0, |name| (name == "a").then(|| vec![("a".to_owned(), 1)]));
+    fails(&importer, &strict, "cannot import tensor `stat`");
+    fails(&importer, &strict, "convert it with `cast_floats`");
+    fails(&importer.cast_floats(), &strict, "cannot import tensor `a`");
+
+    // With a map the shape is only known once a tensor is made, and the first
+    // bad one ends the load.
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let importer = WeightImporter::new(path).map(|_, t| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        t.unsqueeze(0)
+    });
+    fails(&importer, &strict, "shape mismatch: it is [1, ");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]

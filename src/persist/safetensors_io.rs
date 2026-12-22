@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::persist::atomic::write_atomic;
 use crate::persist::host_tensor::{HostTensor, byte_len, from_st_dtype, to_st_dtype};
 use crate::persist::options::Limits;
-use safetensors::tensor::{Metadata, SafeTensors, TensorView};
+use safetensors::tensor::{Metadata, SafeTensors, TensorInfo, TensorView};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -305,9 +305,17 @@ impl TensorFile {
         })
     }
 
-    /// Tensor names in file order, so reading them in turn is sequential.
-    pub(crate) fn names(&self) -> Vec<String> {
-        self.metadata.offset_keys()
+    /// What the header says about each tensor, in file order so that reading
+    /// them in turn is sequential.
+    pub(crate) fn tensors(&self) -> Vec<(String, TensorInfo)> {
+        let mut tensors: Vec<_> = self
+            .metadata
+            .tensors()
+            .into_iter()
+            .map(|(name, info)| (name, info.clone()))
+            .collect();
+        tensors.sort_by(|(a, x), (b, y)| (x.data_offsets, a).cmp(&(y.data_offsets, b)));
+        tensors
     }
 
     /// Bytes of tensor data the file declares.

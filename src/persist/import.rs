@@ -1,12 +1,16 @@
 //! Loading weights another library wrote into a crate [`Module`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
+use safetensors::tensor::TensorInfo;
+
 use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::nn::{Module, ModuleExt};
-use crate::persist::host_tensor::HostTensor;
+use crate::nn::{Module, ModuleExt, StateDict};
+use crate::persist::host_tensor::{HostTensor, from_st_dtype};
 use crate::persist::options::{Limits, LoadOptions, MissingPolicy, UnexpectedPolicy};
 use crate::persist::replace_model_state;
 use crate::persist::safetensors_io::{TensorFile, read_capped, reject_duplicate_json_keys};
@@ -26,12 +30,14 @@ pub struct ImportReport {
     pub unexpected: Vec<String>,
 }
 
-type MapFn<'a> = dyn Fn(&str, Tensor) -> Result<Tensor> + 'a;
-type SplitFn<'a> = dyn Fn(&str) -> Option<Vec<(String, usize)>> + 'a;
+// `Send + Sync`, like every closure the crate stores, so that an importer can
+// move to a loading thread.
+type MapFn<'a> = dyn Fn(&str, Tensor) -> Result<Tensor> + Send + Sync + 'a;
+type SplitFn<'a> = dyn Fn(&str) -> Option<Vec<(String, usize)>> + Send + Sync + 'a;
 
 enum Rule<'a> {
-    Rename(Box<dyn Fn(&str) -> String + 'a>),
-    Ignore(Box<dyn Fn(&str) -> bool + 'a>),
+    Rename(Box<dyn Fn(&str) -> String + Send + Sync + 'a>),
+    Ignore(Box<dyn Fn(&str) -> bool + Send + Sync + 'a>),
     Duplicate {
         from: String,
         to: String,
@@ -48,7 +54,9 @@ enum Rule<'a> {
 ///
 /// The importer holds a path and an ordered list of rules that turn the file's
 /// tensors into the model's. Rules run in the order they were added, and each
-/// one sees names as the rules before it left them. Nothing is read until
+/// one sees names as the rules before it left them. Two tensors that end up
+/// with the same name are an error even if the model has no such path; use
+/// [`ignore`](WeightImporter::ignore) to drop one. Nothing is read until
 /// [`load_into`](WeightImporter::load_into).
 ///
 /// Use [`load_checkpoint`](crate::persist::load_checkpoint) for files this
@@ -58,11 +66,14 @@ enum Rule<'a> {
 ///
 /// The path is a `.safetensors` file, or the `.safetensors.index.json` of a
 /// sharded set, recognized by its `.json` extension. Shards must sit next to
-/// their index.
+/// their index. The index decides what the set contains: a tensor that is in a
+/// shard but not in the index is skipped and not reported.
 ///
 /// Only headers are read up front, and tensor data is then read one tensor at
 /// a time. A tensor that is ignored or matches no model path is never decoded,
-/// so it may have a dtype this crate does not support.
+/// so it may have a dtype this crate has no [`DType`] for, such as `U8` or
+/// `I32`. The dtype must still be one that the `safetensors` library knows,
+/// because a header with any other does not parse.
 ///
 /// # Layouts
 ///
@@ -109,6 +120,11 @@ pub struct WeightImporter<'a> {
     cast_floats: bool,
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<WeightImporter<'static>>();
+};
+
 impl std::fmt::Debug for WeightImporter<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WeightImporter")
@@ -137,7 +153,7 @@ impl<'a> WeightImporter<'a> {
 
     /// Rename every tensor to `rename(name)`. Return the name unchanged to
     /// leave a tensor alone.
-    pub fn rename(self, rename: impl Fn(&str) -> String + 'a) -> Self {
+    pub fn rename(self, rename: impl Fn(&str) -> String + Send + Sync + 'a) -> Self {
         self.rule(Rule::Rename(Box::new(rename)))
     }
 
@@ -149,14 +165,18 @@ impl<'a> WeightImporter<'a> {
 
     /// Drop every tensor whose name matches, without decoding it or reporting
     /// it as unexpected.
-    pub fn ignore(self, matches: impl Fn(&str) -> bool + 'a) -> Self {
+    pub fn ignore(self, matches: impl Fn(&str) -> bool + Send + Sync + 'a) -> Self {
         self.rule(Rule::Ignore(Box::new(matches)))
     }
 
     /// Load the tensor named `from` under the name `to` as well, for a weight
     /// that the file stores once because it is tied but the model holds twice.
-    ///
     /// The two model parameters are independent afterwards.
+    ///
+    /// If a tensor named `to` already exists at this point in the rule order,
+    /// it wins and this rule does nothing, so one set of rules serves files
+    /// with and without the second copy. The rule also does nothing if there is
+    /// no `from`; `to` is then reported as missing like any other path.
     pub fn duplicate(self, from: impl Into<String>, to: impl Into<String>) -> Self {
         self.rule(Rule::Duplicate {
             from: from.into(),
@@ -168,16 +188,17 @@ impl<'a> WeightImporter<'a> {
     /// unchanged to leave it alone.
     ///
     /// Tensors arrive on the CPU in the file's dtype and are moved to the
-    /// model's device afterwards. The function runs once per loaded tensor, or
-    /// once per piece when a later [`split`](WeightImporter::split) or
-    /// [`duplicate`](WeightImporter::duplicate) produces several.
-    pub fn map(self, map: impl Fn(&str, Tensor) -> Result<Tensor> + 'a) -> Self {
+    /// model's device afterwards. The function runs once for each tensor that
+    /// exists at this point in the rule order, however many model paths later
+    /// rules make from it, and not at all for a tensor nothing in the model
+    /// needs. The order of the calls is unspecified.
+    pub fn map(self, map: impl Fn(&str, Tensor) -> Result<Tensor> + Send + Sync + 'a) -> Self {
         self.rule(Rule::Map(Box::new(map)))
     }
 
     /// Swap the two axes of every tensor whose name matches. A matching tensor
     /// that is not rank 2 is an error.
-    pub fn transpose(self, matches: impl Fn(&str) -> bool + 'a) -> Self {
+    pub fn transpose(self, matches: impl Fn(&str) -> bool + Send + Sync + 'a) -> Self {
         self.map(move |name, tensor| {
             if !matches(name) {
                 return Ok(tensor);
@@ -201,7 +222,7 @@ impl<'a> WeightImporter<'a> {
     pub fn split(
         self,
         axis: isize,
-        pieces: impl Fn(&str) -> Option<Vec<(String, usize)>> + 'a,
+        pieces: impl Fn(&str) -> Option<Vec<(String, usize)>> + Send + Sync + 'a,
     ) -> Self {
         self.rule(Rule::Split {
             axis,
@@ -223,7 +244,11 @@ impl<'a> WeightImporter<'a> {
     /// Read the file, apply the rules, and load the result into `model`.
     ///
     /// Names are resolved for the whole file or shard set first, so a missing
-    /// or unexpected tensor is reported before any tensor data is read.
+    /// or unexpected tensor is reported before any tensor data is read, and so
+    /// is a shape or dtype that does not match the model. Tensors made by
+    /// [`map`](WeightImporter::map), [`transpose`](WeightImporter::transpose)
+    /// or [`split`](WeightImporter::split) are checked as each one is made.
+    ///
     /// `options.limits` bounds each file, and its record and total-byte limits
     /// also bound a sharded set as a whole.
     ///
@@ -243,93 +268,86 @@ impl<'a> WeightImporter<'a> {
         options: &LoadOptions,
     ) -> Result<ImportReport> {
         let current = model.state_dict()?;
-        let (plan, report) = self.plan(&current.paths().collect(), options)?;
+        let (plan, report) = self.plan(&current, options)?;
 
-        let mut tensors = BTreeMap::new();
-        for (path, routes) in plan {
-            let mut file =
-                TensorFile::open(&path, &options.limits).map_err(|e| at_path(&path, e))?;
-            for (source, outputs) in routes {
-                let mut run = || -> Result<()> {
-                    let host = file.read(&source)?;
-                    for output in &outputs {
-                        let mut value = output.apply(&host)?;
-                        if self.cast_floats {
-                            value = value.cast_float(current[output.name.as_str()].dtype())?;
-                        }
-                        tensors.insert(output.name.clone(), value);
-                    }
-                    Ok(())
-                };
-                run().map_err(|e| {
-                    Error::persistence_with(format!("cannot import tensor `{source}`"), e)
-                })?;
+        let mut loader = Loader {
+            nodes: &plan.nodes,
+            current: &current,
+            cast_floats: self.cast_floats,
+            tensors: BTreeMap::new(),
+        };
+        // Everything the headers can rule out, before any data is read.
+        for (id, source) in plan.sources.iter().enumerate() {
+            if plan.nodes[id].is_needed() {
+                loader
+                    .check_header(id, source)
+                    .map_err(|e| source.blame(e))?;
             }
         }
+        for (path, ids) in &plan.files {
+            let mut needed = ids
+                .clone()
+                .filter(|&id| plan.nodes[id].is_needed())
+                .peekable();
+            if needed.peek().is_none() {
+                continue;
+            }
+            let mut file = TensorFile::open(path, &options.limits).map_err(|e| at_path(path, e))?;
+            for id in needed {
+                let source = &plan.sources[id];
+                file.read(&source.name)
+                    .and_then(|host| loader.load(id, &host))
+                    .map_err(|e| source.blame(e))?;
+            }
+        }
+        let tensors = loader.tensors;
         replace_model_state(model, &current, tensors, options)?;
         Ok(report)
     }
 
-    /// Decide from names alone which tensors to read from which file and what
+    /// Run the rules over names alone to decide which tensors to read and what
     /// to do to them, enforcing the path policies.
-    fn plan(
-        &self,
-        expected: &BTreeSet<&str>,
-        options: &LoadOptions,
-    ) -> Result<(Plan<'_>, ImportReport)> {
-        let limits = &options.limits;
-        let mut plan = Vec::new();
-        let mut sources = BTreeMap::<String, String>::new();
-        let (mut records, mut bytes) = (0u64, 0u64);
-
-        for (path, listed) in self.files(limits)? {
-            let file = TensorFile::open(&path, limits).map_err(|e| at_path(&path, e))?;
-            let names = file.names();
-            let present: BTreeSet<&str> = names.iter().map(String::as_str).collect();
-            if let Some(absent) = listed.iter().find(|name| !present.contains(name.as_str())) {
-                return Err(Error::persistence(format!(
-                    "the index places tensor `{absent}` in {}, which does not contain it",
-                    path.display()
-                )));
-            }
-            records += names.len() as u64;
-            Limits::check("record count", records, limits.max_records)?;
-            bytes = bytes.saturating_add(file.data_len());
-            Limits::check("total bytes", bytes, limits.max_total_bytes)?;
-
-            let mut routes = Vec::new();
-            for source in names {
-                let mut outputs = self.route(&source)?;
-                for output in &outputs {
-                    if let Some(other) = sources.insert(output.name.clone(), source.clone()) {
-                        return Err(Error::persistence(format!(
-                            "tensors `{other}` and `{source}` both import as `{}`",
-                            output.name
-                        )));
-                    }
-                }
-                outputs.retain(|output| expected.contains(output.name.as_str()));
-                if !outputs.is_empty() {
-                    routes.push((source, outputs));
-                }
-            }
-            if !routes.is_empty() {
-                plan.push((path, routes));
-            }
+    fn plan(&self, current: &StateDict, options: &LoadOptions) -> Result<(Plan<'_>, ImportReport)> {
+        let (files, sources) = self.sources(&options.limits)?;
+        let mut nodes: Vec<Node<'_>> = sources
+            .iter()
+            .map(|_| Node::new(None, Step::Source))
+            .collect();
+        let mut live: Vec<(String, usize)> = sources
+            .iter()
+            .enumerate()
+            .map(|(id, source)| (source.name.clone(), id))
+            .collect();
+        for rule in &self.rules {
+            live = rule.apply(live, &mut nodes)?;
         }
 
-        let (loaded, unexpected): (Vec<_>, Vec<_>) = sources
-            .into_keys()
-            .partition(|name| expected.contains(name.as_str()));
-        let missing: Vec<String> = expected
-            .iter()
-            .filter(|path| {
-                loaded
-                    .binary_search_by(|name| name.as_str().cmp(path))
-                    .is_err()
-            })
-            .map(|path| (*path).to_owned())
+        let mut by_name = BTreeMap::<String, usize>::new();
+        for (name, id) in live {
+            if let Some(&other) = by_name.get(&name) {
+                return Err(Error::persistence(format!(
+                    "tensors `{}` and `{}` both import as `{name}`",
+                    sources[root(&nodes, other)].name,
+                    sources[root(&nodes, id)].name,
+                )));
+            }
+            by_name.insert(name, id);
+        }
+
+        let missing: Vec<String> = current
+            .paths()
+            .filter(|path| !by_name.contains_key(*path))
+            .map(str::to_owned)
             .collect();
+        let (mut loaded, mut unexpected) = (Vec::new(), Vec::new());
+        for (name, id) in by_name {
+            if current.contains_key(&name) {
+                need(&mut nodes, id, &name);
+                loaded.push(name);
+            } else {
+                unexpected.push(name);
+            }
+        }
 
         // Both lists go in one message: a wrong rename shows up as a missing
         // path and an unexpected one, and seeing the pair is what explains it.
@@ -354,7 +372,11 @@ impl<'a> WeightImporter<'a> {
             )));
         }
         Ok((
-            plan,
+            Plan {
+                files,
+                sources,
+                nodes,
+            },
             ImportReport {
                 loaded,
                 missing,
@@ -363,98 +385,89 @@ impl<'a> WeightImporter<'a> {
         ))
     }
 
-    /// The files to read, each with the tensors the index says it holds.
-    fn files(&self, limits: &Limits) -> Result<BTreeMap<PathBuf, Vec<String>>> {
+    /// Read every header: the tensors to import, and which file holds which.
+    fn sources(&self, limits: &Limits) -> Result<(Files, Vec<Source>)> {
+        let mut files = Vec::new();
+        let mut sources = Vec::new();
+        let (mut records, mut bytes) = (0u64, 0u64);
+        for (path, listed) in self.files(limits)? {
+            let file = TensorFile::open(&path, limits).map_err(|e| at_path(&path, e))?;
+            let mut present = file.tensors();
+            records += present.len() as u64;
+            Limits::check("record count", records, limits.max_records)?;
+            bytes = bytes.saturating_add(file.data_len());
+            Limits::check("total bytes", bytes, limits.max_total_bytes)?;
+
+            if let Some(mut listed) = listed {
+                present.retain(|(name, _)| listed.remove(name));
+                if let Some(absent) = listed.first() {
+                    return Err(Error::persistence(format!(
+                        "the index places tensor `{absent}` in {}, which does not contain it",
+                        path.display()
+                    )));
+                }
+            }
+            let start = sources.len();
+            sources.extend(
+                present
+                    .into_iter()
+                    .map(|(name, info)| Source { name, info }),
+            );
+            files.push((path, start..sources.len()));
+        }
+        Ok((files, sources))
+    }
+
+    /// The files to open, each with the tensors the index assigns to it.
+    /// Without an index there is one file and everything in it counts.
+    fn files(&self, limits: &Limits) -> Result<Vec<(PathBuf, Option<BTreeSet<String>>)>> {
         if self.path.extension().is_none_or(|ext| ext != "json") {
-            return Ok(BTreeMap::from([(self.path.clone(), Vec::new())]));
+            return Ok(vec![(self.path.clone(), None)]);
         }
         let shards = read_index(&self.path, limits).map_err(|e| at_path(&self.path, e))?;
         let dir = self.path.parent().unwrap_or(Path::new(""));
         Ok(shards
             .into_iter()
-            .map(|(shard, names)| (dir.join(shard), names))
+            .map(|(shard, names)| (dir.join(shard), Some(names)))
             .collect())
     }
+}
 
-    /// Run the rules over one tensor name, recording what must happen to the
-    /// data so that tensors nothing asks for are never read.
-    fn route(&self, source: &str) -> Result<Vec<Output<'_>>> {
-        let mut outputs = vec![Output {
-            name: source.to_owned(),
-            steps: Vec::new(),
-        }];
-        for rule in &self.rules {
-            match rule {
-                Rule::Rename(rename) => {
-                    for output in &mut outputs {
-                        output.name = rename(&output.name);
-                    }
-                }
-                Rule::Ignore(matches) => outputs.retain(|output| !matches(&output.name)),
-                Rule::Duplicate { from, to } => {
-                    if let Some(output) = outputs.iter().find(|output| output.name == *from) {
-                        let steps = output.steps.clone();
-                        outputs.push(Output {
-                            name: to.clone(),
-                            steps,
-                        });
-                    }
-                }
-                Rule::Map(map) => {
-                    for output in &mut outputs {
-                        output.steps.push(Step::Map {
-                            map: map.as_ref(),
-                            name: output.name.clone(),
-                        });
-                    }
-                }
-                Rule::Split { axis, pieces } => {
-                    let mut split = Vec::with_capacity(outputs.len());
-                    for output in outputs {
-                        let Some(pieces) = pieces(&output.name) else {
-                            split.push(output);
-                            continue;
-                        };
-                        if pieces.is_empty() {
-                            return Err(Error::persistence(format!(
-                                "the split rule returned no pieces for tensor `{}`; \
-                                 use `ignore` to drop it",
-                                output.name
-                            )));
-                        }
-                        let sizes: Vec<usize> = pieces.iter().map(|(_, size)| *size).collect();
-                        for (index, (name, _)) in pieces.into_iter().enumerate() {
-                            let mut steps = output.steps.clone();
-                            steps.push(Step::Piece {
-                                axis: *axis,
-                                sizes: sizes.clone(),
-                                index,
-                            });
-                            split.push(Output { name, steps });
-                        }
-                    }
-                    outputs = split;
-                }
-            }
-        }
-        Ok(outputs)
+/// Each file with the range of [`Plan::sources`] it holds.
+type Files = Vec<(PathBuf, Range<usize>)>;
+
+/// Which tensors to read, and the tree of tensors to derive from each.
+struct Plan<'r> {
+    files: Files,
+    sources: Vec<Source>,
+    /// The first `sources.len()` nodes are the sources, in the same order.
+    nodes: Vec<Node<'r>>,
+}
+
+/// A tensor as a file's header describes it.
+struct Source {
+    name: String,
+    info: TensorInfo,
+}
+
+impl Source {
+    fn blame(&self, e: Error) -> Error {
+        Error::persistence_with(format!("cannot import tensor `{}`", self.name), e)
     }
 }
 
-/// The files that hold something the model needs, and what to take from each.
-type Plan<'r> = Vec<(PathBuf, Vec<Route<'r>>)>;
-
-/// One tensor in a file and the model values made from it.
-type Route<'r> = (String, Vec<Output<'r>>);
-
-/// One value derived from a source tensor: its final name and how to get it.
-struct Output<'r> {
-    name: String,
-    steps: Vec<Step<'r>>,
+/// One distinct tensor: a source, or a parent node put through one step.
+struct Node<'r> {
+    parent: Option<usize>,
+    step: Step<'r>,
+    /// Nodes made from this one that lead to a model path.
+    children: Vec<usize>,
+    /// Model paths that take this tensor as it is.
+    outputs: Vec<String>,
 }
 
-#[derive(Clone)]
 enum Step<'r> {
+    Source,
     Map {
         map: &'r MapFn<'r>,
         /// The name at the point in the rule order where the map was added.
@@ -467,26 +480,193 @@ enum Step<'r> {
     },
 }
 
-impl Output<'_> {
-    fn apply(&self, source: &HostTensor) -> Result<HostTensor> {
-        if self.steps.is_empty() {
-            return Ok(source.clone());
+impl<'r> Node<'r> {
+    fn new(parent: Option<usize>, step: Step<'r>) -> Self {
+        Self {
+            parent,
+            step,
+            children: Vec::new(),
+            outputs: Vec::new(),
         }
-        let mut tensor = source.to_tensor(&Device::Cpu)?;
-        for step in &self.steps {
-            tensor = match step {
-                Step::Map { map, name } => map(name, tensor)?,
+    }
+
+    fn is_needed(&self) -> bool {
+        !(self.children.is_empty() && self.outputs.is_empty())
+    }
+}
+
+/// The source that node `id` derives from.
+fn root(nodes: &[Node<'_>], mut id: usize) -> usize {
+    while let Some(parent) = nodes[id].parent {
+        id = parent;
+    }
+    id
+}
+
+/// Mark node `id` as the value of model path `output`, linking it to its
+/// source so that loading walks only what the model needs.
+fn need(nodes: &mut [Node<'_>], mut id: usize, output: &str) {
+    let mut linked = nodes[id].is_needed();
+    nodes[id].outputs.push(output.to_owned());
+    while !linked && let Some(parent) = nodes[id].parent {
+        linked = nodes[parent].is_needed();
+        nodes[parent].children.push(id);
+        id = parent;
+    }
+}
+
+impl Rule<'_> {
+    /// Apply the rule to the names of all live tensors, adding a node for each
+    /// new tensor it will have to compute.
+    fn apply<'r>(
+        &'r self,
+        mut live: Vec<(String, usize)>,
+        nodes: &mut Vec<Node<'r>>,
+    ) -> Result<Vec<(String, usize)>> {
+        let mut derive = |parent: usize, step| {
+            nodes.push(Node::new(Some(parent), step));
+            nodes.len() - 1
+        };
+        match self {
+            Rule::Rename(rename) => {
+                for (name, _) in &mut live {
+                    *name = rename(name);
+                }
+            }
+            Rule::Ignore(matches) => live.retain(|(name, _)| !matches(name)),
+            Rule::Duplicate { from, to } => {
+                if !live.iter().any(|(name, _)| name == to)
+                    && let Some(&(_, id)) = live.iter().find(|(name, _)| name == from)
+                {
+                    live.push((to.clone(), id));
+                }
+            }
+            Rule::Map(map) => {
+                for (name, id) in &mut live {
+                    let step = Step::Map {
+                        map: map.as_ref(),
+                        name: name.clone(),
+                    };
+                    *id = derive(*id, step);
+                }
+            }
+            Rule::Split { axis, pieces } => {
+                let mut split = Vec::with_capacity(live.len());
+                for (name, id) in live {
+                    let Some(pieces) = pieces(&name) else {
+                        split.push((name, id));
+                        continue;
+                    };
+                    if pieces.is_empty() {
+                        return Err(Error::persistence(format!(
+                            "the split rule returned no pieces for tensor `{name}`; \
+                             use `ignore` to drop it"
+                        )));
+                    }
+                    let sizes: Vec<usize> = pieces.iter().map(|(_, size)| *size).collect();
+                    for (index, (name, _)) in pieces.into_iter().enumerate() {
+                        let step = Step::Piece {
+                            axis: *axis,
+                            sizes: sizes.clone(),
+                            index,
+                        };
+                        split.push((name, derive(id, step)));
+                    }
+                }
+                live = split;
+            }
+        }
+        Ok(live)
+    }
+}
+
+/// Turns source tensors into the values of model paths.
+struct Loader<'p, 'r> {
+    nodes: &'p [Node<'r>],
+    current: &'p StateDict,
+    cast_floats: bool,
+    tensors: BTreeMap<String, HostTensor>,
+}
+
+impl Loader<'_, '_> {
+    /// Check a source against the model paths that take it unchanged.
+    fn check_header(&self, id: usize, source: &Source) -> Result<()> {
+        let dtype = from_st_dtype(source.info.dtype)?;
+        for output in &self.nodes[id].outputs {
+            self.check(output, dtype, &source.info.shape)?;
+        }
+        Ok(())
+    }
+
+    fn check(&self, output: &str, dtype: DType, dims: &[usize]) -> Result<()> {
+        let target = &self.current[output];
+        let expected = target.dtype();
+        let floats = dtype.is_float() && expected.is_float();
+        if dtype != expected && !(self.cast_floats && floats) {
+            let hint = if floats {
+                "; convert it with `cast_floats`"
+            } else {
+                ""
+            };
+            return Err(Error::persistence(format!(
+                "dtype mismatch: it is {dtype}, but `{output}` in the model is {expected}{hint}"
+            )));
+        }
+        if dims != target.dims() {
+            return Err(Error::persistence(format!(
+                "shape mismatch: it is {dims:?}, but `{output}` in the model is {:?}",
+                target.dims()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Store every value made from source `id`, whose data is `host`.
+    fn load(&mut self, id: usize, host: &HostTensor) -> Result<()> {
+        let nodes = self.nodes;
+        self.store(id, host)?;
+        if !nodes[id].children.is_empty() {
+            let tensor = host.to_tensor(&Device::Cpu)?;
+            self.derive_children(id, &tensor)?;
+        }
+        Ok(())
+    }
+
+    fn derive_children(&mut self, id: usize, tensor: &Tensor) -> Result<()> {
+        let nodes = self.nodes;
+        for &child in &nodes[id].children {
+            let node = &nodes[child];
+            let tensor = match &node.step {
+                Step::Source => tensor.clone(),
+                Step::Map { map, name } => map(name, tensor.clone())?,
                 Step::Piece { axis, sizes, index } => {
                     tensor.split(sizes, *axis)?.swap_remove(*index)
                 }
             };
+            if !node.outputs.is_empty() {
+                self.store(child, &HostTensor::from_tensor(&tensor)?)?;
+            }
+            self.derive_children(child, &tensor)?;
         }
-        HostTensor::from_tensor(&tensor)
+        Ok(())
+    }
+
+    fn store(&mut self, id: usize, value: &HostTensor) -> Result<()> {
+        let nodes = self.nodes;
+        for output in &nodes[id].outputs {
+            self.check(output, value.dtype(), value.dims())?;
+            let mut value = value.clone();
+            if self.cast_floats {
+                value = value.cast_float(self.current[output.as_str()].dtype())?;
+            }
+            self.tensors.insert(output.clone(), value);
+        }
+        Ok(())
     }
 }
 
 /// Parse a shard index into the tensors listed for each shard file.
-fn read_index(path: &Path, limits: &Limits) -> Result<BTreeMap<String, Vec<String>>> {
+fn read_index(path: &Path, limits: &Limits) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let json = read_capped(path, limits.max_metadata_bytes)?;
     reject_duplicate_json_keys(&json)?;
     let mut index: serde_json::Value =
@@ -500,7 +680,7 @@ fn read_index(path: &Path, limits: &Limits) -> Result<BTreeMap<String, Vec<Strin
     })?;
     Limits::check("record count", weight_map.len() as u64, limits.max_records)?;
 
-    let mut shards = BTreeMap::<String, Vec<String>>::new();
+    let mut shards = BTreeMap::<String, BTreeSet<String>>::new();
     for (name, shard) in weight_map {
         // The index is untrusted, so it may only name its own siblings. `\`
         // and `:` are path syntax on Windows only, but a portable file name
@@ -515,7 +695,7 @@ fn read_index(path: &Path, limits: &Limits) -> Result<BTreeMap<String, Vec<Strin
                 "shard {shard:?} is not a plain file name"
             )));
         }
-        shards.entry(shard).or_default().push(name);
+        shards.entry(shard).or_default().insert(name);
     }
     Ok(shards)
 }
@@ -529,8 +709,8 @@ fn at_path(path: &Path, e: Error) -> Error {
     }
 }
 
-/// The first few names and the count of the rest, so that pointing an importer at the
-/// wrong model does not print thousands of them.
+/// The first few names and the count of the rest, so that pointing an importer
+/// at the wrong model does not print thousands of them.
 fn summarize(names: &[String]) -> String {
     const SHOWN: usize = 8;
     let mut text = names
