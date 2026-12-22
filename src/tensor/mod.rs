@@ -401,8 +401,11 @@ impl Tensor {
         device: &Device,
         rng: &mut Rng,
     ) -> Result<Tensor> {
+        // Narrowing rounds, and would take the topmost draws up to 1.0. The
+        // cap touches no other draw: anything else above it rounds down to it.
+        let cap = below_one(dtype);
         Tensor::sampled("rand", shape, dtype, device, rng, |r| {
-            truncate_unit(r.uniform(0.0, 1.0), dtype)
+            r.uniform(0.0, 1.0).min(cap)
         })
     }
 
@@ -892,19 +895,16 @@ impl Tensor {
     }
 }
 
-/// Drop the bits of `unit`, a draw from `[0, 1)`, that the float `dtype` has no
-/// room for. Leaving them to the narrowing conversion would round the topmost
-/// draws up to `1.0`, about one in 512 for `BF16`.
-fn truncate_unit(unit: f64, dtype: DType) -> f64 {
-    // Significant bits, the implicit one included.
+/// The largest value below `1.0` that the float `dtype` holds: `1 − 2⁻ᵖ` for a
+/// `p`-bit significand.
+fn below_one(dtype: DType) -> f64 {
     let bits = match dtype {
         DType::F16 => half::f16::MANTISSA_DIGITS,
         DType::BF16 => half::bf16::MANTISSA_DIGITS,
         DType::F32 => f32::MANTISSA_DIGITS,
-        _ => return unit,
+        _ => f64::MANTISSA_DIGITS,
     };
-    let steps = f64::from(1u32 << bits);
-    (unit * steps).floor() / steps
+    1.0 - 1.0 / (1u64 << bits) as f64
 }
 
 // `Tensor` must be `Send + Sync`. This fails to compile if
