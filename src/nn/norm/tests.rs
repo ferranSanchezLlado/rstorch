@@ -1066,18 +1066,17 @@ fn a_device_move_carries_the_running_statistics() {
 fn a_dtype_conversion_visits_the_running_statistics() {
     // The buffers are float leaves, so `nn::to_dtype` converts them along
     // with the parameters and the eval branch still finds its statistics.
-    // Only the identity float lane is exercisable today — the CPU backend's
-    // F32↔F64 cast is deferred (`backend::cpu::host::cast`) — so this pins
-    // that the buffers are *visited* as float leaves, not that a widening
-    // conversion is numerically faithful.
     let mut bn = BatchNorm2d::new(2, &CPU).unwrap();
     bn.forward(&bn_input(), Mode::TRAIN).unwrap();
     let want = v(&bn.forward(&bn_input(), Mode::EVAL).unwrap());
 
-    bn.to_dtype(DType::F32).unwrap();
-    assert_eq!(bn.running_mean().dtype(), DType::F32);
-    close(bn.running_mean(), &[0.6, 0.4], 1e-6);
-    assert_eq!(v(&bn.forward(&bn_input(), Mode::EVAL).unwrap()), want);
+    bn.to_dtype(DType::F64).unwrap();
+    assert_eq!(bn.running_mean().dtype(), DType::F64);
+    let narrow = |x: &Tensor| x.to_dtype(DType::F32).unwrap();
+    close(&narrow(bn.running_mean()), &[0.6, 0.4], 1e-6);
+    let x = bn_input().to_dtype(DType::F64).unwrap();
+    let got = bn.forward(&x, Mode::EVAL).unwrap();
+    close(&narrow(&got), &want, 1e-6);
 }
 
 // -- gradients: finite differences against the shared harness ---------

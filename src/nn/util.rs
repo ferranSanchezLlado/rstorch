@@ -268,8 +268,18 @@ fn load_entries<M: Module + ?Sized>(
 /// (`op: "to_device"`) if the module's two walks disagree.
 pub(crate) fn to_device<M: Module + ?Sized>(module: &mut M, device: &Device) -> Result<()> {
     const OP: &str = "to_device";
-    let values = mapped(OP, module, |t| t.to_device(device))?;
-    commit(OP, module, &values, &BTreeSet::new())
+    convert(OP, module, |t| t.to_device(device))
+}
+
+/// Replace every leaf of `module` with `f` of it, all or nothing: every value
+/// is converted before any is committed.
+fn convert<M: Module + ?Sized>(
+    op: &'static str,
+    module: &mut M,
+    f: impl FnMut(&Tensor) -> Result<Tensor>,
+) -> Result<()> {
+    let values = mapped(op, module, f)?;
+    commit(op, module, &values, &BTreeSet::new())
 }
 
 /// Cast every **floating-point** parameter and buffer of `module` to `dtype`
@@ -304,14 +314,13 @@ pub(crate) fn to_dtype<M: Module + ?Sized>(module: &mut M, dtype: DType) -> Resu
             ),
         ));
     }
-    let values = mapped(OP, module, |t| {
+    convert(OP, module, |t| {
         if t.dtype().is_float() {
             t.to_dtype(dtype)
         } else {
             Ok(t.clone())
         }
-    })?;
-    commit(OP, module, &values, &BTreeSet::new())
+    })
 }
 
 /// The discoverable, method-call spelling of this module's five model-level
@@ -1283,6 +1292,24 @@ mod tests {
         let mut m = Net::new(1.0);
         let msg = err_msg(to_dtype(&mut m, DType::I64).unwrap_err());
         assert!(msg.contains("must be a float dtype"), "{msg}");
+    }
+
+    #[test]
+    fn a_conversion_that_fails_midway_leaves_the_model_untouched() {
+        let mut m = Net::new(1.0);
+        let mut converted_so_far = 0;
+        let result = convert("to_dtype", &mut m, |leaf| {
+            converted_so_far += 1;
+            if converted_so_far == 3 {
+                return Err(Error::unsupported("to_dtype", leaf.device(), leaf.dtype()));
+            }
+            leaf.to_dtype(DType::F64)
+        });
+        assert!(matches!(result, Err(Error::Unsupported { .. })));
+        for (path, value) in state_dict(&m).unwrap() {
+            assert_eq!(value.dtype(), DType::F32, "at {path}");
+            assert!(values(&value).iter().all(|&x| x == 1.0), "at {path}");
+        }
     }
 
     #[test]
