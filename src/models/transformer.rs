@@ -5,9 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::nn::{
-    Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, scaled_dot_product_attention,
+    Embedding, Forward, LayerNorm, Linear, Mode, ModuleExt, MultiHeadAttention,
+    scaled_dot_product_attention,
 };
 use crate::persist::{Envelope, Limits, LoadOptions};
 use crate::rng::Rng;
@@ -255,6 +257,64 @@ impl TransformerConfig {
             )
         })?;
         Ok(config)
+    }
+
+    /// Check that `envelope` holds every tensor this architecture owns, in the
+    /// shape the config implies, and return the float dtype they all share.
+    ///
+    /// The config is untrusted text, while the tensors have already passed the
+    /// reader's [`Limits`]. Matching each dimension against a tensor that is
+    /// actually present means a model built from this config needs no more
+    /// elements than the file contained. The walk stops at the first absent
+    /// tensor, so `num_layers` cannot drive it past the file's contents either.
+    fn check_tensors(&self, envelope: &Envelope) -> Result<DType> {
+        let (width, hidden) = (self.embed_dim, self.feed_forward_dim);
+        let mut shared = None;
+        let mut check = |path: &str, dims: &[usize]| -> Result<()> {
+            let tensor = envelope.tensor(path).ok_or_else(|| {
+                Error::persistence(format!(
+                    "missing tensor `{path}` (required by the checkpoint's config)"
+                ))
+            })?;
+            if tensor.dims() != dims {
+                return Err(Error::persistence(format!(
+                    "tensor `{path}` shape mismatch: file has {:?}, its config implies {dims:?}",
+                    tensor.dims()
+                )));
+            }
+            let dtype = tensor.dtype();
+            let expected = *shared.get_or_insert(dtype);
+            if !dtype.is_float() || dtype != expected {
+                return Err(Error::persistence(format!(
+                    "tensor `{path}` has dtype {dtype}: model tensors must share one float \
+                     dtype (the first is {expected})"
+                )));
+            }
+            Ok(())
+        };
+
+        check("token_embedding.weight", &[self.vocab_size, width])?;
+        check("position_embedding.weight", &[self.max_seq_len, width])?;
+        for layer in 0..self.num_layers {
+            let mut check =
+                |name: &str, dims: &[usize]| check(&format!("blocks.{layer}.{name}"), dims);
+            for norm in ["norm1", "norm2"] {
+                check(&format!("{norm}.weight"), &[width])?;
+                check(&format!("{norm}.bias"), &[width])?;
+            }
+            for projection in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                check(&format!("attention.{projection}.weight"), &[width, width])?;
+            }
+            check("feed_forward1.weight", &[hidden, width])?;
+            check("feed_forward1.bias", &[hidden])?;
+            check("feed_forward2.weight", &[width, hidden])?;
+            check("feed_forward2.bias", &[width])?;
+        }
+        check("final_norm.weight", &[width])?;
+        check("final_norm.bias", &[width])?;
+        check("output.weight", &[self.vocab_size, width])?;
+        check("output.bias", &[self.vocab_size])?;
+        Ok(shared.expect("at least one tensor was checked"))
     }
 }
 #[derive(rstorch::Module)]
@@ -652,10 +712,17 @@ impl DecoderTransformer {
     /// Load an [`Envelope`] from disk, reconstruct the architecture from its
     /// config section, and load its exact model tensor state on `device`.
     ///
+    /// The model comes back in the float dtype it was saved in. The config is
+    /// checked against the tensors in the file before anything is built, so a
+    /// corrupt or hostile one cannot make construction allocate more elements
+    /// than the file holds.
+    ///
     /// # Errors
     ///
-    /// Invalid/missing config, model state conversion, exact state-dict
-    /// matching, reader-limit, and filesystem errors propagate.
+    /// [`Error::Persistence`] if the config is missing or invalid, disagrees
+    /// with the file's tensors, or those tensors do not share one float dtype.
+    /// Model state conversion, exact state-dict matching, reader-limit, and
+    /// filesystem errors propagate.
     pub fn load_checkpoint(
         path: impl AsRef<Path>,
         device: &Device,
@@ -666,7 +733,13 @@ impl DecoderTransformer {
             .section("config")
             .ok_or_else(|| Error::persistence("checkpoint has no config section"))?;
         let config = TransformerConfig::decode(encoded)?;
+        let dtype = config.check_tensors(&envelope)?;
         let mut model = Self::new(config, device, &mut Rng::seed(0))?;
+        // Layers are always constructed in F32, while strict loading requires
+        // the target's dtype to match the file's.
+        if dtype != DType::F32 {
+            model.to_dtype(dtype)?;
+        }
         let options = LoadOptions::strict().with_limits(*limits);
         crate::persist::load_model_state(&mut model, &envelope, &options)?;
         Ok(model)
@@ -707,7 +780,6 @@ fn checked_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nn::ModuleExt;
 
     const CPU: Device = Device::Cpu;
 
@@ -881,5 +953,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A scratch checkpoint path, removed when the test ends however it ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            Scratch(std::env::temp_dir().join(format!(
+                "rstorch-transformer-{tag}-{}.safetensors",
+                std::process::id()
+            )))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The config section is as untrusted as the tensors: a few digits in it
+    /// must not be able to request memory the file does not back up.
+    #[test]
+    fn a_config_the_tensors_do_not_back_is_rejected_before_construction() {
+        let model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(5)).unwrap();
+        let mut honest = Envelope::new();
+        crate::persist::save_model_state(&model, &mut honest).unwrap();
+
+        const MAX: usize = usize::MAX;
+        let hostile = [
+            ("vocab", config().with_vocab_size(MAX / 8)),
+            ("vocab overflow", config().with_vocab_size(MAX)),
+            ("sequence", config().with_max_seq_len(MAX / 8)),
+            ("layers", config().with_num_layers(MAX)),
+            ("one layer too many", config().with_num_layers(3)),
+            ("feed-forward", config().with_feed_forward_dim(MAX / 8)),
+            ("width", config().with_embed_dim(MAX / 8).with_num_heads(1)),
+            (
+                "everything",
+                TransformerConfig::new(MAX, MAX, MAX, MAX, MAX).with_feed_forward_dim(MAX),
+            ),
+        ];
+        let limits = Limits::default().with_max_total_bytes(1 << 20);
+        let file = Scratch::new("hostile");
+        for (name, config) in hostile {
+            for mut envelope in [honest.clone(), Envelope::new()] {
+                envelope.set_section("config", config.encode()).unwrap();
+                envelope.save(&file.0, &limits).unwrap();
+                let result = DecoderTransformer::load_checkpoint(&file.0, &CPU, &limits);
+                assert!(
+                    matches!(result, Err(Error::Persistence { .. })),
+                    "{name}: {:?}",
+                    result.err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reduced_precision_model_round_trips_in_its_own_dtype() {
+        let file = Scratch::new("dtype");
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(6)).unwrap();
+            model.to_dtype(dtype).unwrap();
+            model.save_checkpoint(&file.0, &Limits::default()).unwrap();
+
+            let restored =
+                DecoderTransformer::load_checkpoint(&file.0, &CPU, &Limits::default()).unwrap();
+            let (mut saved, mut loaded) = (Envelope::new(), Envelope::new());
+            crate::persist::save_model_state(&model, &mut saved).unwrap();
+            crate::persist::save_model_state(&restored, &mut loaded).unwrap();
+            assert_eq!(loaded, saved, "{dtype}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_mixing_float_dtypes_is_rejected() {
+        let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(7)).unwrap();
+        let mut envelope = Envelope::new();
+        crate::persist::save_model_state(&model, &mut envelope).unwrap();
+        model.to_dtype(DType::F16).unwrap();
+        let mut half = Envelope::new();
+        crate::persist::save_model_state(&model, &mut half).unwrap();
+        let path = "output.weight";
+        envelope.insert_tensor(path, half.tensor(path).unwrap().clone());
+        envelope.set_section("config", config().encode()).unwrap();
+
+        let file = Scratch::new("mixed");
+        envelope.save(&file.0, &Limits::default()).unwrap();
+        let error = DecoderTransformer::load_checkpoint(&file.0, &CPU, &Limits::default())
+            .err()
+            .expect("mixed dtypes must not load");
+        assert!(matches!(error, Error::Persistence { .. }), "{error}");
+        assert!(error.to_string().contains(path), "{error}");
     }
 }

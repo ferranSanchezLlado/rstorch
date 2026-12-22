@@ -7,6 +7,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `DecoderTransformer::load_checkpoint` checks the stored configuration against
+  the tensors in the file before it builds the model. A corrupt or hostile
+  configuration is now an `Error::Persistence`; it used to panic or abort the
+  process on an oversized allocation.
+- `DecoderTransformer::load_checkpoint` restores a model saved in `f16` or
+  `bf16` in that dtype instead of rejecting it.
 - The `testing` feature no longer installs a global allocator, so it can be
   enabled in a binary that already has one. Binaries that want allocation
   counts install `testing::CountingAllocator` themselves, and its live-byte
