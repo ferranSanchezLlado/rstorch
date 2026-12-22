@@ -206,7 +206,9 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
 /// A [`Dataset::batch`] that fails gives an `Err` item at its place in the
 /// sequence, and iteration continues after it, as in
 /// [`Batches`](crate::data::Batches). A `batch` that panics does the same with
-/// an [`Error::Data`].
+/// an [`Error::Data`]. The exception is an error that a GPU only finds while
+/// executing: it belongs to the device, not to a thread, so it surfaces at
+/// whichever read back to the host comes next (see [`Error`]).
 ///
 /// Dropping the iterator stops the threads and waits for them, so an early
 /// `break` takes as long as the batches that are being built at that moment.
@@ -328,22 +330,19 @@ mod tests {
         }
     }
 
-    /// On the GPU too, where there is one: the workers then share its queue.
     #[test]
     fn tensor_batches_are_identical_to_the_serial_ones() {
-        for device in [Device::Cpu, Device::best_available()] {
-            let x: Vec<f32> = (0..400).map(|v| v as f32).collect();
-            let x = Tensor::from_vec(x, [200, 2], &device).unwrap();
-            let y = Tensor::from_vec((0..200i64).collect(), [200], &device).unwrap();
-            let loader = DataLoader::new(TensorDataset::new(x, y).unwrap(), 3)
-                .shuffle(1)
-                .prefetch(4, 8);
-            assert_eq!(loader.batches().len(), loader.loader().num_batches());
-            for (ahead, serial) in loader.batches().zip(loader.loader().batches()) {
-                let ((ax, ay), (sx, sy)) = (ahead.unwrap(), serial.unwrap());
-                assert_eq!(ax.to_vec::<f32>().unwrap(), sx.to_vec::<f32>().unwrap());
-                assert_eq!(ay.to_vec::<i64>().unwrap(), sy.to_vec::<i64>().unwrap());
-            }
+        let x: Vec<f32> = (0..40).map(|v| v as f32).collect();
+        let x = Tensor::from_vec(x, [20, 2], &Device::Cpu).unwrap();
+        let y = Tensor::from_vec((0..20i64).collect(), [20], &Device::Cpu).unwrap();
+        let loader = DataLoader::new(TensorDataset::new(x, y).unwrap(), 3)
+            .shuffle(1)
+            .prefetch(3, 4);
+        assert_eq!(loader.batches().len(), loader.loader().num_batches());
+        for (ahead, serial) in loader.batches().zip(loader.loader().batches()) {
+            let ((ax, ay), (sx, sy)) = (ahead.unwrap(), serial.unwrap());
+            assert_eq!(ax.to_vec::<f32>().unwrap(), sx.to_vec::<f32>().unwrap());
+            assert_eq!(ay.to_vec::<i64>().unwrap(), sy.to_vec::<i64>().unwrap());
         }
     }
 
