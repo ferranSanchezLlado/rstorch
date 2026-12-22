@@ -11,6 +11,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   enabled in a binary that already has one. Binaries that want allocation
   counts install `testing::CountingAllocator` themselves, and its live-byte
   count is now exact under concurrent reallocation.
+- Dropping a deferred (`lazy`) chain releases the layout of every node. It used
+  to leak 16 bytes per rank-1 node.
 
 ## [1.0.0] - 2026-09-07
 

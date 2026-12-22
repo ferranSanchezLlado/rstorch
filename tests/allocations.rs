@@ -65,3 +65,28 @@ fn concurrent_reallocations_balance() {
         "live bytes drifted from {before} to {after}"
     );
 }
+
+/// Dropping a deferred chain must release every node, including the ones the
+/// iterative teardown dismantles by hand.
+#[test]
+fn dropped_lazy_chains_leave_no_live_bytes() {
+    let _serial = serial();
+    let _guard = set_fusion(Fusion::On);
+    let x = Tensor::from_vec(vec![1.0f32; 8], [8], &Device::Cpu).unwrap();
+    let build_and_drop = || {
+        let mut chain = x.clone();
+        for _ in 0..2_000 {
+            chain = chain.add_scalar(1.0).unwrap();
+        }
+    };
+    build_and_drop();
+    let before = allocation_stats().live_bytes;
+    for _ in 0..10 {
+        build_and_drop();
+    }
+    let after = allocation_stats().live_bytes;
+    assert!(
+        after.abs_diff(before) < 8_192,
+        "live bytes grew from {before} to {after} over 20000 dropped nodes"
+    );
+}
