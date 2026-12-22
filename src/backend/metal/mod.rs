@@ -849,8 +849,7 @@ fn op_code_binary(op: BinaryOp) -> u32 {
         BinaryOp::Div => 3,
         BinaryOp::Maximum => 4,
         BinaryOp::Minimum => 5,
-        // No Metal shader; every caller declines `Pow` before reaching here.
-        BinaryOp::Pow => unreachable!("guarded by the caller"),
+        BinaryOp::Pow => 6,
     }
 }
 
@@ -865,15 +864,12 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         UnaryOp::Sigmoid => 6,
         UnaryOp::Neg => 7,
         UnaryOp::Abs => 8,
-        // No Metal shader; `unary` declines these before reaching here.
-        UnaryOp::Sign
-        | UnaryOp::Recip
-        | UnaryOp::Floor
-        | UnaryOp::Ceil
-        | UnaryOp::Round
-        | UnaryOp::Erf => {
-            unreachable!("guarded by the caller")
-        }
+        UnaryOp::Sign => 9,
+        UnaryOp::Recip => 10,
+        UnaryOp::Floor => 11,
+        UnaryOp::Ceil => 12,
+        UnaryOp::Round => 13,
+        UnaryOp::Erf => 14,
     }
 }
 
@@ -2038,16 +2034,16 @@ impl BackendOps for MetalBackend {
         // which does not exist, and reports a shader-lookup `Backend` error.
         // Every sibling entry point (`binary_scalar`, `unary`, `matmul`,
         // `conv`, `index_add`, `scatter_add`) already guards the same way.
-        // `Pow` has no Metal shader yet — a loud decline, not a silent CPU
-        // fallback.
-        if lhs.dtype() == DType::Bool || matches!(op, BinaryOp::Pow) {
+        // Integer `Pow` is out of contract on every backend.
+        if lhs.dtype() == DType::Bool || (lhs.dtype() == DType::I64 && matches!(op, BinaryOp::Pow))
+        {
             return Err(unsupported("binary", lhs));
         }
         encode_binary(self, "binary", lhs, rhs, lhs.dtype(), op_code_binary(op))
     }
     fn binary_scalar(&self, op: BinaryOp, x: View<'_>, scalar: f64) -> Result<Storage> {
         supported_dtype("binary_scalar", x.dtype(), x.device())?;
-        if x.dtype() == DType::Bool || matches!(op, BinaryOp::Pow) {
+        if x.dtype() == DType::Bool || (x.dtype() == DType::I64 && matches!(op, BinaryOp::Pow)) {
             return Err(unsupported("binary_scalar", x));
         }
         let context = context(self.ordinal)?;
@@ -2080,12 +2076,6 @@ impl BackendOps for MetalBackend {
         supported_dtype("unary", x.dtype(), x.device())?;
         if x.dtype() == DType::Bool
             || (x.dtype() == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs))
-            // No Metal shader yet for these — a loud decline, not a silent
-            // CPU fallback.
-            || matches!(
-                op,
-                UnaryOp::Sign | UnaryOp::Recip | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round | UnaryOp::Erf
-            )
         {
             return Err(unsupported("unary", x));
         }
@@ -2203,9 +2193,7 @@ impl BackendOps for MetalBackend {
     }
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         supported_dtype("reduce", x.dtype(), x.device())?;
-        // No Metal shader yet for `Prod` — a loud decline, not a silent CPU
-        // fallback.
-        if matches!(x.dtype(), DType::Bool) || matches!(op, ReduceOp::Prod) {
+        if x.dtype() == DType::Bool {
             return Err(unsupported("reduce", x));
         }
         let context = context(self.ordinal)?;
@@ -2229,7 +2217,7 @@ impl BackendOps for MetalBackend {
             ReduceOp::Mean => 1,
             ReduceOp::Max => 2,
             ReduceOp::Min => 3,
-            ReduceOp::Prod => unreachable!("guarded above"),
+            ReduceOp::Prod => 4,
         };
         let resources = [&input.buffer, &output.buffer];
         let set_args = |encoder: &MetalEncoderRef| {
@@ -2576,11 +2564,73 @@ impl BackendOps for MetalBackend {
             src,
         )
     }
-    /// No device sort kernel yet: loud
-    /// [`Error::Unsupported`](crate::Error::Unsupported), never a host
-    /// round-trip behind the caller's back.
-    fn arg_sort(&self, x: View<'_>, _axis: usize, _descending: bool) -> Result<Storage> {
-        Err(unsupported("arg_sort", x))
+    fn arg_sort(&self, x: View<'_>, axis: usize, descending: bool) -> Result<Storage> {
+        #[repr(C)]
+        struct SortParams {
+            offset: u64,
+            stride: u64,
+            len: u32,
+            axis_len: u32,
+            out_stride: u32,
+            rank: u32,
+            axis: u32,
+            width: u32,
+            descending: u32,
+        }
+        supported_dtype("arg_sort", x.dtype(), x.device())?;
+        check_axis("arg_sort", x, axis)?;
+        if x.dtype() == DType::Bool {
+            return Err(unsupported("arg_sort", x));
+        }
+        let context = context(self.ordinal)?;
+        check_context("arg_sort", &context, &[x])?;
+        let input = metal_storage("arg_sort", self.ordinal, x)?;
+        let dims = x.layout().dims();
+        let len = x.layout().num_elements();
+        let output = output_for(&context, DType::I64, len)?;
+        let pipe = pipeline_typed(&context, "arg_sort", x.dtype())?;
+        // A line of one element still needs a pass to write its position.
+        let passes = dims[axis].max(2).next_power_of_two().ilog2();
+        let scratch = output_for(&context, DType::I64, if passes > 1 { len } else { 1 })?;
+        for pass in 0..passes {
+            // Alternate buffers so that the last pass lands in `output`.
+            let (from, to) = if (passes - pass) % 2 == 1 {
+                (&scratch.buffer, &output.buffer)
+            } else {
+                (&output.buffer, &scratch.buffer)
+            };
+            encode(
+                &context,
+                &pipe,
+                len,
+                &[&input.buffer, from, to],
+                |encoder| {
+                    encoder.set_buffer(0, Some(&input.buffer), 0);
+                    encoder.set_buffer(1, Some(from), 0);
+                    encoder.set_buffer(2, Some(to), 0);
+                    set_words(encoder, 3, dims);
+                    set_words(encoder, 4, x.layout().strides());
+                    // `encode` has refused any `len` past `u32::MAX` by now,
+                    // and every other count divides it.
+                    set_bytes(
+                        encoder,
+                        5,
+                        &[SortParams {
+                            offset: x.layout().offset() as u64,
+                            stride: x.layout().strides()[axis] as u64,
+                            len: len as u32,
+                            axis_len: dims[axis] as u32,
+                            out_stride: dims[axis + 1..].iter().product::<usize>() as u32,
+                            rank: dims.len() as u32,
+                            axis: axis as u32,
+                            width: 1 << pass,
+                            descending: u32::from(descending),
+                        }],
+                    );
+                },
+            )?;
+        }
+        Ok(Storage::Metal(output))
     }
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {
         let Some(input) = inputs.first() else {

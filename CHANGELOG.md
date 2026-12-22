@@ -5,14 +5,22 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ## Unreleased
 
+### Added
+
+- `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sort`, and
+  `topk` run on Metal, with the CPU's answers for NaN, signed zeros, rounding
+  ties, and equal keys.
+
 ### Changed
 
 - Metal accumulates `index_select` and `gather` gradients with one atomic add
   per source element instead of scanning every index per output, for every
   dtype and layout. When an index repeats, the last bits of a float sum can now
   differ between runs on Metal, as they already could on CUDA.
-- Metal matmul uses `simdgroup` matrices on Apple silicon, about 3-5x faster
-  than before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product.
+- Metal matmul uses `simdgroup` matrices on Apple silicon, about 3x faster than
+  before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product. With the
+  other changes here, a small transformer's training step is 8-11x faster on an
+  M4 Pro.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 
 ### Fixed

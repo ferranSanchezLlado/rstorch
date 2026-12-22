@@ -482,12 +482,12 @@ pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
     report
 }
 
-/// The ops that exist **only** in the CPU kernel set.
+/// The ops that exist only in the CPU and Metal kernel sets.
 ///
 /// Not a contract and not a capability declaration: a hole, written down.
-/// Metal, WGPU, and CUDA implement none of these and return
+/// WGPU and CUDA implement none of these and return
 /// [`Error::Unsupported`], so every row naming one would otherwise land in
-/// `Report::skipped` and fail all three lane tests, which require that set to
+/// `Report::skipped` and fail those two lane tests, which require that set to
 /// be empty.
 ///
 /// This list *is* the record of that hole — it is the only place the crate
@@ -594,12 +594,7 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     if outside_common_contract {
         return true;
     }
-    // Tier two. Gated on the candidate being an accelerator: the CPU reference
-    // implements every one of these, so the self-check must keep comparing
-    // them for real and would go blind the moment this list covered it too.
-    if !matches!(device, Device::Cpu) && has_no_accelerator_kernel(&case.call) {
-        return true;
-    }
+    // Metal has every kernel, so only its dtype rule applies.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if matches!(device, Device::Metal(_)) {
         return case
@@ -613,6 +608,12 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
                     ..
                 } | Call::Cast(DType::BF16 | DType::F64)
             );
+    }
+    // Tier two. Gated on the candidate being an accelerator: the CPU reference
+    // implements every one of these, so the self-check must keep comparing
+    // them for real and would go blind the moment this list covered it too.
+    if !matches!(device, Device::Cpu) && has_no_accelerator_kernel(&case.call) {
+        return true;
     }
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     if matches!(device, Device::Cuda(_)) {

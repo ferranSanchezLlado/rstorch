@@ -1146,3 +1146,233 @@ fn matmul_padding_does_not_spread_non_finite_values() {
         );
     }
 }
+
+fn host_f64s(tensor: &Tensor) -> Vec<f64> {
+    tensor
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f64::from)
+        .collect()
+}
+
+/// Close enough, NaN for NaN, and the same sign even at zero.
+fn assert_floats_match(label: &str, cpu: &Tensor, metal: &Tensor, tol: f64) {
+    for (at, (c, m)) in host_f64s(cpu).into_iter().zip(host_f64s(metal)).enumerate() {
+        let same = (c.is_nan() && m.is_nan())
+            || (c.is_sign_negative() == m.is_sign_negative()
+                && (c == m || (c - m).abs() <= tol * c.abs()));
+        assert!(same, "{label} element {at}: cpu {c} vs metal {m}");
+    }
+}
+
+/// `powf` is mostly special cases, and MSL's `pow` leaves nearly all of them
+/// undefined: every pairing of the interesting bases and exponents.
+#[test]
+fn pow_matches_cpu_on_every_special_pair() {
+    let Some(_lane) = hardware_lane() else { return };
+    let mut values = vec![f32::NAN, 1e-3, 1e4, 16_777_216.0, -16_777_215.0];
+    for v in [0.0f32, 0.5, 1.0, 2.0, 2.5, 3.0, 7.0, f32::INFINITY] {
+        values.extend([v, -v]);
+    }
+    let n = values.len();
+    for (dtype, tol) in [(DType::F32, 4e-6), (DType::F16, 2e-3)] {
+        let run = |device: &Device| {
+            let v = Tensor::from_vec(values.clone(), [n], device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let base = v.reshape([n, 1]).unwrap().broadcast_to([n, n]).unwrap();
+            let exponent = v.broadcast_to([n, n]).unwrap();
+            let pairs = dispatch::backend(*device)
+                .binary(crate::backend::BinaryOp::Pow, base.view(), exponent.view())
+                .unwrap();
+            let layout = Layout::contiguous([n, n]).unwrap();
+            let wide = dispatch::backend(*device)
+                .cast(View::new(&pairs, &layout), DType::F32)
+                .unwrap();
+            let host = dispatch::backend(*device)
+                .transfer_out(View::new(&wide, &layout))
+                .unwrap();
+            let crate::storage::CpuStorage::F32(host) = host else {
+                panic!("cast to f32 changed dtype")
+            };
+            let mut all = vec![Tensor::from_vec(host.to_vec(), [n * n], &Device::Cpu).unwrap()];
+            for &exponent in &values {
+                all.push(v.pow(f64::from(exponent)).unwrap());
+            }
+            all
+        };
+        for (case, (cpu, metal)) in run(&Device::Cpu).iter().zip(run(&METAL)).enumerate() {
+            assert_floats_match(&format!("{dtype} pow case {case}"), cpu, &metal, tol);
+        }
+    }
+}
+
+/// Rounding ties, signed zeros, and the non-finite values.
+#[test]
+fn rounding_sign_recip_and_erf_match_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    let mut values: Vec<f32> = (-48..=48).map(|i| i as f32 / 8.0).collect();
+    values.extend([
+        -0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e-4,
+        8_388_609.0,
+    ]);
+    type Op = fn(&Tensor) -> crate::Result<Tensor>;
+    let ops: [(&str, Op, f64); 6] = [
+        ("sign", Tensor::sign, 0.0),
+        ("floor", Tensor::floor, 0.0),
+        ("ceil", Tensor::ceil, 0.0),
+        ("round", Tensor::round, 0.0),
+        ("recip", Tensor::recip, 3e-7),
+        ("erf", Tensor::erf, 6e-7),
+    ];
+    for dtype in [DType::F32, DType::F16] {
+        for (label, op, tol) in ops {
+            let run = |device: &Device| {
+                let x = Tensor::from_vec(values.clone(), [values.len()], device).unwrap();
+                op(&x.to_dtype(dtype).unwrap()).unwrap()
+            };
+            let tol = if dtype == DType::F16 && tol > 0.0 {
+                1e-3
+            } else {
+                tol
+            };
+            let label = format!("{dtype} {label}");
+            assert_floats_match(&label, &run(&Device::Cpu), &run(&METAL), tol);
+        }
+    }
+}
+
+/// Both `prod` shaders: the one-thread loop and the parallel one from 64 up.
+#[test]
+fn prod_matches_cpu_on_both_reduction_paths() {
+    let Some(_lane) = hardware_lane() else { return };
+    for (len, dtype) in [
+        (5usize, DType::F32),
+        (300, DType::F32),
+        (300, DType::F16),
+        (300, DType::I64),
+    ] {
+        let run = |device: &Device, poison: Option<f32>| {
+            // Signs and powers of two: exact, whatever order they multiply in.
+            let mut values: Vec<f32> = (0..3 * len)
+                .map(|i| [1.0, -1.0, 2.0, 1.0, 0.5, -1.0, 1.0][i % 7])
+                .map(|v: f32| {
+                    if dtype == DType::I64 {
+                        (v * 2.0).trunc()
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            if let Some(poison) = poison {
+                values[len + len / 2] = poison;
+            }
+            Tensor::from_vec(values, [3, len], device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let mut poisons = vec![None, Some(0.0)];
+        if dtype != DType::I64 {
+            poisons.extend([Some(f32::NAN), Some(f32::INFINITY)]);
+        }
+        for poison in poisons {
+            for axis in [0isize, 1] {
+                let cpu = run(&Device::Cpu, poison).prod(axis).unwrap();
+                let metal = run(&METAL, poison).prod(axis).unwrap();
+                let label = format!("{dtype} prod {len} axis {axis} with {poison:?}");
+                if dtype == DType::I64 {
+                    let metal = metal.to_vec::<i64>().unwrap();
+                    assert_eq!(cpu.to_vec::<i64>().unwrap(), metal, "{label}");
+                } else {
+                    assert_floats_match(&label, &cpu, &metal, 0.0);
+                }
+            }
+        }
+    }
+}
+
+/// A stable sort has exactly one answer, so lengths around every merge width,
+/// heavy ties, NaN, and signed zeros all have to agree with the CPU exactly.
+#[test]
+fn arg_sort_is_the_same_permutation_as_the_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    for dtype in [DType::F32, DType::F16, DType::I64] {
+        for len in [1usize, 2, 3, 5, 8, 9, 63, 64, 65, 1000] {
+            let values: Vec<f32> = (0..6 * len)
+                .map(|i| match (i * 7919) % 23 {
+                    0 if dtype != DType::I64 => f32::NAN,
+                    1 if dtype != DType::I64 => f32::NEG_INFINITY,
+                    2 => -0.0,
+                    v => (v % 9) as f32 - 4.0,
+                })
+                .collect();
+            let run = |device: &Device, dims: [usize; 3], axis: usize, permuted: bool, down| {
+                let mut x = Tensor::from_vec(values.clone(), dims, device)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                if permuted {
+                    x = x.transpose(0, 2).unwrap();
+                }
+                let order = dispatch::backend(*device)
+                    .arg_sort(x.view(), axis, down)
+                    .unwrap();
+                host_i64s(&order, x.dims(), *device)
+            };
+            for down in [false, true] {
+                for (dims, axis, permuted) in [
+                    ([2, 3, len], 2, false),
+                    ([2, len, 3], 1, false),
+                    ([2, 3, len], 0, true),
+                ] {
+                    assert_eq!(
+                        run(&Device::Cpu, dims, axis, permuted, down),
+                        run(&METAL, dims, axis, permuted, down),
+                        "{dtype} {dims:?} axis {axis} permuted {permuted} descending {down}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// What the kernel is for: `sort`, `topk`, and their gradients on the default
+/// macOS device.
+#[test]
+fn sort_and_topk_run_and_differentiate_on_metal() {
+    let Some(_lane) = hardware_lane() else { return };
+    let run = |device: &Device| {
+        let x = small_integers(DType::F32, &[4, 11], device)
+            .traced()
+            .unwrap();
+        let weights = small_integers(DType::F32, &[4, 11], device);
+        let (sorted, _) = x.sort(1, false).unwrap();
+        let (top, picks) = x.topk(3, -1, true).unwrap();
+        let loss = sorted
+            .mul(&weights)
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .add(&top.sum_all().unwrap())
+            .unwrap();
+        let grads = loss.backward().unwrap();
+        (
+            sorted.to_vec::<f32>().unwrap(),
+            top.to_vec::<f32>().unwrap(),
+            picks.to_vec::<i64>().unwrap(),
+            grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
+        )
+    };
+    assert_eq!(run(&Device::Cpu), run(&METAL));
+}
