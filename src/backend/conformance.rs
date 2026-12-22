@@ -540,13 +540,12 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     // from the doc comment above, with its own justifying comment; flattening
     // into one mega or-pattern (as clippy suggests) would erase that mapping.
     #[allow(clippy::unnested_or_patterns)]
-    let outside_common_contract =
-        matches!(
-            (&case.call, input_dtype),
-            // `UnaryOp`'s doc comment: the transcendental unaries are float-only,
-            // and so are the rounding and reciprocal ones — `Neg`/`Abs` are the
-            // whole of the integer unary surface.
-            (
+    let outside_common_contract = matches!(
+        (&case.call, input_dtype),
+        // `UnaryOp`'s doc comment: the transcendental unaries are float-only,
+        // and so are the rounding and reciprocal ones — `Neg`/`Abs` are the
+        // whole of the integer unary surface.
+        (
             Call::Unary(
                 UnaryOp::Relu
                     | UnaryOp::Gelu
@@ -586,11 +585,7 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
         // the optimizer steps decline an integer dtype instead of computing
         // something numerically meaningless.
             | (Call::Fused(..), Some(DType::I64 | DType::Bool))
-        // `BackendOps::cast`'s doc comment: the F64 conversion lanes are
-        // deferred, and declining is required to be loud rather than a silent
-        // reinterpretation.
-            | (Call::Cast(DType::F64), _)
-        ) || matches!((&case.call, input_dtype), (Call::Cast(_), Some(DType::F64)));
+    );
     if outside_common_contract {
         return true;
     }
@@ -2977,8 +2972,6 @@ fn push_f64(cases: &mut Vec<Case>) {
         },
         vec![],
     ));
-    // Both F64 cast directions are the deferred lane: they must decline
-    // loudly, and the row is what proves the decline still happens.
     cases.push(Case::new(
         "cast.f32_to_f64".to_string(),
         Call::Cast(D),
@@ -3146,8 +3139,7 @@ mod tests {
         // - every accumulating or arithmetic entry point on `Bool`, which has
         //   no `NumAcc` and no arithmetic — `arg_sort` included, since it
         //   orders in `Acc`;
-        // - every fused variant on `I64`/`Bool`, which have no `FloatAcc`;
-        // - both `F64` cast lanes, which `BackendOps::cast` defers.
+        // - every fused variant on `I64`/`Bool`, which have no `FloatAcc`.
         let expected: Vec<String> = ["binary.Pow.i64", "binary_scalar.Pow.i64"]
             .iter()
             .map(|name| (*name).to_string())
@@ -3174,8 +3166,6 @@ mod tests {
                     "binary.Pow.i64.extremes",
                     "binary_scalar.Pow.i64.zero",
                     "binary_scalar.Pow.i64.minus_one",
-                    "cast.f32_to_f64",
-                    "cast.f64_to_f32",
                     "binary.Add.bool",
                     "binary_scalar.Add.bool",
                     "unary.Neg.bool",

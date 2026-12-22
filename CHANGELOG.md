@@ -16,6 +16,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `to_dtype` converts between every pair of dtypes on the CPU, `F64` included,
+  so `F64` classification losses can be differentiated and modules converted
+  to `F64`. Accelerators have no `F64` and still return `Error::Unsupported`.
 - `sum`, `mean` and everything built on them no longer lose precision over long
   `F32` axes on the CPU. The running total is `f64` now; in `f32` the sum of 20
   million ones stopped at 16 777 216.

@@ -700,8 +700,12 @@ impl Tensor {
     /// backward pass casts the cotangent back to the input dtype (meaningful
     /// for float↔float; the engine drops gradients for integer/bool inputs).
     ///
+    /// The CPU casts between every pair of dtypes; an accelerator only between
+    /// the ones it stores (none of them has [`F64`](crate::DType::F64)).
+    ///
     /// # Errors
     ///
+    /// [`Error::Unsupported`](crate::Error::Unsupported) if this tensor's
     /// dtype cannot be cast to `dtype` on the current backend.
     pub fn to_dtype(&self, dtype: DType) -> Result<Tensor> {
         if self.dtype() == dtype {

@@ -459,11 +459,11 @@ fn to_dtype_casts_explicitly_and_never_promotes_implicitly() {
             .unwrap(),
         vec![1.8984375, -1.8984375, 0.0]
     );
-    // F64 cast scope remains deferred and loud.
-    assert!(matches!(
-        f.to_dtype(DType::F64),
-        Err(Error::Unsupported { op: "to_dtype", .. })
-    ));
+    let wide = f.to_dtype(DType::F64).unwrap();
+    assert_eq!(
+        wide.to_vec::<f64>().unwrap(),
+        vec![f64::from(1.9f32), f64::from(-1.9f32), 0.0]
+    );
 }
 
 #[test]

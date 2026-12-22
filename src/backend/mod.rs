@@ -358,11 +358,10 @@ pub(crate) trait BackendOps: Send + Sync {
     /// `f64` and narrowed by the kernel.
     fn full(&self, len: usize, dtype: DType, value: f64) -> Result<Storage>;
 
-    /// Cast `x` to dtype `to`. Implemented lanes are `F32↔I64`, `F32↔Bool`,
-    /// `I64↔Bool`, plus F16/BF16 with F32, each other, I64, and Bool. F64
-    /// conversion remains outside the current cast scope. An unimplemented
-    /// lane is [`Error::Unsupported`](crate::Error::Unsupported), never a
-    /// silent reinterpretation.
+    /// Cast `x` to dtype `to`. The CPU converts between every pair of dtypes;
+    /// an accelerator converts between the ones it stores. Any other lane is
+    /// [`Error::Unsupported`](crate::Error::Unsupported), never a silent
+    /// reinterpretation.
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage>;
 
     /// Element-wise binary op over two **pre-broadcast, shape-identical**
@@ -508,7 +507,7 @@ impl BackendOps for CpuBackend {
         Ok(cpu::host::full(len, dtype, value))
     }
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage> {
-        cpu::host::cast(x, to)
+        Ok(cpu::host::cast(x, to))
     }
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         cpu::elementwise::binary(op, lhs, rhs)

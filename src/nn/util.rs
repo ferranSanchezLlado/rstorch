@@ -1233,19 +1233,6 @@ mod tests {
     }
 
     #[test]
-    fn to_dtype_failure_leaves_the_model_untouched() {
-        // F32 -> F64 is a deferred cast lane, so the conversion pass fails
-        // before anything is committed.
-        let mut m = Net::new(1.0);
-        assert!(matches!(
-            to_dtype(&mut m, DType::F64),
-            Err(Error::Unsupported { .. })
-        ));
-        assert_eq!(m.cell.weight.value().dtype(), DType::F32);
-        assert_eq!(values(m.cell.weight.value()), vec![1.0; 4]);
-    }
-
-    #[test]
     fn replication_recipe_shares_no_future_updates() {
         let src = Net::new(5.0);
         let mut replica = Net::new(0.0);
