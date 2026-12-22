@@ -13,6 +13,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   process on an oversized allocation.
 - `DecoderTransformer::load_checkpoint` restores a model saved in `f16` or
   `bf16` in that dtype instead of rejecting it.
+- `Tensor::zeros`, `ones`, `full`, `arange`, `rand`, and `randn`, and
+  `nn::Linear::new`, return `Error::Backend` when the host cannot allocate the
+  requested size instead of aborting the process.
 - The `testing` feature no longer installs a global allocator, so it can be
   enabled in a binary that already has one. Binaries that want allocation
   counts install `testing::CountingAllocator` themselves, and its live-byte

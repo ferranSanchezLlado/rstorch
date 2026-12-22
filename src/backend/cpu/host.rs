@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::cpu_storage;
 use crate::backend::View;
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_all};
-use crate::dtype::DType;
+use crate::dtype::{DType, Element};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::storage::{CpuStorage, Storage};
@@ -333,19 +333,75 @@ pub(crate) fn copy_into(src: View<'_>, dst: &mut Storage, dst_layout: &Layout) -
     Ok(())
 }
 
+/// The error for a host buffer the allocator cannot provide.
+fn unallocatable<T: Element>(op: &'static str, len: usize) -> Error {
+    Error::Backend {
+        op,
+        msg: format!("cannot allocate {len} {} elements on the host", T::DTYPE),
+    }
+}
+
+/// Build a host buffer of `len` elements from `element(index)`, in order.
+///
+/// The length comes straight from a caller-supplied shape, so the allocation is
+/// fallible: `collect` and `vec!` abort the process on a size the allocator
+/// refuses. It also happens before the first call to `element`, so a refused
+/// draw consumes no randomness.
+pub(crate) fn try_from_fn<T: Element>(
+    op: &'static str,
+    len: usize,
+    element: impl FnMut(usize) -> T,
+) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| unallocatable::<T>(op, len))?;
+    values.extend((0..len).map(element));
+    Ok(values)
+}
+
+/// `len` zeros straight from the allocator, which hands out large blocks as
+/// untouched zero pages. This is what `vec![0.0; len]` does, minus the abort on
+/// failure; the standard library has no stable fallible spelling of it.
+fn try_zeroed<T: Element>(op: &'static str, len: usize) -> Result<Vec<T>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<T>(len).map_err(|_| unallocatable::<T>(op, len))?;
+    // SAFETY: `len` is non-zero and no `Element` is zero-sized, so `layout` has
+    // a non-zero size.
+    let data = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if data.is_null() {
+        return Err(unallocatable::<T>(op, len));
+    }
+    // SAFETY: `data` came from the global allocator with exactly the layout of
+    // a `Vec<T>` of capacity `len`, and all-zero bytes are a valid value of
+    // each of the six sealed `Element` types.
+    Ok(unsafe { Vec::from_raw_parts(data, len, len) })
+}
+
 /// See [`BackendOps::full`](crate::backend::BackendOps::full).
-pub(crate) fn full(len: usize, dtype: DType, value: f64) -> Storage {
+pub(crate) fn full(len: usize, dtype: DType, value: f64) -> Result<Storage> {
+    const OP: &str = "full";
+    // Positive zero is the all-zero bit pattern in every dtype; `-0.0` is not.
+    if value.to_bits() == 0 {
+        return Ok(dispatch_all!(dtype, E => { E::storage(try_zeroed::<E>(OP, len)?) }));
+    }
     let storage = match dtype {
-        DType::F16 => CpuStorage::F16(std::sync::Arc::new(vec![half::f16::from_f64(value); len])),
-        DType::BF16 => {
-            CpuStorage::BF16(std::sync::Arc::new(vec![half::bf16::from_f64(value); len]))
+        DType::F16 => {
+            let value = half::f16::from_f64(value);
+            CpuStorage::F16(Arc::new(try_from_fn(OP, len, |_| value)?))
         }
-        DType::F32 => CpuStorage::F32(std::sync::Arc::new(vec![value as f32; len])),
-        DType::F64 => CpuStorage::F64(std::sync::Arc::new(vec![value; len])),
-        DType::I64 => CpuStorage::I64(std::sync::Arc::new(vec![value as i64; len])),
-        DType::Bool => CpuStorage::Bool(std::sync::Arc::new(vec![value != 0.0; len])),
+        DType::BF16 => {
+            let value = half::bf16::from_f64(value);
+            CpuStorage::BF16(Arc::new(try_from_fn(OP, len, |_| value)?))
+        }
+        DType::F32 => CpuStorage::F32(Arc::new(try_from_fn(OP, len, |_| value as f32)?)),
+        DType::F64 => CpuStorage::F64(Arc::new(try_from_fn(OP, len, |_| value)?)),
+        DType::I64 => CpuStorage::I64(Arc::new(try_from_fn(OP, len, |_| value as i64)?)),
+        DType::Bool => CpuStorage::Bool(Arc::new(try_from_fn(OP, len, |_| value != 0.0)?)),
     };
-    Storage::Cpu(storage)
+    Ok(Storage::Cpu(storage))
 }
 
 /// See [`BackendOps::cast`](crate::backend::BackendOps::cast). Supports the
@@ -774,20 +830,29 @@ mod tests {
 
     #[test]
     fn full_fills_each_dtype() {
-        assert_eq!(as_f32(cpu(&full(3, DType::F32, 2.5))), vec![2.5, 2.5, 2.5]);
-        assert_eq!(as_i64(cpu(&full(2, DType::I64, 7.0))), vec![7, 7]);
+        assert_eq!(
+            as_f32(cpu(&full(3, DType::F32, 2.5).unwrap())),
+            vec![2.5, 2.5, 2.5]
+        );
+        assert_eq!(as_i64(cpu(&full(2, DType::I64, 7.0).unwrap())), vec![7, 7]);
         // Bool: non-zero is true, zero is false.
-        assert_eq!(as_bool(cpu(&full(2, DType::Bool, 1.0))), vec![true, true]);
-        assert_eq!(as_bool(cpu(&full(2, DType::Bool, 0.0))), vec![false, false]);
+        assert_eq!(
+            as_bool(cpu(&full(2, DType::Bool, 1.0).unwrap())),
+            vec![true, true]
+        );
+        assert_eq!(
+            as_bool(cpu(&full(2, DType::Bool, 0.0).unwrap())),
+            vec![false, false]
+        );
         // Zero-length fill.
-        assert!(as_f32(cpu(&full(0, DType::F32, 1.0))).is_empty());
+        assert!(as_f32(cpu(&full(0, DType::F32, 1.0).unwrap())).is_empty());
     }
 
     #[test]
     fn full_narrows_float_to_int_truncating() {
         // f64 -> i64 truncates toward zero.
-        assert_eq!(as_i64(cpu(&full(1, DType::I64, 2.9))), vec![2]);
-        assert_eq!(as_i64(cpu(&full(1, DType::I64, -2.9))), vec![-2]);
+        assert_eq!(as_i64(cpu(&full(1, DType::I64, 2.9).unwrap())), vec![2]);
+        assert_eq!(as_i64(cpu(&full(1, DType::I64, -2.9).unwrap())), vec![-2]);
     }
 
     // ------------------------------------------------------------------

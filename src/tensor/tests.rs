@@ -772,3 +772,44 @@ fn sum_to_rejects_shapes_that_never_broadcast() {
         Err(Error::Unsupported { op: "reduce", .. })
     ));
 }
+
+/// An element count that fits in `usize` but in no allocator must come back as
+/// an error: the default allocation path aborts the whole process instead.
+#[test]
+fn constructors_report_an_unallocatable_size() {
+    fn assert_refused(what: &str, result: Result<Tensor>) {
+        assert!(
+            matches!(result, Err(Error::Backend { .. })),
+            "{what}: {:?}",
+            result.map(|t| t.shape().clone())
+        );
+    }
+
+    let huge = [usize::MAX / 8];
+    let floats = [DType::F16, DType::BF16, DType::F32, DType::F64];
+    for dtype in floats.into_iter().chain([DType::I64, DType::Bool]) {
+        assert_refused("zeros", Tensor::zeros(huge, dtype, &CPU));
+        assert_refused("ones", Tensor::ones(huge, dtype, &CPU));
+        if dtype != DType::Bool {
+            assert_refused("arange", Tensor::arange(0.0, 1e18, 1.0, dtype, &CPU));
+        }
+    }
+
+    {
+        let _guard = crate::lazy::set_fusion(true);
+        let deferred = Tensor::zeros(huge, DType::F32, &CPU).unwrap();
+        assert_refused("deferred zeros", deferred.realize().map(|()| deferred));
+    }
+
+    let mut rng = Rng::seed(0);
+    for dtype in floats {
+        assert_refused("rand", Tensor::rand(huge, dtype, &CPU, &mut rng));
+        assert_refused("randn", Tensor::randn(huge, dtype, &CPU, &mut rng));
+    }
+    assert!(crate::nn::Linear::new(1, usize::MAX / 8, &CPU, &mut rng).is_err());
+    assert_eq!(
+        rng.state(),
+        Rng::seed(0).state(),
+        "a refused draw must not consume randomness"
+    );
+}
