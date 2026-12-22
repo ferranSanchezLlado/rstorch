@@ -61,7 +61,7 @@ stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.r
 | Autograd | Reverse-mode gradients, input gradients, gradient norms, clipping, scaling, and merging |
 | `nn` | Linear, convolution/pooling, activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
-| `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
+| `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
 | `text` | `CharTokenizer` and `BpeTokenizer` |
 | `models` | `DecoderTransformer` and its generation cache |
 | `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
@@ -93,6 +93,7 @@ cargo run --example custom_optimizer
 cargo run --example import_weights
 cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
+cargo run --release --example cifar10 --features hub
 cargo run --release --example tiny_shakespeare --features hub
 cargo run --release --example typed_mnist --features typed,hub
 ```
