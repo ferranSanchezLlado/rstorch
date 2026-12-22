@@ -514,6 +514,57 @@ fn an_explicit_cotangent_replaces_the_ones() {
     ));
 }
 
+#[test]
+fn anomaly_detection_names_the_first_op_with_a_non_finite_gradient() {
+    let checked = BackwardOptions::new().detect_anomaly(true);
+    let blame = |t: &Tensor| t.backward_with(&checked).err().map(|e| e.to_string());
+
+    // 1/0 appears in `ln`'s gradient, and `mul` upstream of it only spreads it.
+    let x = t(&[0.0, 1.0], [2]).traced().unwrap();
+    let y = x.mul(&x).unwrap().ln().unwrap().mul_scalar(2.0).unwrap();
+    assert_eq!(
+        blame(&y).unwrap(),
+        "backward_with: non-finite gradient at `ln`: the gradient it computed for input 0"
+    );
+    // The same graph is fine without the check, and a healthy one with it.
+    assert!(!y.backward().unwrap().all_finite().unwrap());
+    let healthy = x.mul(&x).unwrap();
+    assert_eq!(blame(&healthy), None);
+    assert!(healthy.backward().unwrap().all_finite().unwrap());
+
+    // Two finite f16 contributions whose sum leaves the f16 range: no rule
+    // computed an infinity, the fan-in into `mul_scalar`'s output did.
+    let h = Tensor::ones([1], DType::F16, &CPU)
+        .unwrap()
+        .traced()
+        .unwrap();
+    let h = h.mul_scalar(1.0).unwrap();
+    let big = || h.mul_scalar(60_000.0).unwrap();
+    assert_eq!(
+        blame(&big().add(&big()).unwrap()).unwrap(),
+        "backward_with: non-finite gradient at `mul_scalar`: the accumulated gradient of its \
+         output"
+    );
+}
+
+#[test]
+fn all_finite_is_not_fooled_by_large_or_empty_gradients() {
+    assert!(Grads::from_pairs(HashMap::new()).all_finite().unwrap());
+    let grads = |values: &[f32]| {
+        Grads::from_pairs(HashMap::from([
+            (GradKey::fresh(), t(&[1.0], [1])),
+            (GradKey::fresh(), t(values, [values.len()])),
+        ]))
+    };
+    // The squares in the global norm overflow here; the gradients do not.
+    let large = grads(&[f32::MAX, f32::MAX]);
+    assert!(large.norm().unwrap().is_infinite());
+    assert!(large.all_finite().unwrap());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(!grads(&[0.0, bad]).all_finite().unwrap());
+    }
+}
+
 // ------------------------------------------------------------------
 // Mode / Param interaction
 // ------------------------------------------------------------------

@@ -363,10 +363,11 @@ pub(crate) fn traced(t: &Tensor) -> Result<Tensor> {
 #[must_use]
 pub struct BackwardOptions {
     cotangent: Option<Tensor>,
+    detect_anomaly: bool,
 }
 
 impl BackwardOptions {
-    /// The defaults: start from a cotangent of ones.
+    /// The defaults: start from a cotangent of ones, without anomaly detection.
     pub fn new() -> BackwardOptions {
         BackwardOptions::default()
     }
@@ -378,6 +379,38 @@ impl BackwardOptions {
     /// is called on. A graph it carries is ignored.
     pub fn cotangent(mut self, cotangent: Tensor) -> BackwardOptions {
         self.cotangent = Some(cotangent);
+        self
+    }
+
+    /// Check every gradient as it is computed, and stop at the first one that
+    /// holds a NaN or an infinity with
+    /// [`Error::NonFiniteGrad`](crate::Error::NonFiniteGrad), which names the
+    /// op it came from.
+    ///
+    /// For finding the origin of a diverged step, not for routine training:
+    /// each check waits for the device. To only learn *whether* a step
+    /// diverged, use [`Grads::all_finite`].
+    ///
+    /// The walk goes from the output towards the inputs. When the forward pass
+    /// itself already produced a non-finite value, the op named is the first
+    /// one in that direction whose gradient reads it.
+    ///
+    /// ```
+    /// use rstorch::BackwardOptions;
+    /// use rstorch::prelude::*;
+    ///
+    /// // ln has an infinite slope at zero.
+    /// let x = Tensor::from_vec(vec![0.0f32, 4.0], [2], &Device::Cpu)?.traced()?;
+    /// let loss = x.ln()?.mul_scalar(3.0)?.sum_all()?;
+    /// let checked = BackwardOptions::new().detect_anomaly(true);
+    /// assert!(matches!(
+    ///     loss.backward_with(&checked),
+    ///     Err(Error::NonFiniteGrad { node: "ln", .. })
+    /// ));
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn detect_anomaly(mut self, enabled: bool) -> BackwardOptions {
+        self.detect_anomaly = enabled;
         self
     }
 }
@@ -399,8 +432,9 @@ impl BackwardOptions {
 /// # Errors
 ///
 /// Returns [`Error::NotTraced`] naming `op` when `t` carries no graph, and a
-/// mismatch naming it when the supplied cotangent does not fit `t`. Errors
-/// from backward closures propagate unchanged.
+/// mismatch naming it when the supplied cotangent does not fit `t`. With
+/// anomaly detection on, [`Error::NonFiniteGrad`] at the first non-finite
+/// gradient. Errors from backward closures propagate unchanged.
 pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -> Result<Grads> {
     let root = t.node().cloned().ok_or(Error::NotTraced { op })?;
     if let Some(cotangent) = &options.cotangent {
@@ -440,15 +474,30 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
             continue;
         };
         let cotangent = cotangent.finish()?;
+        let anomaly = |msg: String| Error::NonFiniteGrad {
+            op,
+            node: node.op,
+            msg,
+        };
+        // The contributions summed here were each checked, but their sum can
+        // still overflow, above all when it narrows back to a reduced dtype.
+        if options.detect_anomaly && !is_finite(&cotangent)? {
+            return Err(anomaly(
+                "the accumulated gradient of its output".to_string(),
+            ));
+        }
         let ctx = BackwardCtx {
             parents: &node.inputs,
         };
         let contributions = backward(&ctx, &cotangent)?;
         debug_assert_eq!(contributions.len(), node.inputs.len(), "{}", node.op);
-        for (parent, contribution) in node.inputs.iter().zip(contributions) {
+        for (i, (parent, contribution)) in node.inputs.iter().zip(contributions).enumerate() {
             let (Some(parent), Some(contribution)) = (parent, contribution) else {
                 continue;
             };
+            if options.detect_anomaly && !is_finite(&contribution)? {
+                return Err(anomaly(format!("the gradient it computed for input {i}")));
+            }
             // Detach defensively: a cotangent must never carry a graph of its
             // own, whatever a backward closure built it from.
             accumulate_wide(&mut cotangents, node_id(parent), contribution.detach())?;
@@ -468,6 +517,17 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
         crate::lazy::flush_tensors(&values)?;
     }
     Ok(result)
+}
+
+/// A rank-0 tensor that is zero when every element of `t` is finite and NaN
+/// otherwise: `0 · x` is zero for any finite `x`, and NaN for the rest.
+fn finite_marker(t: &Tensor) -> Result<Tensor> {
+    t.detach().mul_scalar(0.0)?.sum_all()
+}
+
+/// Whether every element of `t` is finite. Reads one scalar from the device.
+fn is_finite(t: &Tensor) -> Result<bool> {
+    Ok(finite_marker(t)?.item()? == 0.0)
 }
 
 /// The nodes reachable from `root`, in reverse topological order (`root`
@@ -793,6 +853,33 @@ impl Grads {
         self.global_norm()
     }
 
+    /// Whether every gradient is free of NaNs and infinities, for skipping a
+    /// diverged step. Reads one value from the device however many parameters
+    /// there are, and unlike a finite [`norm`](Self::norm) it does not
+    /// overflow on gradients that are large but finite.
+    ///
+    /// A reduced-precision gradient is judged in the wider dtype it was
+    /// accumulated in, which is what the optimizer consumes.
+    /// [`BackwardOptions::detect_anomaly`] says which op is to blame.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the multiply and sum report.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::prelude::*;
+    ///
+    /// let x = Tensor::from_vec(vec![0.0f32, 1.0], [2], &Device::Cpu)?.traced()?;
+    /// assert!(x.mul_scalar(2.0)?.backward()?.all_finite()?);
+    /// assert!(!x.ln()?.backward()?.all_finite()?); // 1/0
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn all_finite(&self) -> Result<bool> {
+        Ok(self.sum_over_grads(finite_marker)? == 0.0)
+    }
+
     /// Clip by **global** L2 norm to `max_norm`, consuming `self`: the norm is
     /// taken over every gradient at once (`√Σ‖gₖ‖²`), and if it exceeds
     /// `max_norm` all of them are scaled by `max_norm / norm`. A norm already
@@ -829,35 +916,40 @@ impl Grads {
     /// [`clip_norm`](Self::clip_norm) so the value that is logged and the value
     /// that is clipped against cannot drift apart.
     fn global_norm(&self) -> Result<f64> {
-        // Accumulate the per-gradient sums of squares **on the device**, then
-        // read once. Calling `item()` per gradient made the global norm cost
-        // one full accelerator round trip per parameter — the single largest
-        // source of host synchronization left in a training step, and pure
-        // overhead, since none of the intermediate values are wanted on the
-        // host.
+        Ok(self.sum_over_grads(|g| g.mul(g)?.sum_all())?.sqrt())
+    }
+
+    /// `Σ term(gₖ)` over every gradient in its accumulation dtype, where
+    /// `term` reduces one gradient to a scalar.
+    fn sum_over_grads(&self, term: impl Fn(&Tensor) -> Result<Tensor>) -> Result<f64> {
+        // Accumulate the per-gradient terms **on the device**, then read once.
+        // Calling `item()` per gradient made the global norm cost one full
+        // accelerator round trip per parameter — the single largest source of
+        // host synchronization left in a training step, and pure overhead,
+        // since none of the intermediate values are wanted on the host.
         //
-        // Partials are grouped by accumulation dtype because a mixed-precision
-        // model yields both `f32` (from `f16`/`bf16`/`f32` gradients) and `f64`
-        // partials, which cannot be added to each other on the device. In
-        // practice that is one group, hence one read; a mixed model reads once
-        // per dtype, still a constant rather than a per-parameter cost.
-        let mut partials: Vec<(crate::DType, Tensor)> = Vec::new();
+        // Partials are grouped by accumulation dtype and device because a
+        // mixed-precision model yields both `f32` (from `f16`/`bf16`/`f32`
+        // gradients) and `f64` partials, and a model split over devices yields
+        // some on each, which cannot be added to each other. In practice that
+        // is one group, hence one read; a mixed model reads once per group,
+        // still a constant rather than a per-parameter cost.
+        let mut partials: Vec<Tensor> = Vec::new();
         for value in self.grads.values() {
-            let wide = value.wide()?;
-            let squared = wide.mul(&wide)?.sum_all()?;
+            let partial = term(&value.wide()?)?;
             match partials
                 .iter_mut()
-                .find(|(dtype, _)| *dtype == squared.dtype())
+                .find(|acc| acc.dtype() == partial.dtype() && acc.device() == partial.device())
             {
-                Some((_, acc)) => *acc = acc.add(&squared)?,
-                None => partials.push((squared.dtype(), squared)),
+                Some(acc) => *acc = acc.add(&partial)?,
+                None => partials.push(partial),
             }
         }
         let mut total = 0.0f64;
-        for (_, partial) in &partials {
+        for partial in &partials {
             total += partial.item()?;
         }
-        Ok(total.sqrt())
+        Ok(total)
     }
 
     /// The gradient with respect to `param` (a clone of the stored handle;

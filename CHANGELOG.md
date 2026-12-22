@@ -15,8 +15,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   a `BackwardCtx` that says which inputs need a gradient, and what it returns is
   checked against those inputs.
 - `Tensor::backward_with` and `Tensor::into_backward_with` take
-  `BackwardOptions`, whose `cotangent` starts the backward pass from a given
-  tensor instead of ones.
+  `BackwardOptions`: `cotangent` starts the backward pass from a given tensor
+  instead of ones, and `detect_anomaly` stops at the first NaN or infinite
+  gradient with an `Error::NonFiniteGrad` that names the op.
+- `Grads::all_finite` reports whether a step diverged, with one device read.
 
 ### Changed
 

@@ -275,7 +275,7 @@ impl Tensor {
     }
 
     /// [`backward`](Tensor::backward) with explicit [`BackwardOptions`]: a
-    /// starting cotangent other than ones.
+    /// starting cotangent other than ones, or anomaly detection.
     ///
     /// # Errors
     ///
@@ -283,7 +283,9 @@ impl Tensor {
     /// [`Error::ShapeMismatch`](crate::Error::ShapeMismatch),
     /// [`Error::DTypeMismatch`](crate::Error::DTypeMismatch) or
     /// [`Error::DeviceMismatch`](crate::Error::DeviceMismatch) if the
-    /// cotangent does not match this tensor.
+    /// cotangent does not match this tensor, and
+    /// [`Error::NonFiniteGrad`](crate::Error::NonFiniteGrad) if anomaly
+    /// detection is on and finds one.
     pub fn backward_with(&self, options: &BackwardOptions) -> Result<Grads> {
         autograd::backward("backward_with", self.clone(), options)
     }

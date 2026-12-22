@@ -1,5 +1,6 @@
 #![cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 
+use rstorch::BackwardOptions;
 use rstorch::prelude::*;
 
 #[path = "common/wgpu.rs"]
@@ -262,6 +263,33 @@ fn arg_reductions_and_max_pool_nonfinite_values_match_cpu() -> Result<()> {
             assert_eq!(wgpu_output, cpu_output);
         }
         assert_eq!(wgpu_gradient, cpu_gradient);
+    }
+    Ok(())
+}
+
+/// The finiteness check rests on `0 · x` being NaN for a non-finite `x`, which
+/// a shader compiler with relaxed float rules is free to break.
+#[test]
+fn non_finite_gradients_are_detected_on_wgpu() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    let checked = BackwardOptions::new().detect_anomaly(true);
+    for (scale, finite) in [
+        (f32::MAX, true),
+        (f32::INFINITY, false),
+        (f32::NEG_INFINITY, false),
+        (f32::NAN, false),
+    ] {
+        let x = Tensor::ones([3], DType::F32, &WGPU)?.traced()?;
+        let weights = Tensor::from_vec(vec![1.0, scale, 0.0], [3], &WGPU)?;
+        let y = x.mul(&weights)?;
+        assert_eq!(y.backward()?.all_finite()?, finite, "{scale}");
+        match y.into_backward_with(&checked) {
+            Ok(_) => assert!(finite, "{scale}"),
+            Err(Error::NonFiniteGrad { node: "mul", .. }) => assert!(!finite, "{scale}"),
+            Err(other) => return Err(other),
+        }
     }
     Ok(())
 }
