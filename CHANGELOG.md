@@ -19,7 +19,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - An optimizer step evaluates each group predicate and override once per
   parameter and applies exactly the values it validated. A module whose
   `visit_mut` reports a parameter under a different path than `visit` is
-  rejected before anything is updated.
+  rejected before anything is updated, and one whose `visit_mut` changes while
+  the update runs is an error instead of a silent partial step.
 - An `Sgd` momentum too small for the accumulation dtype counts as zero
   everywhere. It used to fail the step with an `Error::Backend` after earlier
   parameters had already been updated.

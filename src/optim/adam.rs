@@ -572,7 +572,8 @@ mod tests {
         assert_a_step_resolves_each_group_once,
         assert_an_exhausted_clock_outranks_an_invalid_hyperparameter,
         assert_converges_on_a_tiny_regression, assert_every_rejection_is_atomic,
-        assert_next_step_is_refused, assert_state_round_trips, close, with_clocks,
+        assert_next_step_is_refused, assert_state_round_trips, assert_unstable_walks_are_refused,
+        close, with_clocks,
     };
 
     /// One update of `model` under `opt`, panicking on anything but success.
@@ -899,6 +900,12 @@ mod tests {
             || AdamW::new(0.1, 0.01).engine,
             |g| g.lr_scale(-1.0),
         );
+    }
+
+    #[test]
+    fn a_module_whose_walks_change_between_calls_is_refused() {
+        assert_unstable_walks_are_refused(|| Adam::new(0.1).engine, |g| g.lr_scale(0.0));
+        assert_unstable_walks_are_refused(|| AdamW::new(0.1, 0.01).engine, |g| g.lr_scale(0.0));
     }
 
     #[test]
