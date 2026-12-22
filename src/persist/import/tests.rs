@@ -243,16 +243,94 @@ fn float_casts_are_opt_in_and_keep_values() {
     );
 }
 
+/// Ties and their nearest neighbours on both sides: `half`'s own `f64`
+/// conversion gets the ones just above a tie wrong.
 #[test]
-fn float_narrowing_rounds_to_nearest() {
-    let wide = [1.0 + f64::from(f32::EPSILON) * 0.75, 1e300, f64::NAN];
-    let host = HostTensor::from_tensor(&Tensor::from_vec(wide.to_vec(), [3], &CPU).unwrap())
-        .unwrap()
-        .cast_float(DType::F32)
-        .unwrap();
-    let got = host.to_tensor(&CPU).unwrap().to_vec::<f32>().unwrap();
-    assert_eq!(got[..2], [1.0 + f32::EPSILON, f32::INFINITY]);
-    assert!(got[2].is_nan());
+fn float_narrowing_rounds_to_nearest_even() {
+    fn cast<T: crate::Element>(value: T, to: DType) -> HostTensor {
+        let t = Tensor::from_vec(vec![value], [1], &CPU).unwrap();
+        let host = HostTensor::from_tensor(&t).unwrap();
+        host.cast_float(to).unwrap()
+    }
+    let bits = |host: HostTensor| u16::from_le_bytes(host.bytes().try_into().unwrap());
+
+    for (value, want) in [
+        (0x3F80_7FFF_u32, 0x3F80_u16),
+        (0x3F80_8000, 0x3F80),
+        (0x3F80_8001, 0x3F81),
+        (0x3F81_7FFF, 0x3F81),
+        (0x3F81_8000, 0x3F82),
+        (0xBF80_8001, 0xBF81),
+        (0x7F7F_FFFF, 0x7F80),
+        (0x0000_8001, 0x0001),
+    ] {
+        assert_eq!(
+            bits(cast(f32::from_bits(value), DType::BF16)),
+            want,
+            "{value:#x}"
+        );
+    }
+    for (value, want) in [
+        (0x3F80_1000_u32, 0x3C00_u16),
+        (0x3F80_1001, 0x3C01),
+        (0x3F80_2FFF, 0x3C01),
+        (0x3F80_3000, 0x3C02),
+    ] {
+        assert_eq!(
+            bits(cast(f32::from_bits(value), DType::F16)),
+            want,
+            "{value:#x}"
+        );
+    }
+
+    // Offsets far below `f32` precision, so that rounding to `f32` first would
+    // land exactly on the tie and lose which side the value was on.
+    let ulp = 2f64.powi(-7);
+    let tiny = 2f64.powi(-40);
+    for (value, want) in [
+        (1.0 + ulp * 0.5 + tiny, 0x3F81_u16),
+        (1.0 + ulp * 0.5, 0x3F80),
+        (1.0 + ulp * 1.5 - tiny, 0x3F81),
+        (1.0 + ulp * 1.5, 0x3F82),
+        (-1.0 - ulp * 0.5 - tiny, 0xBF81),
+        (1e300, 0x7F80),
+        (-1e-300, 0x8000),
+        (f64::NEG_INFINITY, 0xFF80),
+    ] {
+        assert_eq!(bits(cast(value, DType::BF16)), want, "{value:e}");
+    }
+    let ulp = 2f64.powi(-10);
+    assert_eq!(bits(cast(1.0 + ulp * 0.5 + tiny, DType::F16)), 0x3C01);
+    assert_eq!(bits(cast(1.0 + ulp * 1.5 - tiny, DType::F16)), 0x3C01);
+
+    let to_f32 = |value: f64| {
+        let host = cast(value, DType::F32);
+        f32::from_le_bytes(host.bytes().try_into().unwrap())
+    };
+    assert_eq!(
+        to_f32(1.0 + f64::from(f32::EPSILON) * 0.75),
+        1.0 + f32::EPSILON
+    );
+    assert_eq!(to_f32(1e300), f32::INFINITY);
+    assert!(to_f32(f64::NAN).is_nan());
+}
+
+/// The importer's cast and a cast on the CPU backend must not disagree.
+#[test]
+fn float_narrowing_matches_to_dtype() {
+    // Every tie and near-tie of both half formats in [1, 2), and a spread of
+    // other exponents and signs.
+    let values: Vec<f32> = (0..1u32 << 16)
+        .flat_map(|i| [0x3F80_0000 + i * 128, 0x3F80_0001 + i * 128, i * 0x1_0001])
+        .map(f32::from_bits)
+        .filter(|v| !v.is_nan())
+        .collect();
+    let t = Tensor::from_vec(values.clone(), [values.len()], &CPU).unwrap();
+    let host = HostTensor::from_tensor(&t).unwrap();
+    for dtype in [DType::F16, DType::BF16] {
+        let want = HostTensor::from_tensor(&t.to_dtype(dtype).unwrap()).unwrap();
+        assert!(host.clone().cast_float(dtype).unwrap() == want, "{dtype}");
+    }
 }
 
 #[test]
