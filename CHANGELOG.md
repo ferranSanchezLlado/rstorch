@@ -16,6 +16,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `Tensor::rand` stays below `1.0` in `F16`, `BF16` and `F32`; rounding used to
+  push the topmost draws up to it. The values a seed produces in those dtypes
+  change in their last bit, while the generator advances exactly as before.
 - `cumsum` is a real scan: linear on the CPU and `n log n` elsewhere, instead of
   a product with an `n`-by-`n` matrix. An infinity no longer turns the totals
   before it into NaN, and `I64` is supported wherever its addition is.

@@ -191,6 +191,23 @@ fn rand_is_in_unit_interval_and_reproducible() {
 }
 
 #[test]
+fn rand_never_rounds_up_to_one() {
+    for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+        // The largest draw the generator can produce, stored in `dtype`.
+        let top = truncate_unit(1.0 - f64::EPSILON / 2.0, dtype);
+        let stored = Tensor::full([1], top, dtype, &CPU).unwrap();
+        assert!(stored.item().unwrap() < 1.0, "{dtype}");
+        assert_eq!(stored.item().unwrap(), top, "{dtype}: rounded twice");
+    }
+    for dtype in [DType::F16, DType::BF16] {
+        let x = Tensor::rand([100_000], dtype, &CPU, &mut Rng::seed(0)).unwrap();
+        let x = x.to_dtype(DType::F64).unwrap();
+        assert!(x.max_all().unwrap().item().unwrap() < 1.0, "{dtype}");
+        assert!((x.mean_all().unwrap().item().unwrap() - 0.5).abs() < 0.01);
+    }
+}
+
+#[test]
 fn randn_is_roughly_standard_normal() {
     let mut rng = Rng::seed(7);
     let a = Tensor::randn([4096], DType::F32, &CPU, &mut rng).unwrap();

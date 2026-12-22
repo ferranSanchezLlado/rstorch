@@ -401,7 +401,9 @@ impl Tensor {
         device: &Device,
         rng: &mut Rng,
     ) -> Result<Tensor> {
-        Tensor::sampled("rand", shape, dtype, device, rng, |r| r.uniform(0.0, 1.0))
+        Tensor::sampled("rand", shape, dtype, device, rng, |r| {
+            truncate_unit(r.uniform(0.0, 1.0), dtype)
+        })
     }
 
     /// Standard-normal samples (float `dtype` only). Consumes randomness from
@@ -888,6 +890,21 @@ impl Tensor {
         debug_assert_eq!(layout.num_elements(), cur.num_elements());
         Ok(Tensor::from_parts(cur.storage().clone(), layout))
     }
+}
+
+/// Drop the bits of `unit`, a draw from `[0, 1)`, that the float `dtype` has no
+/// room for. Leaving them to the narrowing conversion would round the topmost
+/// draws up to `1.0`, about one in 512 for `BF16`.
+fn truncate_unit(unit: f64, dtype: DType) -> f64 {
+    // Significant bits, the implicit one included.
+    let bits = match dtype {
+        DType::F16 => half::f16::MANTISSA_DIGITS,
+        DType::BF16 => half::bf16::MANTISSA_DIGITS,
+        DType::F32 => f32::MANTISSA_DIGITS,
+        _ => return unit,
+    };
+    let steps = f64::from(1u32 << bits);
+    (unit * steps).floor() / steps
 }
 
 // `Tensor` must be `Send + Sync`. This fails to compile if
