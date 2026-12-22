@@ -712,6 +712,87 @@ fn grad_masking_ops() {
     .unwrap();
 }
 
+// ------------------------------------------------------------------
+// Cumulative sum
+// ------------------------------------------------------------------
+
+fn cumsum_everywhere(device: Device) {
+    let on = |x: &Tensor| x.to_device(&device).unwrap();
+    // Every axis of a strided view, against a plain loop.
+    let base = t(&(1..=24).map(|i| i as f32).collect::<Vec<_>>(), [2, 3, 4]);
+    let x = on(&base).transpose(0, 2).unwrap(); // [4, 3, 2]
+    let host = v(&x);
+    let at = |i: usize, j: usize, k: usize| host[(i * 3 + j) * 2 + k];
+    for axis in 0..3 {
+        let mut want = Vec::new();
+        for (i, j, k) in (0..24).map(|n| (n / 6, n / 2 % 3, n % 2)) {
+            let line = |a: usize| match axis {
+                0 => at(a, j, k),
+                1 => at(i, a, k),
+                _ => at(i, j, a),
+            };
+            want.push((0..=[i, j, k][axis]).map(line).sum::<f32>());
+        }
+        assert_eq!(v(&x.cumsum(axis as isize).unwrap()), want, "axis {axis}");
+    }
+
+    // A non-finite element reaches the totals after it and no others.
+    let x = on(&t(&[1.0, 2.0, f32::INFINITY, 4.0], [4]));
+    let inf = f32::INFINITY;
+    assert_eq!(v(&x.cumsum(0).unwrap()), vec![1.0, 3.0, inf, inf]);
+
+    // The backward is the same scan from the other end.
+    let x = on(&t(&[5.0; 5], [5])).traced().unwrap();
+    let w = on(&t(&[1.0, 2.0, 3.0, 4.0, 5.0], [5]));
+    let out = x.cumsum(0).unwrap().mul(&w).unwrap();
+    let grads = out.sum_all().unwrap().backward().unwrap();
+    let grad = grads.wrt_input(&x).unwrap();
+    assert_eq!(v(&grad), vec![15.0, 14.0, 12.0, 9.0, 5.0]);
+
+    // A single element is its own total, gradient included.
+    let x = on(&t(&[7.0], [1])).traced().unwrap();
+    let out = x.cumsum(0).unwrap();
+    assert_eq!(v(&out), vec![7.0]);
+    let grads = out.mul_scalar(3.0).unwrap().backward().unwrap();
+    assert_eq!(v(&grads.wrt_input(&x).unwrap()), vec![3.0]);
+    let mask = x.eq(&x).unwrap();
+    assert!(matches!(
+        mask.cumsum(0),
+        Err(Error::Unsupported { op: "cumsum", .. })
+    ));
+}
+
+#[test]
+fn cumsum_scans_every_axis() {
+    cumsum_everywhere(CPU);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn cumsum_scans_every_axis_on_metal() {
+    if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_none() {
+        cumsum_everywhere(Device::Metal(0));
+    }
+}
+
+#[test]
+fn cumsum_is_linear_and_covers_integers() {
+    // An n×n intermediate would need 40 GB here.
+    let n = 100_000;
+    let x = Tensor::ones([n], DType::F32, &CPU).unwrap();
+    let out = v(&x.cumsum(0).unwrap());
+    assert!(out.iter().enumerate().all(|(i, &s)| s == (i + 1) as f32));
+
+    let big = (1i64 << 53) + 1;
+    let i = Tensor::from_vec(vec![big, 1, -big], [3], &CPU).unwrap();
+    let out = i.cumsum(-1).unwrap().to_vec::<i64>().unwrap();
+    assert_eq!(out, vec![big, big + 1, 1]);
+
+    let empty = Tensor::zeros([2, 0], DType::F32, &CPU).unwrap();
+    assert_eq!(empty.cumsum(1).unwrap().dims(), &[2, 0]);
+    assert_eq!(empty.cumsum(0).unwrap().dims(), &[2, 0]);
+}
+
 /// `x⁰` is the constant one, so its gradient is zero even where `x⁻¹` is not
 /// finite. A bare `√` keeps its honest infinite slope.
 #[test]

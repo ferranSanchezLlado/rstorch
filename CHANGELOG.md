@@ -16,6 +16,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `cumsum` is a real scan: linear on the CPU and `n log n` elsewhere, instead of
+  a product with an `n`-by-`n` matrix. An infinity no longer turns the totals
+  before it into NaN, and `I64` is supported wherever its addition is.
 - `norm`, `var`, `std`, `mse_loss`, `RMSNorm`, `BatchNorm2d` and multi-axis
   `LayerNorm` square `F16`/`BF16` values in `F32` and narrow the result once.
   Inputs above 255 used to overflow to infinity or normalize to zeros. The

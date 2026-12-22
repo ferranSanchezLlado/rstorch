@@ -20,15 +20,15 @@ use crate::layout::Layout;
 use crate::shape::Shape;
 use crate::storage::Storage;
 
-/// Enumerate the storage indices of the `axis` line through `x` whose other
-/// coordinates are fixed by `outer` (a row-major index into the shape with
-/// `axis` removed). Yields exactly `dims[axis]` indices, in ascending
-/// coordinate order along the axis, applying `f` to each.
+/// The storage index where the `axis` line through `x` starts, its other
+/// coordinates fixed by `outer` (a row-major index into the shape with `axis`
+/// removed).
 ///
-/// This is the stride-aware inner walk shared by every reduction: it reads
+/// This is the stride-aware addressing shared by every reduction: it reads
 /// through [`Layout::strides`](crate::layout::Layout::strides) from the view
 /// offset and so is correct for permuted, narrowed, and broadcast inputs.
-fn for_each_on_axis(layout: &Layout, axis: usize, outer: usize, mut f: impl FnMut(usize, usize)) {
+#[inline]
+fn line_start(layout: &Layout, axis: usize, outer: usize) -> usize {
     let dims = layout.dims();
     let strides = layout.strides();
     // Decode `outer` into per-axis coordinates for every axis except `axis`,
@@ -46,8 +46,16 @@ fn for_each_on_axis(layout: &Layout, axis: usize, outer: usize, mut f: impl FnMu
         rem /= size;
         base += coord * strides[ax];
     }
-    let axis_stride = strides[axis];
-    for pos in 0..dims[axis] {
+    base
+}
+
+/// Apply `f(position, storage index)` along the line [`line_start`] finds, in
+/// ascending coordinate order: exactly `dims[axis]` calls.
+#[inline]
+fn for_each_on_axis(layout: &Layout, axis: usize, outer: usize, mut f: impl FnMut(usize, usize)) {
+    let base = line_start(layout, axis, outer);
+    let axis_stride = layout.strides()[axis];
+    for pos in 0..layout.dims()[axis] {
         f(pos, base + pos * axis_stride);
     }
 }
@@ -82,6 +90,32 @@ fn sum_generic<E: SumElement>(mean: bool, slice: &[E], layout: &Layout, axis: us
         out.push(E::from_total(total));
     }
     out
+}
+
+/// The running total along one axis, from its start or, for `reverse`, from its
+/// end. Totals run in [`SumElement::Total`] and each is rounded on its own, so
+/// the last one equals [`sum_generic`]'s.
+fn cumsum_generic<E: SumElement>(
+    slice: &[E],
+    layout: &Layout,
+    axis: usize,
+    reverse: bool,
+) -> Result<Vec<E>> {
+    let dense = Layout::contiguous(layout.shape().clone())?;
+    let mut out = vec![E::from_total(<E::Total as NumAcc>::ZERO); dense.num_elements()];
+    let (from, to) = (layout.strides()[axis], dense.strides()[axis]);
+    let axis_len = layout.dims()[axis];
+    for outer in 0..reduced_shape(layout, axis).num_elements() {
+        let src = line_start(layout, axis, outer);
+        let dst = line_start(&dense, axis, outer);
+        let mut total = <E::Total as NumAcc>::ZERO;
+        for step in 0..axis_len {
+            let pos = if reverse { axis_len - 1 - step } else { step };
+            total = total.add(slice[src + pos * from].to_total());
+            out[dst + pos * to] = E::from_total(total);
+        }
+    }
+    Ok(out)
 }
 
 /// `Max`/`Min`/`Prod` over one axis: fold `step` over the line, seeded from its
@@ -172,6 +206,14 @@ pub(crate) fn reduce(op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> 
             ReduceOp::Min => fold_generic(data, layout, axis, NumAcc::min),
             ReduceOp::Prod => fold_generic(data, layout, axis, NumAcc::mul),
         }))
+    })
+}
+
+/// See [`BackendOps::cumsum`](crate::backend::BackendOps::cumsum).
+pub(crate) fn cumsum(x: View<'_>, axis: usize, reverse: bool) -> Result<Storage> {
+    let cpu = cpu_storage(x);
+    dispatch_numeric!(x.dtype(), "cumsum", x.device(), E => {
+        Ok(E::storage(cumsum_generic(E::slice(cpu), x.layout(), axis, reverse)?))
     })
 }
 

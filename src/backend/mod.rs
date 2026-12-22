@@ -395,6 +395,16 @@ pub(crate) trait BackendOps: Send + Sync {
     /// layer before calling.
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage>;
 
+    /// Running total of `x` along `axis` (pre-resolved), in `x`'s shape:
+    /// inclusive prefix sums, or suffix sums when `reverse`.
+    ///
+    /// Optional, like [`fused`](BackendOps::fused): a backend without a scan
+    /// kernel keeps this default and the op layer composes the scan from its
+    /// other entry points. Only the CPU has one today.
+    fn cumsum(&self, x: View<'_>, _axis: usize, _reverse: bool) -> Result<Storage> {
+        Err(crate::Error::unsupported("cumsum", x.device(), x.dtype()))
+    }
+
     /// Index-producing reduction (`argmax`/`argmin`) along `axis`, returning
     /// an [`I64`](DType::I64) tensor.
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage>;
@@ -529,6 +539,9 @@ impl BackendOps for CpuBackend {
     }
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         cpu::reduce::reduce(op, x, axis)
+    }
+    fn cumsum(&self, x: View<'_>, axis: usize, reverse: bool) -> Result<Storage> {
+        cpu::reduce::cumsum(x, axis, reverse)
     }
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         cpu::reduce::arg_reduce(op, x, axis)

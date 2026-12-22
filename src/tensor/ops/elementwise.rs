@@ -33,6 +33,7 @@
 use super::{require_dtype, same_device, same_dtype};
 use crate::autograd;
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View, dispatch};
+use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
@@ -242,6 +243,47 @@ fn extremum_backward(
         Some(side(a_wins, a_dims)?),
         Some(side(b_wins, b_dims)?),
     ])
+}
+
+/// The untraced running total along `axis`, from the end when `reverse`.
+fn scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
+    match dispatch::backend(x.device()).cumsum(x.ready_view()?, axis, reverse) {
+        Ok(storage) => Ok(Tensor::from_parts(
+            storage,
+            Layout::contiguous(x.shape().clone())?,
+        )),
+        Err(Error::Unsupported { dtype, .. })
+            if x.device() != Device::Cpu && dtype != DType::Bool =>
+        {
+            scan_by_doubling(x, axis, reverse).map_err(|e| e.with_op("cumsum"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// [`scan`] composed for a backend without a scan kernel: add the tensor to
+/// itself shifted by 1, 2, 4, … positions, after which every element holds the
+/// total of everything before it. That is `log₂ n` passes over `n` elements
+/// where a triangular `matmul` needs `n²` memory, and since nothing is ever
+/// multiplied by zero, an infinity cannot leak NaN into the totals before it.
+fn scan_by_doubling(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
+    let n = x.dims()[axis];
+    let ax = axis as isize;
+    let mut out = x.detach();
+    let mut shift = 1;
+    while shift < n {
+        let front = out.narrow(ax, 0, n - shift)?;
+        let back = out.narrow(ax, shift, n - shift)?;
+        let moved = front.add(&back)?;
+        // The elements with nothing left to add stay as they are.
+        out = if reverse {
+            Tensor::cat(&[&moved, &out.narrow(ax, n - shift, shift)?], ax)?
+        } else {
+            Tensor::cat(&[&out.narrow(ax, 0, shift)?, &moved], ax)?
+        };
+        shift *= 2;
+    }
+    Ok(out)
 }
 
 impl Tensor {
@@ -886,16 +928,16 @@ impl Tensor {
     /// Inclusive prefix sum along `axis`: element `i` of each line holds the
     /// running total of elements `0..=i`.
     ///
-    /// Implemented as one [`matmul`](Tensor::matmul) against a lower
-    /// triangular ones matrix built with [`tril`](Tensor::tril)
-    /// (`out = x @ Lᵀ`), so the backward (a reverse cumulative sum) comes for
-    /// free from `matmul`'s own recorded gradient rather than a hand-written
-    /// scan.
+    /// Defined for floats and [`I64`](crate::DType::I64), whose totals wrap on
+    /// overflow. The gradient is the same scan run from the other end. The CPU
+    /// has a linear scan kernel; other devices compose it from `log₂ n` shifted
+    /// additions, so [`I64`](crate::DType::I64) works wherever its addition
+    /// does. A non-finite element affects only the totals from it onwards.
     ///
     /// # Errors
     /// [`Error::InvalidAxis`](crate::Error::InvalidAxis) if `axis` is out of
-    /// range, [`Error::Unsupported`](crate::Error::Unsupported) on a
-    /// non-float dtype.
+    /// range, [`Error::Unsupported`](crate::Error::Unsupported) on a dtype
+    /// without arithmetic on this device.
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};
@@ -906,34 +948,13 @@ impl Tensor {
     pub fn cumsum(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "cumsum";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        if !self.dtype().is_float() {
-            return Err(Error::Unsupported {
-                op: OP,
-                device: self.device(),
-                dtype: self.dtype(),
-            });
-        }
-        let n = self.dims()[ax];
-        if n == 0 {
-            return Ok(self.clone());
-        }
-        let rank = self.rank();
-        let last = rank - 1;
-        let moved = if ax == last {
-            self.clone()
-        } else {
-            self.transpose(ax as isize, last as isize)?
-        };
-        let outer = moved.num_elements() / n;
-        let flat = moved.reshape([outer, n])?;
-        let lower = Tensor::ones([n, n], self.dtype(), &self.device())?.tril(0)?;
-        let scanned = flat.matmul(&lower.transpose(0, 1)?)?;
-        let restored = scanned.reshape(moved.dims().to_vec())?;
-        if ax == last {
-            Ok(restored)
-        } else {
-            restored.transpose(ax as isize, last as isize)
-        }
+        let out = scan(self, ax, false)?;
+        Ok(autograd::record(
+            OP,
+            out,
+            &[self],
+            Box::new(move |g| Ok(vec![Some(scan(g, ax, true)?)])),
+        ))
     }
 
     // ---- comparisons -----------------------------------------------------
