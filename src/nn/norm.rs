@@ -55,6 +55,7 @@ use crate::layout::Layout;
 use crate::nn::{Forward, Mode, Param};
 use crate::shape::Shape;
 use crate::tensor::Tensor;
+use crate::tensor::ops::same_dtype;
 
 // ---------------------------------------------------------------------------
 // Shared arithmetic
@@ -97,6 +98,21 @@ fn affine(xhat: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tenso
     }
 }
 
+/// `x` in the dtype its statistics are taken in: `F32` for `F16`/`BF16`, whose
+/// squares overflow (300² is past `F16`) and which round a small `eps` to zero.
+/// The layers compute in it throughout and narrow their output once.
+fn widen(x: &Tensor) -> Result<Tensor> {
+    x.to_dtype(x.dtype().accumulation_dtype())
+}
+
+/// [`widen`] a parameter or buffer that `x` is about to meet. The dtypes are
+/// compared first, because widening both would hide a mismatch and promote
+/// implicitly.
+fn widen_with(op: &'static str, x: &Tensor, state: &Tensor) -> Result<Tensor> {
+    same_dtype(op, x, state)?;
+    widen(state)
+}
+
 /// `sqrt(var + eps)`, the divisor shared by every layer here.
 fn scale_from_var(var: &Tensor, eps: f64) -> Result<Tensor> {
     var.add_scalar(eps)?.sqrt()
@@ -111,12 +127,15 @@ fn composed_layer_norm(
     bias: Option<&Tensor>,
     eps: f64,
 ) -> Result<Tensor> {
+    const OP: &str = "LayerNorm::forward";
     let axes = weight.rank();
-    let mu = mean_last(x, axes)?;
-    let centered = x.sub(&mu)?;
+    let weight = widen_with(OP, x, weight)?;
+    let bias = bias.map(|bias| widen_with(OP, x, bias)).transpose()?;
+    let wide = widen(x)?;
+    let centered = wide.sub(&mean_last(&wide, axes)?)?;
     let var = mean_last(&centered.mul(&centered)?, axes)?;
     let xhat = centered.div(&scale_from_var(&var, eps)?)?;
-    affine(&xhat, weight, bias)
+    affine(&xhat, &weight, bias.as_ref())?.to_dtype(x.dtype())
 }
 
 /// The detached values needed by the single-node fused `LayerNorm` backward.
@@ -261,9 +280,11 @@ pub(crate) fn layer_norm_forward(
 /// The [`RMSNorm`] formula over plain tensors: divide by the root mean square
 /// of the last `weight.rank()` axes — no mean subtraction, no bias.
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let ms = mean_last(&x.mul(x)?, weight.rank())?;
-    let xhat = x.div(&scale_from_var(&ms, eps)?)?;
-    affine(&xhat, weight, None)
+    let weight = widen_with("RMSNorm::forward", x, weight)?;
+    let wide = widen(x)?;
+    let ms = mean_last(&wide.mul(&wide)?, weight.rank())?;
+    let xhat = wide.div(&scale_from_var(&ms, eps)?)?;
+    affine(&xhat, &weight, None)?.to_dtype(x.dtype())
 }
 
 /// `RMSNorm` over a caller-owned parameter tensor.
@@ -329,6 +350,12 @@ pub(crate) fn batch_norm2d_forward(
             rhs: Shape::from(vec![channels]),
         });
     }
+    let dtype = x.dtype();
+    let weight = widen_with(OP, x, weight)?;
+    let bias = widen_with(OP, x, bias)?;
+    let running_mean = widen_with(OP, x, running_mean)?;
+    let running_var = widen_with(OP, x, running_var)?;
+    let x = widen(x)?;
     let count = n * h * w;
     let (mu, var) = if mode.is_training() {
         if count < 2 {
@@ -341,7 +368,7 @@ pub(crate) fn batch_norm2d_forward(
                 ),
             });
         }
-        batch_stats(x)?
+        batch_stats(&x)?
     } else {
         let stat_shape = [1, c, 1, 1];
         (
@@ -351,7 +378,7 @@ pub(crate) fn batch_norm2d_forward(
     };
 
     // Build the output first: a rejected affine must not age the buffers.
-    let out = batch_norm(x, &mu, &var, weight, bias, eps)?;
+    let out = batch_norm(&x, &mu, &var, &weight, &bias, eps)?.to_dtype(dtype)?;
     if !mode.is_training() {
         return Ok((out, None));
     }
@@ -364,10 +391,12 @@ pub(crate) fn batch_norm2d_forward(
     let mean = running_mean
         .mul_scalar(keep)?
         .add(&batch_mean.mul_scalar(momentum)?)?
+        .to_dtype(dtype)?
         .detach();
     let variance = running_var
         .mul_scalar(keep)?
         .add(&batch_var.mul_scalar(momentum)?)?
+        .to_dtype(dtype)?
         .detach();
     Ok((out, Some((mean, variance))))
 }

@@ -66,7 +66,6 @@
 
 use crate::autograd::{BackwardFn, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
-use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
@@ -342,28 +341,15 @@ fn fold_all_wide(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor>
     if !matches!(kind, ReduceOp::Sum) {
         require_non_empty_all(op, x)?;
     }
-    let accumulation_dtype = x.dtype().accumulation_dtype();
-    let mut cur = if accumulation_dtype != x.dtype() {
-        x.to_dtype(accumulation_dtype)?
-    } else {
-        x.clone()
-    };
+    let mut cur = x.to_dtype(x.dtype().accumulation_dtype())?;
     for axis in (0..x.rank()).rev() {
         cur = axis_reduce(op, kind, &cur, axis, false)?;
     }
     Ok(cur)
 }
 
-fn narrow_all(value: Tensor, dtype: DType) -> Result<Tensor> {
-    if value.dtype() == dtype {
-        Ok(value)
-    } else {
-        value.to_dtype(dtype)
-    }
-}
-
 fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
-    narrow_all(fold_all_wide(op, kind, x)?, x.dtype())
+    fold_all_wide(op, kind, x)?.to_dtype(x.dtype())
 }
 
 /// The shared body of `var`/`var_keepdim`/`std`/`std_keepdim`: the mean of the
@@ -371,10 +357,15 @@ fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
 /// the gradient — including the path through the mean, which is what makes it
 /// exactly `2(xᵢ − x̄)/(n−1)` — comes out of the engine, not a hand-written
 /// closure).
-fn variance(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+///
+/// The result stays in the accumulation dtype: a squared `f16` deviation
+/// overflows from 256 up, long before the variance or its root need to. The
+/// callers narrow once, at the end.
+fn variance_wide(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
     require_float(op, x)?;
     let n = x.dims()[axis];
     require_correction(op, n)?;
+    let x = x.to_dtype(x.dtype().accumulation_dtype())?;
     let deviation = x.sub(&x.mean_keepdim(axis as isize)?)?;
     let squares = deviation.mul(&deviation)?;
     let summed = if keepdim {
@@ -385,17 +376,18 @@ fn variance(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<
     summed.div_scalar((n - 1) as f64)
 }
 
-/// The whole-tensor variance, same contract as [`variance`].
+/// The whole-tensor variance, same contract as [`variance_wide`].
 fn variance_all_wide(op: &'static str, x: &Tensor) -> Result<Tensor> {
     require_float(op, x)?;
     let n = x.num_elements();
     require_correction(op, n)?;
+    let x = x.to_dtype(x.dtype().accumulation_dtype())?;
     let deviation = x.sub(&x.mean_all()?)?;
     fold_all_wide(op, ReduceOp::Sum, &deviation.mul(&deviation)?)?.div_scalar((n - 1) as f64)
 }
 
 fn variance_all(op: &'static str, x: &Tensor) -> Result<Tensor> {
-    narrow_all(variance_all_wide(op, x)?, x.dtype())
+    variance_all_wide(op, x)?.to_dtype(x.dtype())
 }
 
 /// `total^(1/p)`, the outer root of `norm` (over `Σ|x|ᵖ`) and `std` (over the
@@ -609,10 +601,9 @@ impl Tensor {
     pub fn mean_all(&self) -> Result<Tensor> {
         const OP: &str = "mean_all";
         require_non_empty_all(OP, self)?;
-        narrow_all(
-            fold_all_wide(OP, ReduceOp::Sum, self)?.div_scalar(self.num_elements() as f64)?,
-            self.dtype(),
-        )
+        fold_all_wide(OP, ReduceOp::Sum, self)?
+            .div_scalar(self.num_elements() as f64)?
+            .to_dtype(self.dtype())
     }
 
     // ---- max / min -------------------------------------------------------
@@ -757,7 +748,7 @@ impl Tensor {
     pub fn var(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "var";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, false)
+        variance_wide(OP, self, ax, false)?.to_dtype(self.dtype())
     }
 
     /// Variance over `axis` (`correction = 1`), keeping the axis at size 1.
@@ -767,7 +758,7 @@ impl Tensor {
     pub fn var_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "var_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, true)
+        variance_wide(OP, self, ax, true)?.to_dtype(self.dtype())
     }
 
     /// Variance of every element (`correction = 1`), as a rank-0 scalar.
@@ -788,7 +779,7 @@ impl Tensor {
     pub fn std(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        root(OP, &variance(OP, self, ax, false)?, 2.0)
+        root(OP, &variance_wide(OP, self, ax, false)?, 2.0)?.to_dtype(self.dtype())
     }
 
     /// Standard deviation over `axis` (`correction = 1`), keeping the axis at
@@ -799,7 +790,7 @@ impl Tensor {
     pub fn std_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        root(OP, &variance(OP, self, ax, true)?, 2.0)
+        root(OP, &variance_wide(OP, self, ax, true)?, 2.0)?.to_dtype(self.dtype())
     }
 
     /// Standard deviation of every element (`correction = 1`), as a rank-0
@@ -809,7 +800,7 @@ impl Tensor {
     /// As [`var`](Tensor::var).
     pub fn std_all(&self) -> Result<Tensor> {
         const OP: &str = "std_all";
-        narrow_all(root(OP, &variance_all_wide(OP, self)?, 2.0)?, self.dtype())
+        root(OP, &variance_all_wide(OP, self)?, 2.0)?.to_dtype(self.dtype())
     }
 
     // ---- softmax ---------------------------------------------------------
@@ -945,13 +936,16 @@ impl Tensor {
                 t.sum(ax as isize)
             }
         };
-        if p == 1.0 {
-            return reduce_axis(&self.abs()?);
-        }
-        if p == 2.0 {
-            return root(op, &reduce_axis(&self.mul(self)?)?, p);
-        }
-        root(op, &reduce_axis(&self.abs()?.pow(p)?)?, p)
+        // The powers are what outgrow a narrow dtype, not the norm itself.
+        let x = self.to_dtype(self.dtype().accumulation_dtype())?;
+        let norm = if p == 1.0 {
+            reduce_axis(&x.abs()?)?
+        } else if p == 2.0 {
+            root(op, &reduce_axis(&x.mul(&x)?)?, p)?
+        } else {
+            root(op, &reduce_axis(&x.abs()?.pow(p)?)?, p)?
+        };
+        norm.to_dtype(self.dtype())
     }
 
     // ---- argmax / argmin -------------------------------------------------

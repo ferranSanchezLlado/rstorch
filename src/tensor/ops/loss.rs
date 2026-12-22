@@ -378,7 +378,9 @@ impl Tensor {
         // Detached forward (see the module docs): one fused node, not a
         // sub/mul/sum graph.
         let diff = self.detach().sub(&target.detach())?;
-        let out = diff.mul(&diff)?.mean_all()?;
+        // One residual's square can overflow a dtype that holds their mean.
+        let wide = diff.to_dtype(diff.dtype().accumulation_dtype())?;
+        let out = wide.mul(&wide)?.mean_all()?.to_dtype(self.dtype())?;
 
         let scale = 2.0 / n as f64;
         // `d(pred)` and `d(target)` are exact negatives of one another.

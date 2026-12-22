@@ -16,6 +16,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `norm`, `var`, `std`, `mse_loss`, `RMSNorm`, `BatchNorm2d` and multi-axis
+  `LayerNorm` square `F16`/`BF16` values in `F32` and narrow the result once.
+  Inputs above 255 used to overflow to infinity or normalize to zeros. The
+  dtypes of parameters, buffers and outputs are unchanged.
 - The gradients of `norm` at a line of zeros, `std` at a constant line, and
   `pow(0.0)` at zero are zero instead of NaN. One all-zero row no longer turns
   the weights into NaN behind a finite loss.
