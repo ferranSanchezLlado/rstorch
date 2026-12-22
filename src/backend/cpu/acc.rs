@@ -27,7 +27,7 @@
 use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Sub};
 
-use crate::dtype::Element;
+use crate::dtype::{Element, bf16_from_f64, f16_from_f64};
 
 /// Wide-accumulator arithmetic for the reduction, matmul, conv/pool, and
 /// index-accumulation kernels. See the [module docs](self) for which types
@@ -109,8 +109,8 @@ macro_rules! impl_sum_element {
     };
 }
 
-impl_sum_element!(half::f16, f64, half::f16::to_f64, half::f16::from_f64);
-impl_sum_element!(half::bf16, f64, half::bf16::to_f64, half::bf16::from_f64);
+impl_sum_element!(half::f16, f64, half::f16::to_f64, f16_from_f64);
+impl_sum_element!(half::bf16, f64, half::bf16::to_f64, bf16_from_f64);
 impl_sum_element!(f32, f64, f64::from, |total| total as f32);
 impl_sum_element!(f64, f64, |x| x, |total| total);
 impl_sum_element!(i64, i64, |x| x, |total| total);

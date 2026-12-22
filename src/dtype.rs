@@ -145,6 +145,32 @@ pub trait Element: sealed::Sealed + Copy + Send + Sync + std::fmt::Debug + 'stat
     fn from_acc(acc: Self::Acc) -> Self;
 }
 
+/// `v` rounded to the nearest `f16`, ties to even.
+pub(crate) fn f16_from_f64(v: f64) -> half::f16 {
+    half::f16::from_f32(sticky_f32(v))
+}
+
+/// `v` rounded to the nearest `bf16`, ties to even.
+pub(crate) fn bf16_from_f64(v: f64) -> half::bf16 {
+    half::bf16::from_f32(sticky_f32(v))
+}
+
+/// `v` as an `f32` that still rounds to the right 16-bit float: an inexact
+/// value is truncated and its lowest bit set, which records "not a tie" where
+/// rounding to nearest could land on one. An `f32` value comes back unchanged.
+///
+/// `half`'s direct `f64` conversions ignore the low 32 mantissa bits, so they
+/// round values just above a tie down.
+fn sticky_f32(v: f64) -> f32 {
+    let near = v as f32;
+    let back = f64::from(near);
+    if back == v || v.is_nan() {
+        return near;
+    }
+    let truncated = near.to_bits() - u32::from(back.abs() > v.abs());
+    f32::from_bits(truncated | 1)
+}
+
 /// Crate-private host ↔ [`CpuStorage`] plumbing, kept **off** the public
 /// [`Element`] trait so the crate-internal `CpuStorage` never leaks into the
 /// public interface. It is reached instead through the unnameable seal

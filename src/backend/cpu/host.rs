@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::cpu_storage;
 use crate::backend::View;
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_all};
-use crate::dtype::DType;
+use crate::dtype::{DType, bf16_from_f64, f16_from_f64};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::storage::{CpuStorage, Storage};
@@ -389,9 +389,9 @@ pub(crate) fn cast(x: View<'_>, to: DType) -> Storage {
         (DType::F32, DType::F64) => convert(&src, |e: f32| f64::from(e)),
         (DType::F64, DType::F32) => convert(&src, |e: f64| e as f32),
         (DType::F16, DType::F64) => convert(&src, half::f16::to_f64),
-        (DType::F64, DType::F16) => convert(&src, half::f16::from_f64),
+        (DType::F64, DType::F16) => convert(&src, f16_from_f64),
         (DType::BF16, DType::F64) => convert(&src, half::bf16::to_f64),
-        (DType::F64, DType::BF16) => convert(&src, half::bf16::from_f64),
+        (DType::F64, DType::BF16) => convert(&src, bf16_from_f64),
 
         // Float <-> I64.
         (DType::F64, DType::I64) => convert(&src, |e: f64| e as i64),
@@ -940,6 +940,27 @@ mod tests {
                 let want = values.map(|v| through(to, through(from, v)));
                 assert_eq!(back.as_slice(), want, "{from} -> {to}");
             }
+        }
+    }
+
+    /// Just off a midpoint, by less than `f32` can see: the bits that break the
+    /// tie are the ones a careless narrowing drops.
+    #[test]
+    fn f64_casts_round_correctly_beside_a_midpoint() {
+        for (to, half_step) in [(DType::BF16, 2f64.powi(-8)), (DType::F16, 2f64.powi(-11))] {
+            let step = 2.0 * half_step;
+            let hair = 2f64.powi(-45);
+            let above = 1.0 + half_step + hair;
+            let values = vec![above, -above, 1.0 + half_step, 1.0 + half_step - hair];
+            let layout = Layout::contiguous([4]).unwrap();
+            let wide = Storage::Cpu(CpuStorage::F64(Arc::new(values)));
+            let narrow = cast(View::new(&wide, &layout), to);
+            let back = cast(View::new(&narrow, &layout), DType::F64);
+            let CpuStorage::F64(back) = cpu(&back) else {
+                panic!("expected F64")
+            };
+            let want = [1.0 + step, -1.0 - step, 1.0, 1.0];
+            assert_eq!(back.as_slice(), want, "{to}");
         }
     }
 
