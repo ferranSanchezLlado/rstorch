@@ -1,0 +1,839 @@
+use std::sync::{Mutex, MutexGuard, atomic::Ordering};
+
+use super::{COMMIT_THRESHOLD, INSTRUMENTATION};
+use crate::backend::{FusedOp, View, dispatch};
+use crate::layout::Layout;
+use crate::nn::{Forward, Linear, Mode, Param};
+use crate::optim::AdamW;
+use crate::rng::Rng;
+use crate::{DType, Device, Error, Tensor};
+
+const METAL: Device = Device::Metal(0);
+static HARDWARE_LANE: Mutex<()> = Mutex::new(());
+
+/// Serialize hardware tests, but make ordinary no-GPU development runs
+/// pass cleanly. A poisoned lane means an earlier hardware test already
+/// reported the real failure; skipping the rest avoids a misleading
+/// cascade of `PoisonError`s.
+fn hardware_lane() -> Option<MutexGuard<'static, ()>> {
+    if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_some() {
+        eprintln!("skipping Metal hardware test: RSTORCH_SKIP_METAL_TESTS is set");
+        return None;
+    }
+    let guard = match HARDWARE_LANE.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            eprintln!("skipping Metal hardware test: shared hardware lane is poisoned");
+            return None;
+        }
+    };
+    Tensor::zeros([1], DType::F32, &METAL).unwrap_or_else(|error| {
+        panic!(
+            "Metal is enabled but device initialization failed: {error}. Set \
+             RSTORCH_SKIP_METAL_TESTS=1 only when this test environment intentionally has no Metal device"
+        )
+    });
+    Some(guard)
+}
+
+#[test]
+fn storage_transfer_and_strided_copy_run_on_hardware() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], &METAL)
+        .expect("Metal device 0 must exist in the hardware lane");
+    assert_eq!(x.device(), METAL);
+    assert_eq!(x.dtype(), DType::F32);
+    assert_eq!(
+        x.transpose(0, 1).unwrap().to_vec::<f32>().unwrap(),
+        vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+    );
+}
+
+#[test]
+fn cat_and_stack_are_device_side() {
+    let Some(_lane) = hardware_lane() else { return };
+    let a = Tensor::from_vec(vec![1i64, 2], [2], &METAL).unwrap();
+    let b = Tensor::from_vec(vec![3i64, 4], [2], &METAL).unwrap();
+    assert_eq!(
+        Tensor::cat(&[&a, &b], 0).unwrap().to_vec::<i64>().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        Tensor::stack(&[&a, &b], 1)
+            .unwrap()
+            .to_vec::<i64>()
+            .unwrap(),
+        vec![1, 3, 2, 4]
+    );
+}
+
+#[test]
+fn invalid_ordinal_is_a_structured_backend_error() {
+    let err = Tensor::zeros([1], DType::F32, &Device::Metal(usize::MAX));
+    assert!(matches!(
+        err,
+        Err(Error::Backend {
+            op: "metal_device",
+            ..
+        })
+    ));
+}
+
+/// `expected` names the backend that was asked for; `got` names the
+/// storage that actually turned up. Reporting `view.device()` on both
+/// sides printed "expected cpu, got cpu" and never mentioned Metal at
+/// all, so the two sides are pinned here to differ. `copy_strided`
+/// rejects before it touches the device, so this leaves no bounds
+/// verdict queued for a sibling test to trip over.
+#[test]
+fn device_mismatch_names_the_backend_that_was_asked_for() {
+    let Some(_lane) = hardware_lane() else { return };
+    let host = Tensor::from_vec(vec![1.0f32, 2.0], [2], &Device::Cpu).unwrap();
+    let Err(error) = dispatch::backend(METAL).copy_strided(host.view()) else {
+        panic!("the Metal backend must not read CPU storage")
+    };
+    assert_eq!(
+        error.to_string(),
+        "copy_strided: device mismatch: expected metal:0, got cpu"
+    );
+    let Error::DeviceMismatch { op, expected, got } = error else {
+        panic!("a CPU view must be refused with a device mismatch")
+    };
+    assert_eq!(op, "copy_strided");
+    assert_eq!(expected, METAL);
+    assert_eq!(got, Device::Cpu);
+    assert_ne!(expected, got);
+}
+
+#[test]
+fn required_backend_table_matches_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    let report = crate::backend::conformance::run_device(METAL);
+    eprintln!(
+        "Metal conformance: {} matched, {} expected unsupported, {} unexpected skips, {} failed",
+        report.matched.len(),
+        report.expected_unsupported.len(),
+        report.skipped.len(),
+        report.failures.len()
+    );
+    assert!(
+        report.skipped.is_empty(),
+        "unexpected skips: {:?}",
+        report.skipped
+    );
+    assert!(
+        report.failures.is_empty(),
+        "Metal conformance failures:\n{}",
+        report.failures.join("\n")
+    );
+}
+
+/// A dtype this backend cannot honor must be an `Unsupported`, never any
+/// other error.
+///
+/// The whole "loudly declined vs. actually failed" distinction the
+/// conformance runner draws — and the op layer's fallback to a composed
+/// form for a fused variant — keys off this one error variant. `binary`
+/// used to fall through to the shared `encode_binary` path for `Bool`,
+/// where the missing `binary_bool` shader surfaced as a `Backend`
+/// shader-lookup error instead; the harness never noticed, because the CPU
+/// reference declines the same row first and the runner short-circuits on
+/// whichever side reports `Unsupported`.
+#[test]
+fn declined_dtypes_report_unsupported_and_not_another_error() {
+    let Some(_lane) = hardware_lane() else { return };
+    let mask = Tensor::from_vec(vec![true, false, true, true], [2, 2], &METAL).unwrap();
+    let other = Tensor::from_vec(vec![true, true, false, true], [2, 2], &METAL).unwrap();
+    for (label, result) in [
+        ("add", mask.add(&other)),
+        ("sub", mask.sub(&other)),
+        ("mul", mask.mul(&other)),
+        ("div", mask.div(&other)),
+        ("maximum", mask.maximum(&other)),
+        ("minimum", mask.minimum(&other)),
+        ("add_scalar", mask.add_scalar(1.0)),
+        ("neg", mask.neg()),
+        ("matmul", mask.matmul(&other)),
+        ("sum", mask.sum(0)),
+        ("argmax", mask.argmax(0)),
+    ] {
+        match result {
+            Err(Error::Unsupported { .. }) => {}
+            Err(other) => panic!("{label} on Bool must be Unsupported, got {other:?}"),
+            Ok(_) => panic!("{label} on Bool must be declined"),
+        }
+    }
+    // …and a dtype the device has no storage for is refused at the door.
+    for dtype in [DType::BF16, DType::F64] {
+        assert!(matches!(
+            Tensor::zeros([2], dtype, &METAL),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+}
+
+/// `tanh` saturates to ±1 at the infinities, on both backends.
+///
+/// MSL evaluates `tanh`'s positive branch as `(exp(2x)-1)/(exp(2x)+1)`,
+/// which is `inf/inf` — a NaN — at `+inf`, while `-inf` correctly gives
+/// `-1`. The asymmetry is what makes it survive casual testing: a
+/// saturated activation turned into a NaN on Metal and into a `1.0` on
+/// CPU, so the same model diverged on one backend only. NaN must still
+/// propagate.
+#[test]
+fn saturating_tanh_matches_the_cpu_through_the_overflow_region() {
+    let Some(_lane) = hardware_lane() else { return };
+    // The finite values matter as much as the infinities: MSL's tanh
+    // returned a silently wrong *0* on [43.75, 44.25] and NaN from 44.5 up,
+    // both of which an infinity-only test walks straight past. This steps
+    // through the whole broken region and across the saturation threshold
+    // the kernel now uses.
+    let mut data = vec![f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -0.0];
+    let mut probe = 9.0f32;
+    while probe <= 45.0 {
+        data.push(probe);
+        data.push(-probe);
+        probe += 0.25;
+    }
+    let n = data.len();
+    let run = |device: &Device| {
+        Tensor::from_vec(data.clone(), [n], device)
+            .unwrap()
+            .tanh()
+            .unwrap()
+            .to_device(&Device::Cpu)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+    };
+    let cpu = run(&Device::Cpu);
+    let metal = run(&METAL);
+
+    // Metal must agree with the CPU reference bit for bit. Note tanh(9) is
+    // 0.99999994 in f32, not 1.0, so "saturates" is only asserted where it
+    // is actually true — the differential is what covers the rest.
+    for (i, &v) in data.iter().enumerate() {
+        if cpu[i].is_nan() && metal[i].is_nan() {
+            continue;
+        }
+        assert_eq!(
+            cpu[i].to_bits(),
+            metal[i].to_bits(),
+            "tanh({v}): cpu {} vs metal {}",
+            cpu[i],
+            metal[i]
+        );
+    }
+    assert_eq!(cpu[0], 1.0, "tanh(+inf) must saturate to 1");
+    assert_eq!(cpu[1], -1.0, "tanh(-inf) must saturate to -1");
+    assert!(cpu[2].is_nan(), "tanh(NaN) must stay NaN");
+    assert_eq!(cpu[3], 0.0, "tanh(0) must be 0");
+    assert_eq!(
+        cpu[4].to_bits(),
+        (-0.0f32).to_bits(),
+        "tanh(-0) keeps its sign"
+    );
+    // The values that were wrong before: 0 on [43.75, 44.25], NaN above.
+    for (i, &v) in data.iter().enumerate().skip(5) {
+        if v.abs() >= 10.0 {
+            let want = if v > 0.0 { 1.0 } else { -1.0 };
+            assert_eq!(metal[i], want, "tanh({v}) must saturate to {want}");
+        }
+    }
+}
+
+#[test]
+fn async_submission_batches_defers_waits_and_reaps() {
+    let Some(_lane) = hardware_lane() else { return };
+    let before_dispatch = INSTRUMENTATION.dispatches.load(Ordering::Relaxed);
+    let before_commit = INSTRUMENTATION.commits.load(Ordering::Relaxed);
+    let before_wait = INSTRUMENTATION.waits.load(Ordering::Relaxed);
+    let mut value = Tensor::ones([16], DType::F32, &METAL).unwrap();
+    for _ in 0..COMMIT_THRESHOLD + 8 {
+        value = value.add_scalar(1.0).unwrap();
+    }
+    assert_eq!(
+        INSTRUMENTATION.waits.load(Ordering::Relaxed),
+        before_wait,
+        "device-ordered operations must not wait"
+    );
+    assert!(
+        INSTRUMENTATION.commits.load(Ordering::Relaxed) > before_commit,
+        "the threshold must commit without waiting"
+    );
+    assert_eq!(
+        value.to_vec::<f32>().unwrap(),
+        vec![(COMMIT_THRESHOLD + 9) as f32; 16]
+    );
+    assert!(INSTRUMENTATION.waits.load(Ordering::Relaxed) > before_wait);
+    assert!(
+        INSTRUMENTATION.dispatches.load(Ordering::Relaxed) - before_dispatch
+            >= COMMIT_THRESHOLD + 8
+    );
+    assert!(
+        INSTRUMENTATION
+            .max_dispatches_per_buffer
+            .load(Ordering::Relaxed)
+            >= COMMIT_THRESHOLD
+    );
+    let context = super::context(0).unwrap();
+    let submission = context.submission.lock().unwrap();
+    assert!(submission.open.is_none());
+    assert!(
+        submission.pending.is_empty(),
+        "host read must reap pending buffers"
+    );
+    drop(submission);
+    eprintln!(
+        "async counters: dispatches={}, commits={}, waits={}, max_dispatches_per_buffer={}, max_pending={}",
+        INSTRUMENTATION.dispatches.load(Ordering::Relaxed) - before_dispatch,
+        INSTRUMENTATION.commits.load(Ordering::Relaxed) - before_commit,
+        INSTRUMENTATION.waits.load(Ordering::Relaxed) - before_wait,
+        INSTRUMENTATION
+            .max_dispatches_per_buffer
+            .load(Ordering::Relaxed),
+        INSTRUMENTATION.max_pending.load(Ordering::Relaxed),
+    );
+}
+
+#[test]
+fn cat_and_stack_do_not_cross_the_host_boundary() {
+    let Some(_lane) = hardware_lane() else { return };
+    let input_count = INSTRUMENTATION.transfer_in.load(Ordering::Relaxed);
+    let output_count = INSTRUMENTATION.transfer_out.load(Ordering::Relaxed);
+    let a = Tensor::ones([2, 3], DType::F32, &METAL).unwrap();
+    let b = Tensor::full([2, 3], 2.0, DType::F32, &METAL).unwrap();
+    let cat = Tensor::cat(&[&a, &b], 0).unwrap();
+    let stack = Tensor::stack(&[&a, &b], 1).unwrap();
+    assert_eq!(cat.device(), METAL);
+    assert_eq!(stack.device(), METAL);
+    assert_eq!(
+        INSTRUMENTATION.transfer_in.load(Ordering::Relaxed),
+        input_count
+    );
+    assert_eq!(
+        INSTRUMENTATION.transfer_out.load(Ordering::Relaxed),
+        output_count
+    );
+}
+
+#[test]
+fn fused_mixed_layer_norm_and_optimizers_match_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    let metal = dispatch::backend(METAL);
+    let cpu = dispatch::backend(Device::Cpu);
+
+    let x = Tensor::from_vec(
+        vec![
+            half::f16::from_f32(1.0),
+            half::f16::from_f32(2.0),
+            half::f16::from_f32(4.0),
+            half::f16::from_f32(-1.0),
+            half::f16::from_f32(0.5),
+            half::f16::from_f32(3.0),
+        ],
+        [2, 3],
+        &METAL,
+    )
+    .unwrap();
+    let weight = Tensor::ones([3], DType::F16, &METAL).unwrap();
+    let bias = Tensor::zeros([3], DType::F16, &METAL).unwrap();
+    let outputs = metal
+        .fused(
+            FusedOp::LayerNorm,
+            &[x.view(), weight.view(), bias.view()],
+            &[1e-5, 1.0],
+        )
+        .unwrap();
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(outputs[0].dtype(), DType::F16);
+    assert_eq!(outputs[1].dtype(), DType::F32);
+    assert_eq!(outputs[2].dtype(), DType::F32);
+
+    let layouts = [
+        Layout::contiguous([2, 3]).unwrap(),
+        Layout::contiguous([2, 3]).unwrap(),
+        Layout::contiguous([2, 1]).unwrap(),
+    ];
+    let y = metal
+        .transfer_out(View::new(&outputs[0], &layouts[0]))
+        .unwrap();
+    let xhat = metal
+        .transfer_out(View::new(&outputs[1], &layouts[1]))
+        .unwrap();
+    let inv = metal
+        .transfer_out(View::new(&outputs[2], &layouts[2]))
+        .unwrap();
+    assert_eq!(y.dtype(), DType::F16);
+    assert_eq!(xhat.dtype(), DType::F32);
+    assert_eq!(inv.dtype(), DType::F32);
+
+    let host_param = crate::storage::CpuStorage::F16(std::sync::Arc::new(vec![
+        half::f16::from_f32(1.0),
+        half::f16::from_f32(2.0),
+    ]));
+    let host_grad = crate::storage::CpuStorage::F16(std::sync::Arc::new(vec![
+        half::f16::from_f32(0.5),
+        half::f16::from_f32(-0.25),
+    ]));
+    for backend in [cpu, metal] {
+        let p = backend.transfer_in(host_param.clone()).unwrap();
+        let g = backend.transfer_in(host_grad.clone()).unwrap();
+        let layout = Layout::contiguous([2]).unwrap();
+        let next = backend
+            .fused(
+                FusedOp::SgdStep,
+                &[View::new(&p, &layout), View::new(&g, &layout)],
+                &[0.1, 0.9, 0.0],
+            )
+            .unwrap();
+        assert_eq!(next.len(), 2);
+        let values = backend.transfer_out(View::new(&next[0], &layout)).unwrap();
+        let crate::storage::CpuStorage::F16(values) = values else {
+            panic!("fused SGD changed parameter dtype")
+        };
+        assert!((values[0].to_f32() - 0.950_2).abs() < 2e-3);
+        assert!((values[1].to_f32() - 2.025).abs() < 2e-3);
+    }
+}
+
+#[test]
+fn conv_and_pool_backward_execute_on_metal() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::from_vec(
+        vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1, 1, 3, 3],
+        &METAL,
+    )
+    .unwrap()
+    .traced()
+    .unwrap();
+    let w = Tensor::from_vec(vec![1.0f32, -1.0, 0.5, 2.0], [1, 1, 2, 2], &METAL)
+        .unwrap()
+        .traced()
+        .unwrap();
+    let loss = x
+        .conv2d(&w, (1, 1), (0, 0), (1, 1))
+        .unwrap()
+        .sum_all()
+        .unwrap();
+    let grads = loss.backward().unwrap();
+    assert_eq!(
+        grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
+        vec![1.0, 0.0, -1.0, 1.5, 2.5, 1.0, 0.5, 2.5, 2.0]
+    );
+    assert_eq!(
+        grads.wrt_input(&w).unwrap().to_vec::<f32>().unwrap(),
+        vec![12.0, 16.0, 24.0, 28.0]
+    );
+
+    let pooled = x.max_pool2d((2, 2), (1, 1), (0, 0)).unwrap();
+    let pool_grads = pooled.sum_all().unwrap().backward().unwrap();
+    assert_eq!(
+        pool_grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+    );
+
+    let avg = x.avg_pool2d((2, 2), (1, 1), (0, 0)).unwrap();
+    let avg_grads = avg.sum_all().unwrap().backward().unwrap();
+    assert_eq!(
+        avg_grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
+        vec![0.25, 0.5, 0.25, 0.5, 1.0, 0.5, 0.25, 0.5, 0.25]
+    );
+}
+
+/// Bounds violations are reported with the same content as CPU, but at the
+/// next **host boundary** rather than from the indexing call — see
+/// [`Validation`] for why the synchronous check was removed.
+///
+/// Each case therefore encodes the bad op, then forces a host read and
+/// expects the verdict there. Collecting a verdict also clears the queue,
+/// so the cases do not contaminate each other.
+#[test]
+fn index_family_reports_public_bounds_errors() {
+    let Some(_lane) = hardware_lane() else { return };
+    let backend = dispatch::backend(METAL);
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
+
+    // Read any device tensor back; the pending verdict surfaces here.
+    let host_boundary = || x.to_vec::<f32>();
+
+    for index in [-1i64, 3] {
+        let indices = Tensor::from_vec(vec![index], [1], &METAL).unwrap();
+        // The op itself now succeeds: it has only *encoded* the check.
+        let selected = x.index_select(0, &indices).unwrap();
+        assert!(matches!(
+            selected.to_vec::<f32>(),
+            Err(Error::IndexOutOfBounds {
+                op: "index_select",
+                index: got,
+                axis: 0,
+                size: 3,
+            }) if got == index
+        ));
+
+        let base = Tensor::zeros([3], DType::F32, &METAL).unwrap();
+        let src = Tensor::ones([1], DType::F32, &METAL).unwrap();
+        backend
+            .index_add(base.view(), 0, indices.view(), src.view())
+            .expect("index_add encodes its check rather than resolving it");
+        assert!(matches!(
+            host_boundary(),
+            Err(Error::IndexOutOfBounds { op: "index_add", index: got, .. }) if got == index
+        ));
+    }
+
+    let matrix = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &METAL).unwrap();
+    for index in [-1i64, 2] {
+        let bad = Tensor::from_vec(vec![0i64, index], [1, 2], &METAL).unwrap();
+        let gathered = matrix.gather(1, &bad).unwrap();
+        assert!(matches!(
+            gathered.to_vec::<f32>(),
+            Err(Error::IndexOutOfBounds { op: "gather", index: got, .. }) if got == index
+        ));
+
+        let src = Tensor::ones([1, 2], DType::F32, &METAL).unwrap();
+        backend
+            .scatter_add(matrix.view(), 1, bad.view(), src.view())
+            .expect("scatter_add encodes its check rather than resolving it");
+        assert!(matches!(
+            host_boundary(),
+            Err(Error::IndexOutOfBounds { op: "scatter_add", index: got, .. }) if got == index
+        ));
+    }
+
+    // The queue is clean once every verdict has been collected, so a valid
+    // program that follows is unaffected by the failures above.
+    assert_eq!(host_boundary().unwrap(), vec![1.0, 2.0, 3.0]);
+}
+
+/// A single host boundary resolves a whole batch of encoded checks and
+/// reports the **first** failure in program order, not the last.
+#[test]
+fn deferred_bounds_checks_batch_and_report_in_program_order() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
+    let good = Tensor::from_vec(vec![0i64], [1], &METAL).unwrap();
+    let first_bad = Tensor::from_vec(vec![7i64], [1], &METAL).unwrap();
+    let second_bad = Tensor::from_vec(vec![9i64], [1], &METAL).unwrap();
+
+    // Three indexed ops encoded back to back, none of them synchronizing.
+    let _ = x.index_select(0, &good).unwrap();
+    let _ = x.index_select(0, &first_bad).unwrap();
+    let _ = x.index_select(0, &second_bad).unwrap();
+
+    assert!(matches!(
+        x.to_vec::<f32>(),
+        Err(Error::IndexOutOfBounds { index: 7, .. })
+    ));
+    assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
+}
+
+/// [`Device::synchronize`] and [`Tensor::realize`] exist to drain the
+/// batched queue and surface a deferred verdict *before* a host read.
+/// The test above forces the queue with `to_vec`, which is the path that
+/// already worked; these two are the explicit flush, and nothing else
+/// exercises them on hardware.
+///
+/// Under `hardware_lane()` because the validation queue is device-global:
+/// a verdict left undrained here would surface inside whichever test ran
+/// next.
+#[test]
+fn an_explicit_flush_reports_a_deferred_bounds_verdict() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
+    let bad = Tensor::from_vec(vec![7i64], [1], &METAL).unwrap();
+    let _ = x.index_select(0, &bad).unwrap();
+
+    // No host read above: the verdict is encoded but unread, and the
+    // flush is what has to produce it.
+    assert!(matches!(
+        METAL.synchronize(),
+        Err(Error::IndexOutOfBounds { index: 7, .. })
+    ));
+    // Collected, not sticky — the device is usable again.
+    METAL.synchronize().unwrap();
+    assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
+
+    // `Tensor::realize` is the same flush spelled on a tensor.
+    let y = Tensor::from_vec(vec![4.0f32, 5.0], [2], &METAL).unwrap();
+    let worse = Tensor::from_vec(vec![9i64], [1], &METAL).unwrap();
+    let _ = y.index_select(0, &worse).unwrap();
+    assert!(matches!(
+        y.realize(),
+        Err(Error::IndexOutOfBounds { index: 9, .. })
+    ));
+    y.realize().unwrap();
+    assert_eq!(y.to_vec::<f32>().unwrap(), vec![4.0, 5.0]);
+}
+
+#[test]
+fn gelu_matches_cpu_on_adversarial_inputs() {
+    let Some(_lane) = hardware_lane() else { return };
+    let mut values: Vec<f32> = (-12_000..=12_000)
+        .map(|value| value as f32 / 1000.0)
+        .collect();
+    values.extend([
+        -12.0f32,
+        -8.0,
+        -5.0,
+        -3.0,
+        -1.0,
+        -0.1,
+        -1e-4,
+        -f32::EPSILON,
+        0.0,
+        f32::EPSILON,
+        1e-4,
+        0.1,
+        1.0,
+        3.0,
+        5.0,
+        8.0,
+        12.0,
+    ]);
+    let cpu = Tensor::from_vec(values.clone(), [values.len()], &Device::Cpu)
+        .unwrap()
+        .gelu()
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
+    let metal = Tensor::from_vec(values.clone(), [cpu.len()], &METAL)
+        .unwrap()
+        .gelu()
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
+    let mut max_abs = 0.0f32;
+    let mut max_ulp = 0u32;
+    for (index, ((&input, &want), &got)) in values.iter().zip(&cpu).zip(&metal).enumerate() {
+        max_abs = max_abs.max((want - got).abs());
+        if input.abs() <= 5.0
+            && want.abs() >= 1e-4
+            && want.is_sign_positive() == got.is_sign_positive()
+        {
+            max_ulp = max_ulp.max(want.to_bits().abs_diff(got.to_bits()));
+        }
+        assert!(
+            (want - got).abs() <= 2.0 * f32::EPSILON * want.abs().max(1.0),
+            "GELU element {index}: expected {want:?}, got {got:?}"
+        );
+    }
+    eprintln!("dense GELU sweep: max_abs={max_abs:e}, max_central_ulp={max_ulp}");
+}
+
+#[test]
+fn float_to_i64_casts_match_rust_saturation() {
+    let Some(_lane) = hardware_lane() else { return };
+    let values = vec![
+        f32::NAN,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::from_bits(0xdf00_0000),
+        f32::from_bits(0x5f00_0000),
+        f32::from_bits(0xdeff_ffff),
+        f32::from_bits(0x5eff_ffff),
+        f32::from_bits(0xdf00_0001),
+        f32::from_bits(0x5f00_0001),
+        -123.75,
+        -0.75,
+        0.75,
+        123.75,
+        16_777_216.0,
+    ];
+    let expected = Tensor::from_vec(values.clone(), [values.len()], &Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::I64)
+        .unwrap()
+        .to_vec::<i64>()
+        .unwrap();
+    let got = Tensor::from_vec(values, [expected.len()], &METAL)
+        .unwrap()
+        .to_dtype(DType::I64)
+        .unwrap()
+        .to_vec::<i64>()
+        .unwrap();
+    assert_eq!(got, expected);
+
+    let halves = vec![
+        half::f16::NAN,
+        half::f16::NEG_INFINITY,
+        half::f16::INFINITY,
+        half::f16::from_f32(-123.75),
+        half::f16::from_f32(-0.75),
+        half::f16::from_f32(0.75),
+        half::f16::from_f32(123.75),
+    ];
+    let expected = Tensor::from_vec(halves.clone(), [halves.len()], &Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::I64)
+        .unwrap()
+        .to_vec::<i64>()
+        .unwrap();
+    let got = Tensor::from_vec(halves, [expected.len()], &METAL)
+        .unwrap()
+        .to_dtype(DType::I64)
+        .unwrap()
+        .to_vec::<i64>()
+        .unwrap();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn checked_output_products_reject_overflow_without_allocating() {
+    assert!(matches!(
+        super::checked_product("test_grid", [usize::MAX, 2]),
+        Err(Error::InvalidArg {
+            op: "test_grid",
+            ..
+        })
+    ));
+    assert_eq!(
+        super::checked_product("test_grid", [3, 0, usize::MAX]).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn synchronization_error_drain_evaluates_every_pending_result() {
+    use std::cell::Cell;
+
+    let evaluated = Cell::new(0usize);
+    let result = super::drain_results((0..3).map(|index| {
+        evaluated.set(evaluated.get() + 1);
+        if index < 2 {
+            Err(Error::Backend {
+                op: if index == 0 { "first" } else { "second" },
+                msg: index.to_string(),
+            })
+        } else {
+            Ok(())
+        }
+    }));
+    assert_eq!(evaluated.get(), 3);
+    assert!(matches!(result, Err(Error::Backend { op: "first", .. })));
+}
+
+#[test]
+fn max_pool_first_tie_and_first_nan_own_gradient() {
+    let Some(_lane) = hardware_lane() else { return };
+    for values in [
+        vec![2.0f32, 2.0, 1.0, 0.0],
+        vec![f32::NAN, f32::NAN, 1.0, 0.0],
+    ] {
+        let run = |device| {
+            let x = Tensor::from_vec(values.clone(), [1, 1, 2, 2], &device)
+                .unwrap()
+                .traced()
+                .unwrap();
+            let y = x.max_pool2d((2, 2), (1, 1), (0, 0)).unwrap();
+            let forward = y.to_vec::<f32>().unwrap();
+            let grad = y
+                .sum_all()
+                .unwrap()
+                .backward()
+                .unwrap()
+                .wrt_input(&x)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            (forward, grad)
+        };
+        let cpu = run(Device::Cpu);
+        let metal = run(METAL);
+        assert_eq!(cpu.1, metal.1);
+        assert_eq!(metal.1, vec![1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(cpu.0[0].is_nan(), metal.0[0].is_nan());
+    }
+}
+
+#[test]
+fn f16_accumulators_remain_wide_on_hardware() {
+    let Some(_lane) = hardware_lane() else { return };
+    let ones = Tensor::ones([4096], DType::F16, &METAL).unwrap();
+    assert_eq!(ones.sum_all().unwrap().item().unwrap(), 4096.0);
+
+    let indices = Tensor::zeros([4096], DType::I64, &METAL).unwrap();
+    let base = Param::new(Tensor::zeros([1], DType::F16, &METAL).unwrap());
+    let selected = base
+        .get(Mode::TRAIN)
+        .index_select(0, &indices)
+        .unwrap()
+        .sum_all()
+        .unwrap();
+    let grads = selected.backward().unwrap();
+    assert_eq!(grads.wrt(&base).unwrap().item().unwrap(), 4096.0);
+}
+
+#[test]
+fn finite_differences_and_training_step_stay_device_resident() {
+    let Some(_lane) = hardware_lane() else { return };
+    let input = Tensor::from_vec(vec![0.25f32, -0.5, 1.0, 0.75], [2, 2], &METAL).unwrap();
+    crate::testing::check_grad(
+        |xs| xs[0].matmul(&xs[0].transpose(0, 1)?)?.gelu()?.sum_all(),
+        &[input],
+        1e-3,
+        3e-3,
+    )
+    .unwrap();
+
+    #[derive(rstorch::Module)]
+    struct Tiny {
+        linear: Linear,
+    }
+    impl Forward for Tiny {
+        type Output = Tensor;
+
+        fn forward(&mut self, x: &Tensor, mode: Mode) -> crate::Result<Tensor> {
+            self.linear.forward(x, mode)
+        }
+    }
+    let mut model = Tiny {
+        linear: Linear::new(2, 2, &METAL, &mut Rng::seed(3)).unwrap(),
+    };
+    let x = Tensor::from_vec(vec![1.0f32, 0.0, 0.0, 1.0], [2, 2], &METAL).unwrap();
+    let labels = Tensor::from_vec(vec![0i64, 1], [2], &METAL).unwrap();
+    let transfer_in = INSTRUMENTATION.transfer_in.load(Ordering::Relaxed);
+    let transfer_out = INSTRUMENTATION.transfer_out.load(Ordering::Relaxed);
+    let loss = model
+        .forward(&x, Mode::TRAIN)
+        .unwrap()
+        .cross_entropy(&labels)
+        .unwrap();
+    AdamW::new(0.01, 0.0)
+        .step(&mut model, loss.backward().unwrap())
+        .unwrap();
+    // The first Adam step allocates its initial moment state on-device.
+    // This constructor-side write is not a device-to-host fallback.
+    assert_eq!(
+        INSTRUMENTATION.transfer_in.load(Ordering::Relaxed),
+        transfer_in + 1
+    );
+    assert_eq!(
+        INSTRUMENTATION.transfer_out.load(Ordering::Relaxed),
+        transfer_out
+    );
+}
+
+#[test]
+fn multithreaded_streams_remain_ordered() {
+    let Some(_lane) = hardware_lane() else { return };
+    // Collecting first spawns every thread before any join, which is the
+    // point of the test: folding this into one iterator (as clippy
+    // suggests) would spawn-then-immediately-join threads one at a time.
+    #[allow(clippy::needless_collect)]
+    let threads: Vec<_> = (0..4)
+        .map(|thread| {
+            std::thread::spawn(move || {
+                let mut value = Tensor::full([32], thread as f64, DType::F32, &METAL).unwrap();
+                for _ in 0..16 {
+                    value = value.add_scalar(1.0).unwrap();
+                }
+                value.to_vec::<f32>().unwrap()
+            })
+        })
+        .collect();
+    for (thread, handle) in threads.into_iter().enumerate() {
+        assert_eq!(handle.join().unwrap(), vec![thread as f32 + 16.0; 32]);
+    }
+}
