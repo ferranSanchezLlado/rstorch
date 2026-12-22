@@ -5,9 +5,13 @@
 //! group-predicate tests match on `bias` and `norm`, which is the standard
 //! transformer recipe the design calls out.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::nn::visit::{Visitor, VisitorMut};
 use crate::nn::{Mode, Module, ModuleExt, Param};
 use crate::persist::Envelope;
 use crate::tensor::Tensor;
@@ -296,6 +300,78 @@ pub(crate) fn assert_an_exhausted_clock_outranks_an_invalid_hyperparameter<R: Ru
             .contains(&format!("{} step clock for parameter `head.bias`", R::NAME)),
         "{err}"
     );
+}
+
+/// A step must apply the hyperparameters it validated. Group predicates are
+/// arbitrary closures, so asking one a second time may get a different answer:
+/// this one answers "no" to exactly one evaluation per parameter and would put
+/// every later one into the group `invalid` configures.
+pub(crate) fn assert_a_step_resolves_each_group_once<R: Rule>(
+    build: impl Fn() -> Engine<R>,
+    invalid: impl Fn(R::Hyper) -> R::Hyper + Send + Sync + 'static,
+) {
+    let mut reference = Net::ones();
+    step_once(&mut build(), &mut reference);
+
+    let parameters = reference.snapshot().len();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mut opt = build();
+    opt.group(
+        move |_| counter.fetch_add(1, Ordering::Relaxed) >= parameters,
+        invalid,
+    );
+    let mut model = Net::ones();
+    step_once(&mut opt, &mut model);
+
+    assert_eq!(calls.load(Ordering::Relaxed), parameters);
+    assert_eq!(model.snapshot(), reference.snapshot());
+}
+
+/// Two parameters whose names trade places in the mutable walk once `swapped`.
+struct Swappable {
+    a: Param,
+    b: Param,
+    swapped: bool,
+}
+
+impl Module for Swappable {
+    fn visit(&self, v: &mut Visitor) {
+        v.param("a", &self.a);
+        v.param("b", &self.b);
+    }
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        let (a, b) = if self.swapped { ("b", "a") } else { ("a", "b") };
+        v.param(a, &mut self.a);
+        v.param(b, &mut self.b);
+    }
+}
+
+/// Hyperparameters are validated under the path the read walk reports. A
+/// mutable walk that reaches the same parameters under *other* paths is
+/// refused before anything moves.
+pub(crate) fn assert_a_renaming_mutable_walk_is_refused<R: Rule>(mut opt: Engine<R>) {
+    let mut model = Swappable {
+        a: Param::new(t(&[1.0])),
+        b: Param::new(t(&[2.0])),
+        swapped: false,
+    };
+    let grads = |model: &Swappable| {
+        let sum = model.a.get(Mode::TRAIN).add(&model.b.get(Mode::TRAIN));
+        sum.unwrap().sum_all().unwrap().backward().unwrap()
+    };
+    let weights = |model: &Swappable| (values(model.a.value()), values(model.b.value()));
+    let g = grads(&model);
+    opt.step(&mut model, g).unwrap();
+
+    model.swapped = true;
+    let (params, before) = (weights(&model), checkpoint(&opt, &model));
+    let g = grads(&model);
+    let err = opt.step(&mut model, g).unwrap_err();
+    assert!(matches!(err, Error::InvalidArg { op: "step", .. }), "{err}");
+    assert!(err.to_string().contains("walks disagree"), "{err}");
+    assert_eq!(weights(&model), params);
+    assert_eq!(checkpoint(&opt, &model), before);
 }
 
 /// A run checkpointed halfway and resumed by a *different* optimizer value must

@@ -163,6 +163,19 @@ pub(crate) struct ParamState<B> {
 /// by path: a parameter that moves in the module tree keeps its own moments.
 pub(crate) type States<B> = HashMap<GradKey, ParamState<B>>;
 
+/// What the pre-pass decided for one parameter, and the only source the update
+/// reads those values from.
+///
+/// Group predicates and overrides are arbitrary closures, so resolving them
+/// again during the mutating walk could yield values nobody range-checked.
+struct Planned<H> {
+    hyper: H,
+    /// The effective learning rate: the base rate times the group's scale.
+    lr: f64,
+    /// This parameter's own step count once the update lands.
+    clock: u64,
+}
+
 /// Everything one parameter's update formula is handed, with the parts that are
 /// the same for both optimizers already done.
 pub(crate) struct Update<'a, R: Rule> {
@@ -266,7 +279,8 @@ impl<R: Rule> Engine<R> {
             .map_or(0, |entry| entry.clock)
     }
 
-    /// The validation walk both optimizers run *before* the first `Param::set`.
+    /// The validation walk both optimizers run *before* the first `Param::set`,
+    /// returning the values it accepted for the update to consume.
     ///
     /// For every non-frozen parameter, in walk order: its step clock — absent
     /// for a parameter this optimizer has never updated — must have room for one
@@ -285,7 +299,8 @@ impl<R: Rule> Engine<R> {
     /// parameter that carries it is visited *after* the one whose scalars were
     /// refused. Which of the two a caller sees is observable, so the order is
     /// part of the contract rather than an accident.
-    fn prepass(&self, model: &dyn Module) -> Result<()> {
+    fn prepass(&self, model: &dyn Module) -> Result<HashMap<GradKey, Planned<R::Hyper>>> {
+        let mut plan = HashMap::new();
         let mut exhausted = None;
         let mut invalid = None;
         visit_all(model, &mut |path, leaf| {
@@ -295,18 +310,20 @@ impl<R: Rule> Engine<R> {
             if param.is_frozen() {
                 return;
             }
-            let clock = self.state.get(&param.grad_key()).map(|entry| entry.clock);
-            if clock.is_some_and(|clock| clock.checked_add(1).is_none()) {
+            let Some(clock) = self.param_steps(param).checked_add(1) else {
                 exhausted.get_or_insert_with(|| path.to_string());
                 return;
-            }
+            };
             if invalid.is_some() {
                 return;
             }
             let hyper = self.groups.resolve(path);
             let lr = self.lr * R::lr_scale(&hyper);
-            if let Err(error) = self.rule.check(param, hyper, lr, clock.unwrap_or(0) + 1) {
-                invalid = Some(error);
+            match self.rule.check(param, hyper, lr, clock) {
+                Ok(()) => {
+                    plan.insert(param.grad_key(), Planned { hyper, lr, clock });
+                }
+                Err(error) => invalid = Some(error),
             }
         });
         if let Some(path) = exhausted {
@@ -318,10 +335,10 @@ impl<R: Rule> Engine<R> {
                 ),
             });
         }
-        if let Some(error) = invalid {
-            return Err(error);
+        match invalid {
+            Some(error) => Err(error),
+            None => Ok(plan),
         }
-        Ok(())
     }
 
     /// One optimizer step over `model`, consuming `grads`.
@@ -331,12 +348,12 @@ impl<R: Rule> Engine<R> {
     ///
     /// 1. the global step clock must have room for one more update;
     /// 2. [`prepass`](Self::prepass) validates every parameter's clock and
-    ///    hyperparameters before the first `Param::set`;
+    ///    hyperparameters before the first `Param::set`, and records them;
     /// 3. [`apply`] runs the three-pass walk, and for each parameter this
-    ///    method advances the clock, widens the value and the gradient to the
-    ///    accumulation dtype, calls [`Rule::update`] for the new value and
-    ///    buffers, narrows the value back to the parameter's own dtype and
-    ///    records the new state;
+    ///    method takes the recorded clock and hyperparameters, widens the value
+    ///    and the gradient to the accumulation dtype, calls [`Rule::update`] for
+    ///    the new value and buffers, narrows the value back to the parameter's
+    ///    own dtype and records the new state;
     /// 4. `steps` advances only once the whole walk has succeeded, so a rejected
     ///    step leaves the schedule and the model agreeing about how far the run
     ///    got.
@@ -350,16 +367,12 @@ impl<R: Rule> Engine<R> {
         })?;
         // Clocks and hyperparameters are checked before any `Param::set`; see
         // `prepass` for why the kernel's own range check is too late.
-        self.prepass(model)?;
+        let mut plan = self.prepass(model)?;
 
         // Split the borrow: the walk below mutates `state` while reading the
-        // rule and the groups.
+        // rule.
         let Engine {
-            lr: base_lr,
-            rule,
-            groups,
-            state,
-            steps,
+            rule, state, steps, ..
         } = self;
         apply("step", model, grads, |path, param, grad| {
             let dtype = param.value().dtype();
@@ -367,23 +380,15 @@ impl<R: Rule> Engine<R> {
             // and the replacement value is narrowed back exactly once, at the
             // end.
             let acc = dtype.accumulation_dtype();
-            let previous = state.get(&param.grad_key());
-            let clock = match previous {
-                Some(entry) => entry
-                    .clock
-                    .checked_add(1)
+            let Planned { hyper, lr, clock } =
+                plan.remove(&param.grad_key())
                     .ok_or_else(|| Error::InvalidArg {
                         op: "step",
-                        msg: format!(
-                            "{} step clock for parameter `{path}` cannot be advanced past u64::MAX",
-                            R::NAME
-                        ),
-                    })?,
-                None => 1,
-            };
-            let hyper = groups.resolve(path);
+                        msg: format!("parameter `{path}` was not validated before the update"),
+                    })?;
+            let previous = state.get(&param.grad_key());
             let (next, buffers) = rule.update(Update {
-                lr: *base_lr * R::lr_scale(&hyper),
+                lr,
                 hyper,
                 weights: param.value().to_dtype(acc)?,
                 grad: grad.to_dtype(acc)?,
@@ -498,11 +503,14 @@ impl<R: Rule> Engine<R> {
 ///    *nothing* has been modified — in particular a non-frozen parameter with
 ///    no gradient is [`Error::MissingGrad`] naming its path, never a silent
 ///    skip.
-/// 2. **Check the mutable walk reaches exactly the same parameters** — a dry
-///    pass that touches no value. A hand-written `Module` whose `visit_mut`
-///    forgets a leaf would otherwise leave that parameter silently untrained,
-///    which is the same bug class as a missing gradient and gets the same loud
-///    treatment (the sibling of the check in
+/// 2. **Check the mutable walk reaches exactly the same parameters, under the
+///    same paths** — a dry pass that touches no value. Hyperparameters were
+///    resolved for the path the read-only walk reported, so a parameter that
+///    changes its name in between would be updated as if it were another one.
+///    A hand-written `Module` whose `visit_mut` forgets a leaf would otherwise
+///    leave that parameter silently untrained, which is the same bug class as a
+///    missing gradient and gets the same loud treatment (the sibling of the
+///    check in
 ///    [`ModuleExt::load_state_dict`](crate::nn::ModuleExt::load_state_dict)).
 /// 3. **Apply.** `update` is called with each parameter's path, the parameter,
 ///    and its gradient (moved out of `grads`); passes 1–2 have already proved
@@ -590,13 +598,24 @@ fn apply(
         if param.is_frozen() {
             return;
         }
-        if !unreached.remove(&param.grad_key()) {
+        let key = param.grad_key();
+        if !unreached.remove(&key) {
             failure = Some(Error::InvalidArg {
                 op,
                 msg: format!(
                     "`{path}` is emitted by visit_mut but was not validated by visit: \
                      the module's two walks disagree, so a parameter would be stepped \
                      unchecked or twice"
+                ),
+            });
+        } else if expected[&key] != path {
+            failure = Some(Error::InvalidArg {
+                op,
+                msg: format!(
+                    "`{}` is emitted by visit_mut as `{path}`: the module's two walks \
+                     disagree, so that parameter would be stepped with another one's \
+                     hyperparameters",
+                    expected[&key]
                 ),
             });
         }
