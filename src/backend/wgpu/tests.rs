@@ -11,6 +11,8 @@ fn adapter_available() -> bool {
              RSTORCH_SKIP_WGPU_TESTS=1 only when this test environment intentionally has no WGPU adapter"
         )
     });
+    let info = adapters()[0].get_info();
+    eprintln!("WGPU adapter: {} ({:?})", info.name, info.backend);
     true
 }
 

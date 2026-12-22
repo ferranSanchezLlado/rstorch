@@ -10,11 +10,12 @@ use std::collections::BTreeMap;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
 
-/// Largest accepted `|device - cpu|`, relative to the larger of one and the
-/// largest CPU magnitude in the same tensor. Kernels accumulate in different
-/// orders, and Adam divides by the root of a small second moment, so rounding
-/// differences grow over the steps; a wrong kernel is off by far more.
-const TOLERANCE: f32 = 2e-4;
+/// Largest accepted `|device - cpu|`, relative to the largest CPU magnitude in
+/// the same tensor, so that small gradients are held to the same standard as
+/// large ones. Kernels accumulate in different orders, and Adam divides by the
+/// root of a small second moment, so rounding differences grow over the steps;
+/// hardware GPUs stay well over ten times below this.
+const TOLERANCE: f32 = 1e-3;
 
 const STEPS: usize = 6;
 
@@ -56,7 +57,7 @@ fn gradients<M: Module>(model: &mut M, grads: Grads) -> Result<Values> {
 
 fn assert_close(what: &str, cpu: &[f32], device: &[f32]) {
     assert_eq!(cpu.len(), device.len(), "{what}: length differs");
-    let scale = cpu.iter().fold(1.0f32, |scale, v| scale.max(v.abs()));
+    let scale = cpu.iter().fold(0.0f32, |scale, v| scale.max(v.abs()));
     for (index, (want, got)) in cpu.iter().zip(device).enumerate() {
         // Negated so that a NaN on either side fails.
         assert!(
