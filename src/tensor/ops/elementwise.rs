@@ -277,10 +277,13 @@ fn scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
 /// total of everything before it. That is `log₂ n` passes over `n` elements
 /// where a triangular `matmul` needs `n²` memory, and since nothing is ever
 /// multiplied by zero, an infinity cannot leak NaN into the totals before it.
+///
+/// The passes run in the accumulation dtype. Their partial sums are not totals
+/// anyone asked for, and one of them can overflow `F16` where no total does.
 fn scan_by_doubling(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
     let n = x.dims()[axis];
     let ax = axis as isize;
-    let mut out = x.detach();
+    let mut out = x.detach().to_dtype(x.dtype().accumulation_dtype())?;
     let mut shift = 1;
     while shift < n {
         let front = out.narrow(ax, 0, n - shift)?;
@@ -294,7 +297,7 @@ fn scan_by_doubling(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
         };
         shift *= 2;
     }
-    Ok(out)
+    out.to_dtype(x.dtype())
 }
 
 impl Tensor {
