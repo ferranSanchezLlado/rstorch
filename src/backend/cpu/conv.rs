@@ -19,6 +19,12 @@
 //! the same value back to the gradient kernels, so the two can never
 //! disagree.
 //!
+//! # Kernels
+//!
+//! F32 and F64 convolutions and their gradients run as matrix products
+//! ([`im2col`]). The generic loops below serve every other dtype, pooling, and
+//! as the reference those products are tested against.
+//!
 //! # Semantics (PyTorch-familiar)
 //!
 //! - `Conv2d` is a **cross-correlation** (no kernel flip), like `PyTorch`'s.
@@ -40,15 +46,20 @@
 //! the requested output shape and geometry explicit without exposing this
 //! module's [`Conv2dGeometry`] through the backend contract.
 
+use std::borrow::Cow;
+
 use super::cpu_storage;
 use crate::backend::conv_geometry::Conv2dGeometry;
 use crate::backend::cpu::acc::NumAcc;
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_numeric};
+use crate::backend::cpu::gemm::{Real, dispatch_real};
 use crate::backend::{Conv2dParams, ConvOp, View};
 use crate::dtype::Element;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::storage::Storage;
+
+mod im2col;
 
 /// The storage index of logical element `(a, b, c, d)` of a rank-4 view.
 fn idx4(layout: &Layout, a: usize, b: usize, c: usize, d: usize) -> usize {
@@ -90,6 +101,15 @@ pub(crate) fn conv(op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Re
             )?;
             require_same_dtype("conv2d", input, weight)?;
             let (a, b) = (cpu_storage(input), cpu_storage(weight));
+            if let Some(Some(out)) = dispatch_real!(input.dtype(), E => {
+                let weight = dense(E::slice(b), weight.layout());
+                im2col_applies(&weight, &geo).then(|| {
+                    let input = dense(E::slice(a), input.layout());
+                    E::storage(im2col::forward(&input, &weight, &geo))
+                })
+            }) {
+                return Ok(out);
+            }
             dispatch_numeric!(input.dtype(), "conv2d", input.device(), E => {
                 Ok(E::storage(conv2d_forward_generic(
                     E::slice(a),
@@ -190,6 +210,13 @@ pub(crate) fn conv2d_input_grad(
     expect_dims(geo.op, weight.layout(), geo.weight_dims())?;
     require_same_dtype(geo.op, grad, weight)?;
     let (a, b) = (cpu_storage(grad), cpu_storage(weight));
+    if let Some(out) = dispatch_real!(grad.dtype(), E => {
+        let grad = dense(E::slice(a), grad.layout());
+        let weight = dense(E::slice(b), weight.layout());
+        E::storage(im2col::input_grad(&grad, &weight, geo))
+    }) {
+        return Ok(out);
+    }
     dispatch_numeric!(grad.dtype(), geo.op, grad.device(), E => {
         Ok(E::storage(conv2d_input_grad_generic(
             E::slice(a),
@@ -213,6 +240,15 @@ pub(crate) fn conv2d_weight_grad(
     expect_dims(geo.op, input.layout(), geo.input_dims())?;
     require_same_dtype(geo.op, grad, input)?;
     let (a, b) = (cpu_storage(grad), cpu_storage(input));
+    if let Some(Some(out)) = dispatch_real!(grad.dtype(), E => {
+        let grad = dense(E::slice(a), grad.layout());
+        im2col_applies(&grad, geo).then(|| {
+            let input = dense(E::slice(b), input.layout());
+            E::storage(im2col::weight_grad(&grad, &input, geo))
+        })
+    }) {
+        return Ok(out);
+    }
     dispatch_numeric!(grad.dtype(), geo.op, grad.device(), E => {
         Ok(E::storage(conv2d_weight_grad_generic(
             E::slice(a),
@@ -278,6 +314,36 @@ fn expect_dims(op: &'static str, layout: &Layout, want: [usize; 4]) -> Result<()
         return Err(Error::shape_mismatch(op, want, layout.shape()));
     }
     Ok(())
+}
+
+/// The elements of a rank-4 view in NCHW order, copied only if they do not
+/// already lie that way.
+fn dense<'a, T: Copy>(data: &'a [T], layout: &Layout) -> Cow<'a, [T]> {
+    if layout.is_contiguous() {
+        return Cow::Borrowed(&data[layout.offset()..][..layout.num_elements()]);
+    }
+    let &[a, b, c, d] = layout.dims() else {
+        unreachable!("conv operands are rank 4")
+    };
+    let mut out = Vec::with_capacity(layout.num_elements());
+    for i in 0..a {
+        for j in 0..b {
+            for k in 0..c {
+                out.extend((0..d).map(|l| data[idx4(layout, i, j, k, l)]));
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Whether [`im2col`] gives the generic loops' answer when `factor` multiplies
+/// the unfolded input.
+///
+/// The loops skip padding; the matrix product multiplies it by zero. Those
+/// differ only where `factor` is infinite or NaN, where the product would
+/// spread NaN to positions the convolution never reads.
+fn im2col_applies<T: Real>(factor: &[T], geo: &Conv2dGeometry) -> bool {
+    !im2col::reads_padding(geo) || factor.iter().all(|value| value.is_finite())
 }
 
 // ---------------------------------------------------------------------------

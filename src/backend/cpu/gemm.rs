@@ -59,6 +59,7 @@ const COLS: usize = 1024;
 pub(super) trait Real: Copy + Send + Sync + 'static {
     const ZERO: Self;
     fn add(self, other: Self) -> Self;
+    fn is_finite(self) -> bool;
     /// `self + a * b`, fused where the target always has the instruction.
     /// Elsewhere `mul_add` would be a library call, so it rounds twice.
     fn mul_add(self, a: Self, b: Self) -> Self;
@@ -88,6 +89,11 @@ macro_rules! impl_real {
             #[inline(always)]
             fn add(self, other: Self) -> Self {
                 self + other
+            }
+
+            #[inline(always)]
+            fn is_finite(self) -> bool {
+                <$ty>::is_finite(self)
             }
 
             #[inline(always)]
@@ -155,7 +161,7 @@ impl<'a, T> Mat<'a, T> {
         Mat { data, rs, cs }
     }
 
-    fn transposed(self) -> Self {
+    pub(super) fn transposed(self) -> Self {
         Mat::new(self.data, self.cs, self.rs)
     }
 
@@ -182,7 +188,6 @@ pub(super) enum Write {
 /// Whether [`gemm`] may use the thread pool. Callers that already split their
 /// own work pass `Caller`, so parallel regions never nest.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) enum Threads {
     Pool,
     Caller,
@@ -322,6 +327,20 @@ fn run_blocks<'a, T, F>(
             let cost = block.0 * block.1 * d.k;
             parallel::for_each_mut(&mut vec![(); tasks], cost, |index, ()| run(index));
         }
+    }
+}
+
+/// Whether splitting `items` equal pieces of work across threads would keep the
+/// pool busy. If so a caller should split those and pass [`Threads::Caller`];
+/// otherwise it should leave the pool to [`gemm`].
+pub(super) fn splits_across(items: usize) -> bool {
+    #[cfg(feature = "rayon")]
+    {
+        items * 2 >= rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        items > 1
     }
 }
 

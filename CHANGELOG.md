@@ -12,6 +12,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   products of up to four rows, such as a cached decode step. Results differ from
   1.0.0 in the last bits. They are the same for any thread count, with or
   without `rayon`, on one machine.
+- CPU `conv2d` and its gradients on F32 and F64 run as matrix products over
+  unfolded image patches, on the same kernel and with the same guarantee.
 
 ## [1.0.0] - 2026-09-07
 
