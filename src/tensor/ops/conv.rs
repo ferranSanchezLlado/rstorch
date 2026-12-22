@@ -96,43 +96,29 @@ impl Tensor {
         )?;
         let out = Tensor::from_parts(storage, Layout::contiguous(geo.output_dims())?);
 
-        // Detached captures: the closure must not hold an `Arc` back into the
-        // graph it is attached to.
-        let saved_input = self.detach();
-        let saved_weight = weight.detach();
-        Ok(autograd::record(
-            "conv2d",
-            out,
-            &[self, weight],
-            Box::new(move |g| {
-                let backend = dispatch::backend(g.device());
-                let input_grad = from_kernel(
-                    backend.conv(
-                        ConvOp::Conv2dInputGrad,
-                        &[
-                            g.ready_view()?,
-                            saved_weight.ready_view()?,
-                            saved_input.ready_view()?,
-                        ],
+        Ok(autograd::record("conv2d", out, &[self, weight], |ctx| {
+            // Detached captures: the closure must not hold an `Arc` back
+            // into the graph it is attached to. Each kernel reads the
+            // values of only the *other* operand.
+            let saved_input = ctx.needs(1).then(|| self.detach());
+            let saved_weight = ctx.needs(0).then(|| weight.detach());
+            move |_, g| {
+                let grad = |op, other: &Option<Tensor>, dims: [usize; 4]| {
+                    let Some(other) = other else { return Ok(None) };
+                    let target = shape_only(g, dims)?;
+                    let storage = dispatch::backend(g.device()).conv(
+                        op,
+                        &[g.ready_view()?, other.ready_view()?, target.ready_view()?],
                         &params,
-                    ),
-                    geo.input_dims(),
-                )?;
-                let weight_grad = from_kernel(
-                    backend.conv(
-                        ConvOp::Conv2dWeightGrad,
-                        &[
-                            g.ready_view()?,
-                            saved_input.ready_view()?,
-                            saved_weight.ready_view()?,
-                        ],
-                        &params,
-                    ),
-                    geo.weight_dims(),
-                )?;
-                Ok(vec![Some(input_grad), Some(weight_grad)])
-            }),
-        ))
+                    );
+                    from_kernel(storage, dims).map(Some)
+                };
+                Ok(vec![
+                    grad(ConvOp::Conv2dInputGrad, &saved_weight, geo.input_dims())?,
+                    grad(ConvOp::Conv2dWeightGrad, &saved_input, geo.weight_dims())?,
+                ])
+            }
+        }))
     }
 
     /// 2-D max pooling over an NCHW image.
@@ -170,18 +156,15 @@ impl Tensor {
         padding: (usize, usize),
     ) -> Result<Tensor> {
         let (geo, out) = self.pool("max_pool2d", ConvOp::MaxPool2d, kernel, stride, padding)?;
-        let saved_input = self.detach();
         let params = Conv2dParams {
             kernel,
             stride,
             padding,
             dilation: (1, 1),
         };
-        Ok(autograd::record(
-            "max_pool2d",
-            out,
-            &[self],
-            Box::new(move |g| {
+        Ok(autograd::record("max_pool2d", out, &[self], |_| {
+            let saved_input = self.detach();
+            move |_, g| {
                 Ok(vec![Some(from_kernel(
                     dispatch::backend(g.device()).conv(
                         ConvOp::MaxPool2dBackward,
@@ -190,8 +173,8 @@ impl Tensor {
                     ),
                     geo.input_dims(),
                 )?)])
-            }),
-        ))
+            }
+        }))
     }
 
     /// 2-D average pooling over an NCHW image.
@@ -223,28 +206,25 @@ impl Tensor {
         padding: (usize, usize),
     ) -> Result<Tensor> {
         let (geo, out) = self.pool("avg_pool2d", ConvOp::AvgPool2d, kernel, stride, padding)?;
-        let saved_input = self.detach();
         let params = Conv2dParams {
             kernel,
             stride,
             padding,
             dilation: (1, 1),
         };
-        Ok(autograd::record(
-            "avg_pool2d",
-            out,
-            &[self],
-            Box::new(move |g| {
+        Ok(autograd::record("avg_pool2d", out, &[self], |_| {
+            move |_, g| {
+                let input = shape_only(g, geo.input_dims())?;
                 Ok(vec![Some(from_kernel(
                     dispatch::backend(g.device()).conv(
                         ConvOp::AvgPool2dBackward,
-                        &[g.ready_view()?, saved_input.ready_view()?],
+                        &[g.ready_view()?, input.ready_view()?],
                         &params,
                     ),
                     geo.input_dims(),
                 )?)])
-            }),
-        ))
+            }
+        }))
     }
 
     /// Shared forward half of the two pooling ops: resolve the geometry, run
@@ -269,6 +249,13 @@ impl Tensor {
         let out = Tensor::from_parts(storage, Layout::contiguous(geo.output_dims())?);
         Ok((geo, out))
     }
+}
+
+/// A stand-in for a forward operand whose **shape** a gradient kernel needs but
+/// whose values it never reads: one zero, broadcast. Passing this instead of
+/// the operand is what lets the graph drop the operand's buffer.
+fn shape_only(like: &Tensor, dims: [usize; 4]) -> Result<Tensor> {
+    Tensor::zeros((), like.dtype(), &like.device())?.broadcast_to(dims)
 }
 
 /// Describe a gradient kernel's output with the NCHW geometry it belongs to.

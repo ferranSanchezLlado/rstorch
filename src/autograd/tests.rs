@@ -2,9 +2,10 @@
 //! accumulation, the iterative drop, and the detached-capture leak gate.
 
 use super::*;
+use crate::backend::launches;
 use crate::device::Device;
 use crate::dtype::DType;
-use crate::nn::{Mode, Param};
+use crate::nn::{Forward, Mode, Param};
 use std::sync::Weak;
 
 const CPU: Device = Device::Cpu;
@@ -260,6 +261,159 @@ fn reduced_broadcast_gradients_keep_multi_axis_sum_to_wide() {
         let expected = if dtype == DType::F16 { 0.0 } else { 1.0 };
         assert_eq!(grad.item().unwrap(), expected);
     }
+}
+
+// ------------------------------------------------------------------
+// Demand-driven rules: an untraced input costs nothing
+// ------------------------------------------------------------------
+
+type BinaryRule<'a> = dyn Fn(&Tensor, &Tensor) -> Result<Tensor> + 'a;
+
+/// Differentiate `op(a, b)` with each operand traced or not, checking that
+/// every traced/untraced combination yields the gradients the fully traced one
+/// does. Returns the kernels the backward pass launched for
+/// `[both, only a, only b]`.
+fn launches_by_demand(op: &BinaryRule<'_>, a: &Tensor, b: &Tensor) -> [Vec<String>; 3] {
+    let run = |need_a: bool, need_b: bool| {
+        let leaf = |t: &Tensor, need: bool| if need { t.traced() } else { Ok(t.clone()) };
+        let (a, b) = (leaf(a, need_a).unwrap(), leaf(b, need_b).unwrap());
+        let out = op(&a, &b).unwrap();
+        let (grads, launched) = launches::during(|| out.backward().unwrap());
+        assert_eq!(grads.len(), usize::from(need_a) + usize::from(need_b));
+        let grad = |t: &Tensor, need: bool| need.then(|| v(&grads.wrt_input(t).unwrap()));
+        ((grad(&a, need_a), grad(&b, need_b)), launched)
+    };
+    let ((da, db), both) = run(true, true);
+    let (only_a, a_launches) = run(true, false);
+    let (only_b, b_launches) = run(false, true);
+    assert_eq!(only_a, (da, None));
+    assert_eq!(only_b, (None, db));
+
+    let untraced = op(a, b).unwrap();
+    assert!(matches!(untraced.backward(), Err(Error::NotTraced { .. })));
+    [both, a_launches, b_launches]
+}
+
+#[test]
+fn matmul_launches_only_the_needed_products() {
+    let a = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]);
+    // Batched against an unbatched `a`, so `a`'s gradient is also reduced.
+    let b = t(&[0.5; 12], [2, 3, 2]);
+    let launched = launches_by_demand(&|a, b| a.matmul(b), &a, &b);
+    let products = launched.map(|l| l.iter().filter(|k| *k == "matmul").count());
+    assert_eq!(products, [2, 1, 1]);
+}
+
+#[test]
+fn conv2d_launches_only_the_needed_gradient_kernels() {
+    let x = t(&(0..32).map(|i| i as f32).collect::<Vec<_>>(), [1, 2, 4, 4]);
+    let w = t(
+        &(0..24).map(|i| i as f32 * 0.5).collect::<Vec<_>>(),
+        [3, 2, 2, 2],
+    );
+    let conv = |x: &Tensor, w: &Tensor| x.conv2d(w, (2, 1), (1, 0), (1, 1));
+    assert_eq!(
+        launches_by_demand(&conv, &x, &w),
+        [
+            vec!["Conv2dInputGrad", "Conv2dWeightGrad"],
+            vec!["Conv2dInputGrad"],
+            vec!["Conv2dWeightGrad"],
+        ]
+    );
+}
+
+#[test]
+fn every_other_two_input_rule_does_less_work_for_one_input() {
+    let a = t(&[1.0, 2.0, 3.0, 4.0], [2, 2]);
+    let b = t(&[4.0, 2.0], [2]);
+    let mask = Tensor::from_vec(vec![true, false, false, true], [2, 2], &CPU).unwrap();
+    let rules: [(&str, &BinaryRule<'_>); 6] = [
+        ("mul", &|a, b| a.mul(b)),
+        ("div", &|a, b| a.div(b)),
+        ("maximum", &|a, b| a.maximum(b)),
+        ("minimum", &|a, b| a.minimum(b)),
+        ("where_cond", &|a, b| mask.where_cond(a, b)),
+        ("mse_loss", &|a, b| a.sum(0)?.mse_loss(b)),
+    ];
+    for (name, rule) in rules {
+        let [both, only_a, only_b] = launches_by_demand(rule, &a, &b);
+        assert!(only_a.len() < both.len(), "{name}: {only_a:?} vs {both:?}");
+        assert!(only_b.len() <= both.len(), "{name}: {only_b:?} vs {both:?}");
+    }
+}
+
+#[test]
+fn layer_norm_over_data_skips_the_input_gradient() {
+    let mut norm = crate::nn::LayerNorm::new([3], &CPU).unwrap();
+    let x = t(&[1.0, 2.0, 4.0, 0.0, -1.0, 3.0], [2, 3]);
+    let mut run = |x: &Tensor| {
+        let out = norm.forward(x, Mode::TRAIN).unwrap();
+        launches::during(|| out.backward().unwrap().len())
+    };
+    let (leaves, launched) = run(&x.traced().unwrap());
+    assert_eq!(leaves, 3);
+    assert!(launched.iter().any(|k| k == "LayerNorm"), "{launched:?}");
+    let (leaves, launched) = run(&x);
+    assert_eq!(leaves, 2);
+    assert!(launched.iter().all(|k| k != "LayerNorm"), "{launched:?}");
+}
+
+#[test]
+fn a_frozen_operand_keeps_only_what_the_other_gradient_reads() {
+    // The strong count of the storage buffer says who still holds it.
+    let holders = |t: &Tensor| match t.storage() {
+        crate::storage::Storage::Cpu(crate::storage::CpuStorage::F32(data)) => {
+            Arc::strong_count(data)
+        }
+        _ => unreachable!("an f32 CPU tensor"),
+    };
+    let data = t(&[1.0, 2.0, 3.0, 4.0], [2, 2]);
+    let weight = t(&[1.0, 0.0, 0.0, 1.0], [2, 2]);
+    let traced = weight.traced().unwrap();
+    let (data_before, weight_before) = (holders(&data), holders(&weight));
+
+    let out = data.matmul(&traced).unwrap();
+    assert_eq!(holders(&data), data_before + 1, "d(weight) reads the data");
+    assert_eq!(
+        holders(&weight),
+        weight_before,
+        "only d(data) reads the weight"
+    );
+    drop(out);
+    assert_eq!(holders(&data), data_before);
+}
+
+#[test]
+fn an_untraced_op_never_builds_its_backward() {
+    let a = t(&[1.0], [1]);
+    let out = record("probe", a.clone(), &[&a], |_| -> BackwardFn {
+        panic!("built a backward no walk can reach")
+    });
+    assert!(out.node().is_none());
+}
+
+#[test]
+fn tied_and_frozen_weights_agree_with_the_unskipped_rules() {
+    // w is used on both sides of the tie and `frozen` sits between the uses:
+    // y = sum(((x·w)·frozen)·wᵀ). Freezing must change which gradients exist,
+    // not the value of the ones that do.
+    let x = t(&[1.0, -2.0, 0.5, 3.0], [2, 2]);
+    let w = Param::new(t(&[0.5, 1.0, -1.0, 2.0], [2, 2]));
+    let mut mid = Param::new(t(&[2.0, 0.0, 1.0, 1.0], [2, 2]));
+    let grads = |mid: &Param| {
+        let tied = w.get(Mode::TRAIN);
+        x.matmul(&tied)
+            .and_then(|h| h.matmul(&mid.get(Mode::TRAIN)))
+            .and_then(|h| h.matmul(&tied.transpose(0, 1)?))
+            .and_then(|y| y.backward())
+            .unwrap()
+    };
+    let trained = grads(&mid);
+    assert_eq!(trained.len(), 2);
+    mid.freeze();
+    let frozen = grads(&mid);
+    assert_eq!(frozen.len(), 1);
+    assert_eq!(v(&frozen.wrt(&w).unwrap()), v(&trained.wrt(&w).unwrap()));
 }
 
 // ------------------------------------------------------------------
@@ -555,7 +709,7 @@ fn identity_chain(depth: usize) -> (Tensor, Weak<Node>) {
             op: "identity",
             key: None,
             inputs: vec![Some(head)],
-            backward: Some(Box::new(|g: &Tensor| Ok(vec![Some(g.clone())]))),
+            backward: Some(Box::new(|_, g: &Tensor| Ok(vec![Some(g.clone())]))),
         });
     }
     let tensor = Tensor::from_parts_traced(value.storage().clone(), value.layout().clone(), head);

@@ -46,7 +46,7 @@
 //! recording axis, through `Param::get`. [`BatchNorm2d`] reads **both**: see
 //! its docs for the two-branch table.
 
-use crate::autograd::{self, BackwardFn};
+use crate::autograd::{self, BackwardCtx};
 use crate::backend::{FusedOp, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -130,13 +130,22 @@ struct LayerNormBackward {
 }
 
 impl LayerNormBackward {
-    fn grad(&self, g: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+    fn grad(&self, ctx: &BackwardCtx<'_>, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let g_wide = g.to_dtype(self.xhat.dtype())?;
+        Ok(vec![
+            ctx.grad(0, || self.input_grad(g, &g_wide))?,
+            ctx.grad(1, || {
+                g_wide
+                    .mul(&self.xhat)?
+                    .sum_to(&self.affine_dims)?
+                    .to_dtype(g.dtype())
+            })?,
+            ctx.grad(2, || g_wide.sum_to(&self.affine_dims)?.to_dtype(g.dtype()))?,
+        ])
+    }
+
+    fn input_grad(&self, g: &Tensor, g_wide: &Tensor) -> Result<Tensor> {
         let state_dtype = self.xhat.dtype();
-        let g_wide = if g.dtype() == state_dtype {
-            g.clone()
-        } else {
-            g.to_dtype(state_dtype)?
-        };
         let weight_wide = if self.weight.dtype() == state_dtype {
             self.weight.clone()
         } else {
@@ -151,7 +160,7 @@ impl LayerNormBackward {
             ];
             dispatch::backend(inputs[0].device()).fused(FusedOp::LayerNorm, &inputs, &[])
         };
-        let dx = match fused {
+        Ok(match fused {
             Ok(mut outputs) if outputs.len() == 1 => {
                 Tensor::from_parts(outputs.remove(0), Layout::contiguous(g.shape().clone())?)
             }
@@ -181,13 +190,7 @@ impl LayerNormBackward {
                 }
             }
             Err(err) => return Err(err),
-        };
-        let dweight = g_wide
-            .mul(&self.xhat)?
-            .sum_to(&self.affine_dims)?
-            .to_dtype(g.dtype())?;
-        let dbias = g_wide.sum_to(&self.affine_dims)?.to_dtype(g.dtype())?;
-        Ok((dx, dweight, dbias))
+        })
     }
 }
 
@@ -230,11 +233,9 @@ fn fused_layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Res
         affine_dims: weight.dims().to_vec(),
         width: width as f64,
     };
-    let backward: BackwardFn = Box::new(move |g| {
-        let (dx, dweight, dbias) = backward_state.grad(g)?;
-        Ok(vec![Some(dx), Some(dweight), Some(dbias)])
-    });
-    Ok(autograd::record(OP, out, &[x, weight, bias], backward))
+    Ok(autograd::record(OP, out, &[x, weight, bias], |_| {
+        move |ctx, g| backward_state.grad(ctx, g)
+    }))
 }
 
 /// `LayerNorm` over caller-owned parameter tensors.

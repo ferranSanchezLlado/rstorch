@@ -3,6 +3,15 @@
 This project is a rewrite of the 0.x crate. The 0.x releases remain available
 on [crates.io](https://crates.io/crates/rstorch), but they do not share this API.
 
+## Unreleased
+
+### Changed
+
+- Backward computes only the gradients that are used. An op with an untraced
+  input (the data entering the first layer, a frozen weight) no longer runs the
+  kernel for that input's gradient, nor keeps alive an operand only that
+  gradient would read. Ops with no traced input build no backward state at all.
+
 ## [1.0.0] - 2026-09-07
 
 ### Added

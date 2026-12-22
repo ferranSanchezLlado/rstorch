@@ -21,6 +21,25 @@
 //! Backward closures that need the output must capture a detached copy. Holding
 //! the traced output would create a reference cycle and keep the graph alive.
 //! The corresponding strong-count test guards this rule.
+//!
+//! # Demand-driven rules
+//!
+//! Every closure receives a [`BackwardCtx`] beside the cotangent, and skips a
+//! contribution whose input is untraced instead of computing a value the
+//! engine would discard: the first layer never differentiates the data, and a
+//! frozen weight costs nothing. [`record`] shows the same context to the code
+//! that *builds* the closure, so an operand only such a contribution reads is
+//! not kept alive either.
+//!
+//! # Gradients are first-order
+//!
+//! Closures work on detached captures and the engine detaches what they
+//! return, so a gradient never carries a graph. The closure contract does not
+//! depend on that: an engine that wanted differentiable gradients would let
+//! the context re-attach a capture on request (an operand to its parent node,
+//! the output to the node itself, both known during the walk) and let the
+//! closure's own tensor ops record. The captures would stay detached, so the
+//! no-cycle rule above would still hold.
 
 use crate::DType;
 use crate::error::{Error, Result};
@@ -47,14 +66,45 @@ impl GradKey {
     }
 }
 
+/// What a backward closure may ask the engine about the walk it runs in.
+///
+/// Handed to every backward rule alongside the cotangent.
+pub struct BackwardCtx<'a> {
+    /// The node's parent slots: `None` marks an untraced input.
+    parents: &'a [Option<Arc<Node>>],
+}
+
+impl BackwardCtx<'_> {
+    /// Whether input number `input` takes part in the graph, so that its
+    /// gradient will be used. A gradient returned for any other input is
+    /// discarded, and a rule can skip computing it.
+    ///
+    /// # Panics
+    ///
+    /// If `input` is not the position of one of the op's inputs.
+    pub fn needs(&self, input: usize) -> bool {
+        self.parents[input].is_some()
+    }
+
+    /// `Some(f()?)` when input number `input` [needs](Self::needs) a gradient,
+    /// else `None` without running `f`.
+    pub(crate) fn grad(
+        &self,
+        input: usize,
+        f: impl FnOnce() -> Result<Tensor>,
+    ) -> Result<Option<Tensor>> {
+        self.needs(input).then(f).transpose()
+    }
+}
+
 /// A backward closure: given the cotangent (upstream gradient) of the op's
 /// output, produce the cotangent contribution for each input in order.
 ///
 /// The two ways of "no tensor here" are deliberately distinct:
 ///
-/// - `None` in the vector means *this input legitimately receives no
-///   gradient* — an integer index operand, a boolean mask, the non-selected
-///   side of `max`. It is a fact about the derivative, not a failure.
+/// - `None` in the vector means *this input receives no gradient*: either the
+///   context says it does not [need](BackwardCtx::needs) one, or the
+///   derivative legitimately has none. It is not a failure.
 /// - `Err` means the backward computation itself failed (an unsupported
 ///   kernel, an allocation failure). It aborts [`backward`] and surfaces to
 ///   the caller unchanged, so a backend error never masquerades as a missing
@@ -62,7 +112,8 @@ impl GradKey {
 ///
 /// `Send + Sync` so the immutable graph is shareable across threads
 /// (`backward` is a pure function over it).
-pub(crate) type BackwardFn = Box<dyn Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync>;
+pub(crate) type BackwardFn =
+    Box<dyn Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync>;
 
 /// A node in the autograd graph. Immutable once built; shared via
 /// `Arc<Node>` from every [`Tensor`] that participates in the computation.
@@ -116,32 +167,39 @@ impl Drop for Node {
 
 /// Add a graph node after computing `output` when any input is traced.
 ///
-/// `output` must be detached because the backward closure may capture it.
-/// The closure receives the output cotangent and returns one cotangent per
+/// `build` makes the backward closure, and runs only when a node is actually
+/// added: an untraced op neither captures its operands nor boxes a closure.
+/// It is given the same context the closure will be, so it can also leave out
+/// an operand that only an unneeded contribution reads.
+///
+/// `output` must be untraced because the backward closure may capture it.
+/// The closure receives the output cotangent and returns one contribution per
 /// input, in the same order.
 ///
 /// Integer and boolean outputs are never traced because they have no
 /// cotangent.
-pub(crate) fn record(
+pub(crate) fn record<F>(
     op: &'static str,
     output: Tensor,
     inputs: &[&Tensor],
-    backward: BackwardFn,
-) -> Tensor {
-    if !output.dtype().is_float() {
+    build: impl FnOnce(&BackwardCtx<'_>) -> F,
+) -> Tensor
+where
+    F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+{
+    debug_assert!(output.node().is_none(), "{op}: record takes a raw output");
+    // With nothing upstream traced, a node would be one no `backward` could
+    // ever reach a leaf through.
+    if !output.dtype().is_float() || inputs.iter().all(|t| t.node().is_none()) {
         return output;
     }
     let parents: Vec<Option<Arc<Node>>> = inputs.iter().map(|t| t.node().cloned()).collect();
-    if parents.iter().all(Option::is_none) {
-        // Nothing upstream is traced: recording here would build a node no
-        // `backward` could ever reach a leaf through.
-        return output;
-    }
+    let backward = build(&BackwardCtx { parents: &parents });
     let node = Arc::new(Node {
         op,
         key: None,
         inputs: parents,
-        backward: Some(backward),
+        backward: Some(Box::new(backward)),
     });
     Tensor::from_parts_traced(output.storage().clone(), output.layout().clone(), node)
 }
@@ -244,7 +302,12 @@ pub(crate) fn backward(t: &Tensor) -> Result<Grads> {
             continue;
         };
         let cotangent = cotangent.finish()?;
-        for (parent, contribution) in node.inputs.iter().zip(backward(&cotangent)?) {
+        let ctx = BackwardCtx {
+            parents: &node.inputs,
+        };
+        let contributions = backward(&ctx, &cotangent)?;
+        debug_assert_eq!(contributions.len(), node.inputs.len(), "{}", node.op);
+        for (parent, contribution) in node.inputs.iter().zip(contributions) {
             let (Some(parent), Some(contribution)) = (parent, contribution) else {
                 continue;
             };

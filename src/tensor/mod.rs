@@ -687,13 +687,10 @@ impl Tensor {
         let storage = dispatch::backend(*device).transfer_in(host)?;
         let layout = Layout::contiguous(self.shape().clone())?;
         let out = Tensor::from_parts(storage, layout);
-        let src = self.device();
-        Ok(autograd::record(
-            "to_device",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.to_device(&src)?)])),
-        ))
+        Ok(autograd::record("to_device", out, &[self], |_| {
+            let src = self.device();
+            move |_, g| Ok(vec![Some(g.to_device(&src)?)])
+        }))
     }
 
     /// Cast to `dtype` via the backend Cast kernel. A differentiable op: the
@@ -720,13 +717,10 @@ impl Tensor {
         };
         let layout = Layout::contiguous(self.shape().clone())?;
         let out = Tensor::from_parts(storage, layout);
-        let src = self.dtype();
-        Ok(autograd::record(
-            "to_dtype",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.to_dtype(src)?)])),
-        ))
+        Ok(autograd::record("to_dtype", out, &[self], |_| {
+            let src = self.dtype();
+            move |_, g| Ok(vec![Some(g.to_dtype(src)?)])
+        }))
     }
 
     /// A copy whose recorded layout is canonical row-major, or `self` unchanged
@@ -757,12 +751,9 @@ impl Tensor {
         };
         let layout = Layout::contiguous(self.shape().clone())?;
         let out = Tensor::from_parts(storage, layout);
-        Ok(autograd::record(
-            "contiguous",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.clone())])),
-        ))
+        Ok(autograd::record("contiguous", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.clone())])
+        }))
     }
 
     // ---- broadcast-gradient reduction ------------------------------------
