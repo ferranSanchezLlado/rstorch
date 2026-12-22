@@ -13,6 +13,7 @@
 use super::cpu_storage;
 use crate::backend::cpu::acc::{NumAcc, SumElement};
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_numeric};
+use crate::backend::cpu::host::dense_offset;
 use crate::backend::{ArgReduceOp, ReduceOp, View};
 use crate::dtype::Element;
 use crate::error::Result;
@@ -92,6 +93,33 @@ fn sum_generic<E: SumElement>(mean: bool, slice: &[E], layout: &Layout, axis: us
     out
 }
 
+/// `Sum`/`Mean` over every element: one [`SumElement::Total`] from the first to
+/// the last, where reducing axis by axis would round between them.
+fn total_generic<E: SumElement>(mean: bool, slice: &[E], layout: &Layout) -> E {
+    let n = layout.num_elements();
+    let mut total = <E::Total as NumAcc>::ZERO;
+    if n == 0 {
+        return E::from_total(total);
+    }
+    if let Some(start) = dense_offset(layout) {
+        for &v in &slice[start..start + n] {
+            total = total.add(v.to_total());
+        }
+    } else {
+        // Only a view with an axis longer than 1 can fail to be dense.
+        let axis = layout.rank() - 1;
+        for outer in 0..n / layout.dims()[axis] {
+            for_each_on_axis(layout, axis, outer, |_pos, idx| {
+                total = total.add(slice[idx].to_total());
+            });
+        }
+    }
+    if mean {
+        total = total.div_count(n);
+    }
+    E::from_total(total)
+}
+
 /// The running total along one axis, from its start or, for `reverse`, from its
 /// end. Totals run in [`SumElement::Total`] and each is rounded on its own, so
 /// the last one equals [`sum_generic`]'s.
@@ -103,6 +131,11 @@ fn cumsum_generic<E: SumElement>(
 ) -> Result<Vec<E>> {
     let dense = Layout::contiguous(layout.shape().clone())?;
     let mut out = vec![E::from_total(<E::Total as NumAcc>::ZERO); dense.num_elements()];
+    if out.is_empty() {
+        // The shape without `axis` can still count lines by the billion, or
+        // more than fit in a `usize`.
+        return Ok(out);
+    }
     let (from, to) = (layout.strides()[axis], dense.strides()[axis]);
     let axis_len = layout.dims()[axis];
     for outer in 0..reduced_shape(layout, axis).num_elements() {
@@ -206,6 +239,14 @@ pub(crate) fn reduce(op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> 
             ReduceOp::Min => fold_generic(data, layout, axis, NumAcc::min),
             ReduceOp::Prod => fold_generic(data, layout, axis, NumAcc::mul),
         }))
+    })
+}
+
+/// See [`BackendOps::total`](crate::backend::BackendOps::total).
+pub(crate) fn total(x: View<'_>, mean: bool) -> Result<Storage> {
+    let cpu = cpu_storage(x);
+    dispatch_numeric!(x.dtype(), "reduce", x.device(), E => {
+        Ok(E::storage(vec![total_generic(mean, E::slice(cpu), x.layout())]))
     })
 }
 
@@ -512,6 +553,19 @@ mod tests {
             panic!("expected bf16")
         };
         assert_eq!(out[0].to_f32(), 4096.0);
+    }
+
+    #[test]
+    fn reduced_sums_round_correctly_beside_a_midpoint() {
+        // 2^-22 lifts the total off the midpoint between 1 and its neighbour.
+        let data = [1.0, 2f32.powi(-8), 2f32.powi(-22)].map(half::bf16::from_f32);
+        let s = Storage::Cpu(CpuStorage::BF16(Arc::new(data.to_vec())));
+        let l = Layout::contiguous([3]).unwrap();
+        let r = reduce(ReduceOp::Sum, View::new(&s, &l), 0).unwrap();
+        let Storage::Cpu(CpuStorage::BF16(out)) = r else {
+            panic!("expected bf16")
+        };
+        assert_eq!(out[0].to_f32(), 1.007_812_5);
     }
 
     #[test]

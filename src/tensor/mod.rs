@@ -862,6 +862,14 @@ impl Tensor {
             return Ok(self.clone());
         }
 
+        if target_dims.iter().all(|&t| t == 1) {
+            // Everything collapses, so there is one total to round. Errors are
+            // named after the kernel, as on the axis-by-axis path.
+            let total = ops::reduce::total_all("reduce", &self.detach(), false)?;
+            let layout = Layout::contiguous(target_dims)?;
+            return Ok(Tensor::from_parts(total.storage().clone(), layout));
+        }
+
         let dtype = self.dtype();
         let accumulation_dtype = dtype.accumulation_dtype();
         let mut cur = self.clone();

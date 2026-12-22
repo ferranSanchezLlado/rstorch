@@ -395,6 +395,15 @@ pub(crate) trait BackendOps: Send + Sync {
     /// layer before calling.
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage>;
 
+    /// The sum of every element of `x`, or their mean, as one element.
+    ///
+    /// Optional, like [`cumsum`](BackendOps::cumsum): a backend that keeps this
+    /// default has the op layer [`reduce`](BackendOps::reduce) axis by axis,
+    /// which rounds to the accumulation dtype between axes.
+    fn total(&self, x: View<'_>, _mean: bool) -> Result<Storage> {
+        Err(crate::Error::unsupported("reduce", x.device(), x.dtype()))
+    }
+
     /// Running total of `x` along `axis` (pre-resolved), in `x`'s shape:
     /// inclusive prefix sums, or suffix sums when `reverse`.
     ///
@@ -540,6 +549,9 @@ impl BackendOps for CpuBackend {
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         cpu::reduce::reduce(op, x, axis)
     }
+    fn total(&self, x: View<'_>, mean: bool) -> Result<Storage> {
+        cpu::reduce::total(x, mean)
+    }
     fn cumsum(&self, x: View<'_>, axis: usize, reverse: bool) -> Result<Storage> {
         cpu::reduce::cumsum(x, axis, reverse)
     }
@@ -582,6 +594,23 @@ impl BackendOps for CpuBackend {
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
         cpu::fused::fused(op, inputs, scalars)
     }
+}
+
+/// The devices a numerics test should cover: the CPU, plus each accelerator
+/// this build has, unless its `RSTORCH_SKIP_*_TESTS` variable is set.
+#[cfg(test)]
+pub(crate) fn test_devices() -> Vec<Device> {
+    #[allow(unused_mut)]
+    let mut devices = vec![Device::Cpu];
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_none() {
+        devices.push(Device::Metal(0));
+    }
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_none() {
+        devices.push(Device::Wgpu(0));
+    }
+    devices
 }
 
 /// The single dispatch point: every tensor op routes

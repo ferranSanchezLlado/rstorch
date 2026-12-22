@@ -66,6 +66,7 @@
 
 use crate::autograd::{BackwardFn, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
+use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
@@ -159,10 +160,11 @@ fn reduce_values(
     axis: usize,
     keepdim: bool,
 ) -> Result<Tensor> {
+    // First, because it is what rejects a result too large to exist.
+    let layout = Layout::contiguous(out_dims(x.dims(), axis, keepdim))?;
     let storage = dispatch::backend(x.device())
         .reduce(kind, x.ready_view()?, axis)
         .map_err(|e| e.with_op(op))?;
-    let layout = Layout::contiguous(out_dims(x.dims(), axis, keepdim))?;
     Ok(Tensor::from_parts(storage, layout))
 }
 
@@ -352,6 +354,29 @@ fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
     fold_all_wide(op, kind, x)?.to_dtype(x.dtype())
 }
 
+/// The sum of every element, or their mean, as a rank-0 scalar with one
+/// recorded backward. The CPU totals the whole tensor in one go; other devices
+/// reduce axis by axis in the accumulation dtype.
+pub(crate) fn total_all(op: &'static str, x: &Tensor, mean: bool) -> Result<Tensor> {
+    let n = x.num_elements() as f64;
+    let storage = match dispatch::backend(x.device()).total(x.ready_view()?, mean) {
+        Ok(storage) => storage,
+        Err(Error::Unsupported { .. }) if x.device() != Device::Cpu => {
+            let sum = fold_all_wide(op, ReduceOp::Sum, x)?;
+            let total = if mean { sum.div_scalar(n)? } else { sum };
+            return total.to_dtype(x.dtype());
+        }
+        Err(e) => return Err(e.with_op(op)),
+    };
+    let out = Tensor::from_parts(storage, Layout::contiguous(())?);
+    let src_dims = x.dims().to_vec();
+    let backward: BackwardFn = Box::new(move |g| {
+        let g = if mean { g.div_scalar(n)? } else { g.clone() };
+        Ok(vec![Some(g.broadcast_to(src_dims.clone())?)])
+    });
+    Ok(record(op, out, &[x], backward))
+}
+
 /// The shared body of `var`/`var_keepdim`/`std`/`std_keepdim`: the mean of the
 /// squared deviations with `correction = 1`, composed from recorded ops (so
 /// the gradient — including the path through the mean, which is what makes it
@@ -383,7 +408,7 @@ fn variance_all_wide(op: &'static str, x: &Tensor) -> Result<Tensor> {
     require_correction(op, n)?;
     let x = x.to_dtype(x.dtype().accumulation_dtype())?;
     let deviation = x.sub(&x.mean_all()?)?;
-    fold_all_wide(op, ReduceOp::Sum, &deviation.mul(&deviation)?)?.div_scalar((n - 1) as f64)
+    total_all(op, &deviation.mul(&deviation)?, false)?.div_scalar((n - 1) as f64)
 }
 
 fn variance_all(op: &'static str, x: &Tensor) -> Result<Tensor> {
@@ -563,7 +588,7 @@ impl Tensor {
     /// # Errors
     /// [`Error::Unsupported`] on a dtype without a sum.
     pub fn sum_all(&self) -> Result<Tensor> {
-        fold_all("sum_all", ReduceOp::Sum, self)
+        total_all("sum_all", self, false)
     }
 
     // ---- mean ------------------------------------------------------------
@@ -592,8 +617,9 @@ impl Tensor {
 
     /// Mean of every element, as a rank-0 scalar.
     ///
-    /// Computed as `sum_all / n` (one division at the end) rather than as a
-    /// cascade of per-axis means.
+    /// Computed as one total divided once at the end, rather than as a cascade
+    /// of per-axis means. On the CPU the total cannot overflow where the mean
+    /// would not.
     ///
     /// # Errors
     /// [`Error::InvalidArg`] on an empty tensor, [`Error::Unsupported`] on a
@@ -601,9 +627,7 @@ impl Tensor {
     pub fn mean_all(&self) -> Result<Tensor> {
         const OP: &str = "mean_all";
         require_non_empty_all(OP, self)?;
-        fold_all_wide(OP, ReduceOp::Sum, self)?
-            .div_scalar(self.num_elements() as f64)?
-            .to_dtype(self.dtype())
+        total_all(OP, self, true)
     }
 
     // ---- max / min -------------------------------------------------------
