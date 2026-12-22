@@ -20,6 +20,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   parameter and applies exactly the values it validated. A module whose
   `visit_mut` reports a parameter under a different path than `visit` is
   rejected before anything is updated.
+- An `Sgd` momentum too small for the accumulation dtype counts as zero
+  everywhere. It used to fail the step with an `Error::Backend` after earlier
+  parameters had already been updated.
 - The `testing` feature no longer installs a global allocator, so it can be
   enabled in a binary that already has one. Binaries that want allocation
   counts install `testing::CountingAllocator` themselves, and its live-byte

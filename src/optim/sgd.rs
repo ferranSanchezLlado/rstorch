@@ -2,6 +2,7 @@
 
 use crate::autograd::Grads;
 use crate::backend::{FusedOp, dispatch};
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::nn::{Module, Param};
 use crate::persist::Envelope;
@@ -9,6 +10,7 @@ use crate::tensor::Tensor;
 
 use super::engine::{self, Decode, Engine, Rule, Update};
 use super::state::{self, Incoming};
+use super::validate;
 
 /// The hyperparameters of one parameter group (or of the optimizer itself).
 ///
@@ -64,6 +66,17 @@ impl SgdGroup {
 /// The step clock that rides alongside is `engine::ParamState`'s.
 pub(crate) type Velocity = Option<Tensor>;
 
+impl SgdGroup {
+    /// The momentum a step on parameters of `dtype` really uses.
+    ///
+    /// Kernels run in the accumulation dtype, where a tiny momentum rounds to
+    /// zero, and momentum being zero decides whether a velocity exists at all.
+    /// Every such decision goes through here so that they cannot disagree.
+    fn effective_momentum(self, dtype: DType) -> f64 {
+        validate::effective_scalar(self.momentum, dtype.accumulation_dtype())
+    }
+}
+
 /// SGD as the shared [`Engine`] sees it. Plain SGD has nothing to configure
 /// beyond its groups, so the rule itself carries no state.
 #[derive(Clone, Copy)]
@@ -81,16 +94,16 @@ impl Rule for SgdRule {
         hyper.lr_scale
     }
 
-    fn check(&self, _param: &Param, hyper: SgdGroup, lr: f64, _clock: u64) -> Result<()> {
+    fn check(&self, param: &Param, hyper: SgdGroup, lr: f64, _clock: u64) -> Result<()> {
         // Exactly the scalars the step will hand the kernel for this
         // parameter. SGD does not read its step clock: it has no bias
         // correction.
-        crate::optim::validate::sgd_scalars(
+        validate::sgd_scalars(
             "step",
             lr,
             hyper.momentum,
             hyper.weight_decay,
-            _param.value().dtype().accumulation_dtype(),
+            param.value().dtype().accumulation_dtype(),
         )
     }
 
@@ -111,12 +124,13 @@ impl Rule for SgdRule {
             clock: _,
         } = update;
         let previous_velocity = previous.cloned().flatten();
-        let scalars = [lr, hyper.momentum, hyper.weight_decay];
+        let momentum = hyper.effective_momentum(weights.dtype());
+        let scalars = [lr, momentum, hyper.weight_decay];
         // Keep backend views in a short scope. The fallback below moves
         // `grad`; no view may keep that borrow alive across the match.
         let fused = {
             let mut inputs = vec![weights.ready_view()?, grad.ready_view()?];
-            if hyper.momentum != 0.0
+            if momentum != 0.0
                 && let Some(velocity) = &previous_velocity
             {
                 inputs.push(velocity.ready_view()?);
@@ -129,11 +143,11 @@ impl Rule for SgdRule {
                 let mut outputs = engine::fused_outputs(
                     Self::NAME,
                     outputs,
-                    if hyper.momentum == 0.0 { 1 } else { 2 },
+                    if momentum == 0.0 { 1 } else { 2 },
                     &weights,
                 )?;
                 let next = outputs.remove(0);
-                let velocity = if hyper.momentum == 0.0 {
+                let velocity = if momentum == 0.0 {
                     previous_velocity
                 } else {
                     Some(outputs.remove(0))
@@ -145,18 +159,18 @@ impl Rule for SgdRule {
                 if hyper.weight_decay != 0.0 {
                     g = g.add(&weights.mul_scalar(hyper.weight_decay)?)?;
                 }
-                let direction = if hyper.momentum == 0.0 {
+                let direction = if momentum == 0.0 {
                     g
                 } else {
                     // PyTorch's initialization: the first velocity *is* the
                     // gradient, so a momentum run and a plain run take the same
                     // first step.
                     match &previous_velocity {
-                        Some(previous) => previous.mul_scalar(hyper.momentum)?.add(&g)?,
+                        Some(previous) => previous.mul_scalar(momentum)?.add(&g)?,
                         None => g,
                     }
                 };
-                let velocity = if hyper.momentum == 0.0 {
+                let velocity = if momentum == 0.0 {
                     previous_velocity
                 } else {
                     Some(direction.clone())
@@ -215,13 +229,15 @@ impl Rule for SgdRule {
             momentum: incoming.hyper("momentum")?,
             ..base
         };
-        let effective = groups.resolve_with_base(saved_base, path);
-        if velocity.is_none() && effective.momentum != 0.0 && saved.clock > 0 {
+        let momentum = groups
+            .resolve_with_base(saved_base, path)
+            .effective_momentum(value.dtype());
+        if velocity.is_none() && momentum != 0.0 && saved.clock > 0 {
             return Err(Error::persistence(format!(
                 "optimizer state for `{path}` has no velocity buffer, but it was \
-                     saved by a momentum run (momentum={}) after {} update(s), \
+                     saved by a momentum run (momentum={momentum}) after {} update(s), \
                      which always writes one",
-                effective.momentum, saved.clock
+                saved.clock
             )));
         }
         Ok(velocity)
@@ -598,6 +614,42 @@ mod tests {
     #[test]
     fn a_rejected_step_leaves_parameters_velocities_and_clocks_untouched() {
         assert_every_rejection_is_atomic(|| Sgd::new(0.1).momentum(0.9).weight_decay(0.01).engine);
+    }
+
+    /// A momentum below the accumulation dtype's range *is* zero to the kernel,
+    /// so it must be zero to the bookkeeping around the kernel as well: no
+    /// velocity is kept, and none is missed when the run is resumed.
+    #[test]
+    fn a_momentum_that_underflows_is_plain_sgd() {
+        let build = || {
+            Sgd::new(0.1)
+                .group(|path| path.starts_with("head."), |g| g.momentum(1e-50))
+                .engine
+        };
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let run = |opt: &mut Engine<SgdRule>, model: &mut Net| {
+                let loss = model.unit_grad_loss(Mode::TRAIN).unwrap();
+                opt.step(model, loss.backward().unwrap())
+                    .unwrap_or_else(|error| panic!("{dtype}: {error}"));
+            };
+            let mut model = Net::ones();
+            model.to_dtype(dtype).unwrap();
+            let mut opt = build();
+            run(&mut opt, &mut model);
+
+            let mut envelope = Envelope::new();
+            opt.save(&model, &mut envelope).unwrap();
+            let mut resumed = build();
+            resumed.load(&model, &envelope).unwrap();
+            run(&mut resumed, &mut model);
+
+            let trunk = model.trunk.weight.value().item().unwrap();
+            close(trunk, 0.8, 1e-2);
+            for head in [&model.head.weight, &model.head.bias] {
+                assert_eq!(head.value().item().unwrap(), trunk, "{dtype}");
+                assert_eq!(resumed.param_steps(head), 2, "{dtype}");
+            }
+        }
     }
 
     #[test]
