@@ -16,6 +16,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- WGPU `softmax` and `LayerNorm`, and Metal `LayerNorm`, no longer race on the
+  workgroup memory their two reduction passes share, which could give a few
+  elements of a row the wrong value.
 - `softplus` and `elu` keep their precision for small results:
   `softplus(-20)` is `2.06e-9` and `elu(-1e-9)` is `-1e-9`, both formerly `0`.
 - `Tensor::rand` stays below `1.0` in `F16`, `BF16` and `F32`; rounding used to
