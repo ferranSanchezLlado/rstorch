@@ -17,13 +17,13 @@
 //!
 //! Results are independent of the thread count: strips and batch groups are
 //! functions of the shape alone, and [`gemm`] makes the same promise for its
-//! own split. The generic loops in the parent module are the reference these
+//! own split (Accelerate excepted). The generic loops in the parent module are the reference these
 //! are tested against.
 
 use std::ops::Range;
 
 use crate::backend::conv_geometry::Conv2dGeometry;
-use crate::backend::cpu::gemm::{Dims, Mat, Out, Real, Threads, Write, gemm, splits_across};
+use crate::backend::cpu::gemm::{BLAS, Dims, Mat, Out, Real, Threads, Write, gemm, splits_across};
 use crate::backend::parallel;
 
 /// Elements of `col` held at once: 1 MiB of f32, which stays in L2.
@@ -344,7 +344,7 @@ pub(super) fn weight_grad<T: Real>(grad: &[T], input: &[T], geo: &Conv2dGeometry
         }
     };
 
-    let per_group = if len * GROUPS <= GROUPS_LEN {
+    let per_group = if !BLAS && len * GROUPS <= GROUPS_LEN {
         geo.batch.div_ceil(GROUPS)
     } else {
         geo.batch

@@ -26,8 +26,18 @@
 //! implementation detail of that crate, so
 //! `every_partition_gives_the_same_bits` pins it. The kernel is chosen from
 //! the whole product's shape, never from a block's, for the same reason.
+//!
+//! With the `accelerate` feature on macOS, [`Threads::Pool`] products go to
+//! Apple's BLAS instead and none of this section applies to them.
 
 use crate::backend::parallel;
+
+#[cfg(all(feature = "accelerate", target_os = "macos"))]
+mod accelerate;
+
+/// Whether products outside a rayon task go to Accelerate, which threads
+/// itself. Callers then leave all splitting to it.
+pub(super) const BLAS: bool = cfg!(all(feature = "accelerate", target_os = "macos"));
 
 /// Up to this many rows (or columns) a product takes the direct kernel: packing
 /// touches every element of the larger operand once, and this few rows never
@@ -55,8 +65,16 @@ const ROWS: usize = 4;
 /// stays in L1 across all `k` rows.
 const COLS: usize = 1024;
 
+#[cfg(all(feature = "accelerate", target_os = "macos"))]
+use accelerate::Blas;
+/// Nothing to ask of an element type where there is no Accelerate.
+#[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+pub(super) trait Blas {}
+#[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+impl<T> Blas for T {}
+
 /// The element types with a packed kernel.
-pub(super) trait Real: Copy + Send + Sync + 'static {
+pub(super) trait Real: Blas + Copy + Send + Sync + 'static {
     const ZERO: Self;
     fn add(self, other: Self) -> Self;
     fn is_finite(self) -> bool;
@@ -294,6 +312,17 @@ fn run_blocks<'a, T, F>(
         }
         return;
     }
+    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    if threads == Threads::Pool {
+        let mut out = Out {
+            data: &mut *data,
+            rs,
+            count,
+        };
+        if accelerate::gemm(d, &operands, write, &mut out) {
+            return;
+        }
+    }
 
     let (grid_m, grid_n) = (d.m.div_ceil(block.0), d.n.div_ceil(block.1));
     let per_product = grid_m * grid_n;
@@ -334,6 +363,9 @@ fn run_blocks<'a, T, F>(
 /// pool busy. If so a caller should split those and pass [`Threads::Caller`];
 /// otherwise it should leave the pool to [`gemm`].
 pub(super) fn splits_across(items: usize) -> bool {
+    if BLAS {
+        return false;
+    }
     #[cfg(feature = "rayon")]
     {
         items * 2 >= rayon::current_num_threads()

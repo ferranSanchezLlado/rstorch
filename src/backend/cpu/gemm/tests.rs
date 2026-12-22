@@ -58,10 +58,10 @@ fn bits<T: Sample>(values: &[T]) -> Vec<u64> {
     values.iter().map(|v| v.bits()).collect()
 }
 
-/// `(rs, cs)` for a `rows × cols` operand: row-major, column-major, and with
-/// gaps along both axes.
-fn layouts(rows: usize, cols: usize) -> [(usize, usize); 3] {
-    [(cols, 1), (1, rows), (2 * cols + 3, 2)]
+/// `(rs, cs)` for a `rows × cols` operand: row-major, column-major, with gaps
+/// along both axes, and one row broadcast to all.
+fn layouts(rows: usize, cols: usize) -> [(usize, usize); 4] {
+    [(cols, 1), (1, rows), (2 * cols + 3, 2), (0, 1)]
 }
 
 /// A single dense product as the output.
@@ -94,8 +94,10 @@ const SHAPES: [(usize, usize, usize); 13] = [
 
 fn for_each_case<T: Sample>(mut check: impl FnMut(Dims, Mat<'_, T>, Mat<'_, T>)) {
     for (m, k, n) in SHAPES {
-        for (lhs_rs, lhs_cs) in layouts(m, k) {
-            for (rhs_rs, rhs_cs) in layouts(k, n) {
+        for (index, (lhs_rs, lhs_cs)) in layouts(m, k).into_iter().enumerate() {
+            // Every layout on each side, against its own kind and one other.
+            for other in [index, (index + 1) % 4] {
+                let (rhs_rs, rhs_cs) = layouts(k, n)[other];
                 let lhs = samples::<T>(11, (m - 1) * lhs_rs + (k - 1) * lhs_cs + 1);
                 let rhs = samples::<T>(13, (k - 1) * rhs_rs + (n - 1) * rhs_cs + 1);
                 check(

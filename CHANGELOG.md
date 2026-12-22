@@ -5,6 +5,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ## Unreleased
 
+### Added
+
+- An `accelerate` feature, off by default, that sends F32 and F64 CPU matmul and
+  convolution to Apple's Accelerate BLAS on macOS. It does nothing on other
+  targets. Its results are not bitwise reproducible across machines.
+
 ### Changed
 
 - CPU `matmul` on F32 and F64 uses a packed, cache-blocked kernel (the new

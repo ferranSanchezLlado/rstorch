@@ -27,7 +27,7 @@ rust-version.workspace = true
 exclude = [".github/", "test-tools/", ".gitignore", "deny.toml"]
 
 # docs.rs renders the whole surface, not just the default features, so `typed`,
-# `hub`, `rayon`, `metal`, and `wgpu` are documented. `metal` compiles only on macOS, so
+# `hub`, `rayon`, `accelerate`, `metal`, and `wgpu` are documented. `metal` compiles only on macOS, so
 # that target is built as well as the default Linux one.
 [package.metadata.docs.rs]
 all-features = true
@@ -149,6 +149,10 @@ default = ["metal"]
 typed = []
 hub = ["dep:flate2", "dep:ureq"]
 rayon = ["dep:rayon"]
+# Send CPU f32/f64 matmul and convolution to Apple's Accelerate BLAS. macOS
+# only; a no-op elsewhere. It adds no dependency, only a system framework, but
+# its results are not bitwise reproducible across machines.
+accelerate = []
 # Enables the `resnet_mnist` bench target only — no library code depends on it.
 # It exists so a minutes-long big-model benchmark cannot be picked up by a plain
 # `cargo bench`.

@@ -19,11 +19,17 @@
 //! |---|---|
 //! | `typed` | Experimental compile-time checked tensor wrappers |
 //! | `rayon` | Parallel CPU kernels |
+//! | `accelerate` | Apple's Accelerate BLAS under CPU matmul and convolution; a no-op off macOS |
 //! | `hub` | Dataset downloads |
 //! | `metal` | The macOS Metal backend |
 //! | `cuda` | Native NVIDIA CUDA on Linux and Windows |
 //! | `wgpu` | Portable native WebGPU |
 //! | `testing` | The finite-difference gradient helper |
+//!
+//! On one machine, CPU matmul and convolution give the same bits for any thread
+//! count, with or without `rayon`. `accelerate` gives that up: Apple's library
+//! picks its own kernels and threads, so results may differ in the last bits
+//! between machines and OS releases.
 //!
 //! The `rstorch::lazy` namespace is an experimental deferred executor and is
 //! disabled unless enabled at runtime.
