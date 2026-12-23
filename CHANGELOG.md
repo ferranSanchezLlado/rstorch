@@ -73,6 +73,16 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - WGPU kernels for `pow` (by multiplication for small whole exponents, so
   `x.pow(2.0)` is exact wherever `x * x` is), `prod`, `sign`, `recip`, `floor`,
   `ceil`, `round`, and `erf`. Sorting is still unsupported there.
+- `DecoderTransformer::generate_with` samples text. `GenerateOptions` sets the
+  temperature, top-k, top-p, repetition penalty and stop tokens, and an optional
+  callback receives each token as it is chosen and can end the output. Each row
+  of a batch draws from its own random stream, so its choices do not depend on
+  the other rows.
+- `models::sample` and `models::generate_tokens` are the same sampler and
+  generation loop for any other model that produces logits. A logit of negative
+  infinity bans its token.
+- `DecoderTransformer::prefill` runs a whole prompt through the model in one
+  pass and fills the key/value cache.
 
 ### Changed
 
@@ -83,6 +93,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   with the batch folded into rows. Results differ from 1.0.0 in the last bits.
 - CPU `conv2d` and its gradients on F32 and F64 run as matrix products over
   unfolded image patches, on the same kernel.
+- `DecoderTransformer::generate` runs the prompt in one pass instead of one
+  token at a time.
+- Decoding with a `KvCache` writes new keys and values in place. It used to copy
+  the whole cached prefix in every layer for each token.
 - Loading a model checkpoint makes one fewer copy of every tensor.
 - Backward computes only the gradients that are used. An op with an untraced
   input (the data entering the first layer, a frozen weight) no longer runs the

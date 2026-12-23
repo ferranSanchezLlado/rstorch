@@ -1,5 +1,5 @@
 //! Train a character-level decoder transformer on the real Tiny Shakespeare
-//! corpus, measure held-out next-character loss, and generate a short sample.
+//! corpus, measure held-out next-character loss, and stream a short sample.
 //!
 //! The first run downloads the corpus into rstorch's dataset cache. Release
 //! mode is strongly recommended:
@@ -9,7 +9,11 @@
 //! ```
 //!
 //! `RSTORCH_LM_STEPS` (default 200) and `RSTORCH_LM_BATCH` (default 16) can be
-//! used to change the training budget.
+//! used to change the training budget. `RSTORCH_LM_SEED` (default 7) picks
+//! another sample from the same trained model.
+
+use std::io::Write;
+use std::ops::ControlFlow;
 
 use rstorch::data::hub::{DatasetHub, TinyShakespeareDataset};
 use rstorch::optim::schedule;
@@ -98,20 +102,32 @@ fn main() -> Result<()> {
     }
 
     let final_validation = batch_loss(&mut model, &dataset, &validation_indices)?;
+    println!("validation loss: {initial_validation:.3} -> {final_validation:.3}");
+
     let (prompt, _) = dataset.batch(&[validation_start])?;
     let prompt = prompt.narrow(1, 0, 16)?;
-    let (generated, cache) = model.generate_with_cache(&prompt, SEQ_LEN - 16)?;
-    let ids: Vec<usize> = generated
-        .to_vec::<i64>()?
-        .into_iter()
-        .map(|id| id as usize)
-        .collect();
-
-    println!(
-        "validation loss: {initial_validation:.3} -> {final_validation:.3} ({} cached positions)",
-        cache.len(),
-    );
-    println!("\nsample:\n{}", dataset.tokenizer().decode(&ids)?);
+    let print = |id: i64| {
+        let text = dataset
+            .tokenizer()
+            .decode(&[id as usize])
+            .expect("the model and the tokenizer share one vocabulary");
+        print!("{text}");
+        // Without a newline, stdout would hold the characters back.
+        let _ = std::io::stdout().flush();
+    };
+    println!("\nsample:");
+    prompt.to_vec::<i64>()?.into_iter().for_each(print);
+    let options = GenerateOptions::new(SEQ_LEN - 16)
+        .with_temperature(0.8)
+        .with_top_k(20)
+        .with_top_p(0.95);
+    let mut sampler = Rng::seed(env_usize("RSTORCH_LM_SEED", 7) as u64);
+    let mut stream = |_row: usize, id: i64| {
+        print(id);
+        ControlFlow::Continue(())
+    };
+    model.generate_with(&prompt, &options, &mut sampler, Some(&mut stream))?;
+    println!();
     Ok(())
 }
 
