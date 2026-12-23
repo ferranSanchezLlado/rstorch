@@ -1252,9 +1252,8 @@ fn rounding_sign_recip_and_erf_match_cpu() {
     }
 }
 
-/// Both `prod` shaders: the one-thread loop and the parallel one from 64 up.
 #[test]
-fn prod_matches_cpu_on_both_reduction_paths() {
+fn prod_matches_cpu_on_every_dtype() {
     let Some(_lane) = hardware_lane() else { return };
     for (len, dtype) in [
         (5usize, DType::F32),
@@ -1375,4 +1374,35 @@ fn sort_and_topk_run_and_differentiate_on_metal() {
         )
     };
     assert_eq!(run(&Device::Cpu), run(&METAL));
+}
+
+/// Partial products must be taken in the CPU's order: regrouped, these overflow
+/// on one side and underflow on the other, and `inf * 0` is NaN.
+#[test]
+fn prod_stays_finite_where_the_cpu_product_is() {
+    let Some(_lane) = hardware_lane() else { return };
+    let cases: [(&[f32], usize, DType); 4] = [
+        (&[1e20, 1e-20], 512, DType::F32),
+        (&[1e20, 1e-20], 1024, DType::F32),
+        (&[1e3, 1e-3], 3328, DType::F32),
+        (&[1000.0, 0.001], 4096, DType::F16),
+    ];
+    for (pattern, len, dtype) in cases {
+        for zeroed in [false, true] {
+            let mut values: Vec<f32> = pattern.iter().copied().cycle().take(len).collect();
+            if zeroed {
+                values[len / 2] = 0.0;
+            }
+            let run = |device: &Device| {
+                Tensor::from_vec(values.clone(), [len], device)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+                    .prod(0)
+                    .unwrap()
+            };
+            let label = format!("{dtype} {pattern:?} x{len} zeroed={zeroed}");
+            assert_floats_match(&label, &run(&Device::Cpu), &run(&METAL), 1e-3);
+        }
+    }
 }

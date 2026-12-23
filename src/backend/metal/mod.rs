@@ -2201,8 +2201,11 @@ impl BackendOps for MetalBackend {
         let input = metal_storage("reduce", self.ordinal, x)?;
         let len = reduced_len(x.layout(), axis);
         let output = output_for(&context, x.dtype(), len)?;
-        let parallel =
-            matches!(x.dtype(), DType::F16 | DType::F32) && x.layout().dims()[axis] >= 64;
+        // A product is never split: regrouped factors can overflow in one part
+        // and underflow in another, turning a finite answer into `inf * 0`.
+        let parallel = !matches!(op, ReduceOp::Prod)
+            && matches!(x.dtype(), DType::F16 | DType::F32)
+            && x.layout().dims()[axis] >= 64;
         let pipe = pipeline_typed(
             &context,
             if parallel {
