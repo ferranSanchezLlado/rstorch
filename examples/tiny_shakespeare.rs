@@ -20,6 +20,8 @@ use rstorch::optim::schedule;
 use rstorch::prelude::*;
 
 const SEQ_LEN: usize = 64;
+/// What the sample at the end continues.
+const PROMPT: &str = "ROMEO:\n";
 const LEARNING_RATE: f64 = 3e-3;
 const MIN_LEARNING_RATE: f64 = 3e-4;
 
@@ -104,28 +106,24 @@ fn main() -> Result<()> {
     let final_validation = batch_loss(&mut model, &dataset, &validation_indices)?;
     println!("validation loss: {initial_validation:.3} -> {final_validation:.3}");
 
-    let (prompt, _) = dataset.batch(&[validation_start])?;
-    let prompt = prompt.narrow(1, 0, 16)?;
-    let print = |id: i64| {
-        let text = dataset
-            .tokenizer()
-            .decode(&[id as usize])
-            .expect("the model and the tokenizer share one vocabulary");
-        print!("{text}");
-        // Without a newline, stdout would hold the characters back.
-        let _ = std::io::stdout().flush();
-    };
-    println!("\nsample:");
-    prompt.to_vec::<i64>()?.into_iter().for_each(print);
-    let options = GenerateOptions::new(SEQ_LEN - 16)
+    let tokenizer = dataset.tokenizer();
+    let prompt = tokenizer.encode(PROMPT, false)?;
+    let options = GenerateOptions::new(SEQ_LEN - prompt.len())
         .with_temperature(0.8)
         .with_top_k(20)
         .with_top_p(0.95);
     let mut sampler = Rng::seed(env_usize("RSTORCH_LM_SEED", 7) as u64);
-    let mut stream = |_row: usize, id: i64| {
-        print(id);
+    let mut stream = |_row: usize, id: usize| {
+        let text = tokenizer
+            .decode(&[id])
+            .expect("the model and the tokenizer share one vocabulary");
+        print!("{text}");
+        // Without a newline, stdout would hold the characters back.
+        let _ = std::io::stdout().flush();
         ControlFlow::Continue(())
     };
+    let prompt = Tensor::index_vec(&prompt, &device)?.unsqueeze(0)?;
+    print!("\nsample:\n{PROMPT}");
     model.generate_with(&prompt, &options, &mut sampler, Some(&mut stream))?;
     println!();
     Ok(())
