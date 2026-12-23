@@ -23,10 +23,7 @@
 //!     -- --ignored --nocapture
 //! ```
 //!
-//! `--release` is not optional in practice. Note also that
-//! [`BpeTokenizer::train`] rescans the whole symbol sequence once per merge,
-//! so the vocabulary size and the corpus slice are chosen together to keep
-//! tokenizer training under a second.
+//! `--release` is not optional in practice.
 //!
 //! The ignored test reads `RSTORCH_LM_STEPS` (default 600),
 //! `RSTORCH_LM_VOCAB` (default 512) and `RSTORCH_LM_CORPUS_BYTES`

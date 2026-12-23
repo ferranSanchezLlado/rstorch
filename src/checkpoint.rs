@@ -15,7 +15,7 @@
 use half::{bf16, f16};
 
 use crate::device::Device;
-use crate::dtype::DType;
+use crate::dtype::{DType, bf16_from_f64, f16_from_f64};
 use crate::error::Result;
 use crate::persist::HostTensor;
 use crate::tensor::Tensor;
@@ -101,22 +101,6 @@ impl HostTensor {
     }
 }
 
-/// `v` as an `f32` that still rounds to the right 16-bit float: an inexact
-/// value is truncated and its lowest bit set, which records "not a tie" where
-/// rounding to nearest could land on one. An `f32` value comes back unchanged.
-///
-/// `half`'s direct `f64` conversions ignore the low 32 mantissa bits, so they
-/// round values just above a tie down.
-fn sticky_f32(v: f64) -> f32 {
-    let near = v as f32;
-    let back = f64::from(near);
-    if back == v || v.is_nan() {
-        return near;
-    }
-    let truncated = near.to_bits() - u32::from(back.abs() > v.abs());
-    f32::from_bits(truncated | 1)
-}
-
 fn cast_bytes<const N: usize>(bytes: &[u8], widen: impl Fn([u8; N]) -> f64, to: DType) -> Vec<u8> {
     fn map<const N: usize, const M: usize>(
         bytes: &[u8],
@@ -130,10 +114,8 @@ fn cast_bytes<const N: usize>(bytes: &[u8], widen: impl Fn([u8; N]) -> f64, to: 
         out
     }
     match to {
-        DType::F16 => map(bytes, |b| f16::from_f32(sticky_f32(widen(b))).to_le_bytes()),
-        DType::BF16 => map(bytes, |b| {
-            bf16::from_f32(sticky_f32(widen(b))).to_le_bytes()
-        }),
+        DType::F16 => map(bytes, |b| f16_from_f64(widen(b)).to_le_bytes()),
+        DType::BF16 => map(bytes, |b| bf16_from_f64(widen(b)).to_le_bytes()),
         DType::F32 => map(bytes, |b| (widen(b) as f32).to_le_bytes()),
         DType::F64 => map(bytes, |b| widen(b).to_le_bytes()),
         DType::I64 | DType::Bool => unreachable!("checked to be a float dtype"),

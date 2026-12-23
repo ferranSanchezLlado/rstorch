@@ -438,6 +438,9 @@ impl Tensor {
         let col_idx = Tensor::index_range(cols, &device)?
             .reshape([1, cols])?
             .broadcast_to([rows, cols])?;
+        // Past the corners every diagonal means the same thing, so clamping
+        // there loses nothing and keeps `row + diagonal` from wrapping.
+        let diagonal = diagonal.clamp(-(rows as isize), cols as isize);
         let shifted = row_idx.add_scalar(diagonal as f64)?;
         let keep = if lower {
             col_idx.le(&shifted)?
@@ -817,6 +820,24 @@ mod tests {
     // ------------------------------------------------------------------
     // Index and mask builders
     // ------------------------------------------------------------------
+
+    #[test]
+    fn triangular_masks_accept_extreme_diagonals() {
+        let x = t_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]);
+        let all = x.to_vec::<f32>().unwrap();
+        let none = vec![0.0f32; 6];
+        for (diagonal, lower, upper) in [
+            (isize::MAX, &all, &none),
+            (3, &all, &none),
+            (-2, &none, &all),
+            (isize::MIN, &none, &all),
+        ] {
+            let tril = x.tril(diagonal).unwrap().to_vec::<f32>().unwrap();
+            let triu = x.triu(diagonal).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(&tril, lower, "tril({diagonal})");
+            assert_eq!(&triu, upper, "triu({diagonal})");
+        }
+    }
 
     #[test]
     fn index_range_and_index_vec_build_i64_vectors() {

@@ -299,6 +299,28 @@ fn empty_axis_sum_matches_cpu_instead_of_panicking() -> Result<()> {
     Ok(())
 }
 
+/// Metal has no `F64`, so the conversion pass fails before anything commits.
+#[test]
+fn a_failed_model_cast_leaves_the_model_untouched() {
+    if !gpu::available() {
+        return;
+    }
+    let mut layer = Linear::new(2, 2, &METAL, &mut Rng::seed(0)).unwrap();
+    let before = layer.state_dict().unwrap();
+    assert!(matches!(
+        layer.to_dtype(DType::F64),
+        Err(Error::Unsupported { .. })
+    ));
+    for (path, after) in layer.state_dict().unwrap() {
+        assert_eq!(after.dtype(), DType::F32, "{path}");
+        assert_eq!(
+            after.to_vec::<f32>().unwrap(),
+            before[&path].to_vec::<f32>().unwrap(),
+            "{path}"
+        );
+    }
+}
+
 /// The finiteness check rests on `0 · x` being NaN for a non-finite `x`, which
 /// a shader compiler with relaxed float rules is free to break.
 #[test]

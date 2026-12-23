@@ -2,6 +2,7 @@
 //! and gradients.
 
 use super::*;
+use crate::backend::for_each_test_device;
 use crate::device::Device;
 use crate::error::Error;
 use crate::shape::Shape;
@@ -718,4 +719,300 @@ fn grad_masking_ops() {
         TOL,
     )
     .unwrap();
+}
+
+/// `ln(1 + e)` and `exp(x) - 1` as written cancel every digit once the small
+/// term falls below the dtype's epsilon.
+fn softplus_and_elu_keep_small_values(device: Device) {
+    // Metal's own `ln` and `exp` are looser than the CPU's.
+    let tolerance = if device == CPU { 1e-6 } else { 1e-4 };
+    let relative = |what: &str, got: &Tensor, want: &[f64]| {
+        for (g, w) in v(got).into_iter().zip(want) {
+            let error = (f64::from(g) - w).abs() / w.abs();
+            assert!(error < tolerance, "{what} on {device}: {g} vs {w}");
+        }
+    };
+    let slope = |x: &Tensor, f: &dyn Fn(&Tensor) -> Result<Tensor>| {
+        let x = x.traced().unwrap();
+        let grads = f(&x).unwrap().sum_all().unwrap().backward().unwrap();
+        grads.wrt_input(&x).unwrap()
+    };
+
+    let at = [-50.0f64, -20.0, -8.0, -0.5, 0.0, 3.0, 40.0];
+    let x = t(&at.map(|x| x as f32), [7]).to_device(&device).unwrap();
+    relative(
+        "softplus",
+        &x.softplus().unwrap(),
+        &at.map(|x| x.exp().ln_1p()),
+    );
+    let sigmoid = at.map(|x| 1.0 / (1.0 + (-x).exp()));
+    relative("softplus'", &slope(&x, &Tensor::softplus), &sigmoid);
+
+    let at = [-200.0f64, -20.0, -1.0, -1e-3, -1e-9, 1e-9, 2.0];
+    let x = t(&at.map(|x| x as f32), [7]).to_device(&device).unwrap();
+    let elu = |x: f64| if x > 0.0 { x } else { 1.5 * x.exp_m1() };
+    let want = at.map(|x| elu(f64::from(x as f32)));
+    relative("elu", &x.elu(1.5).unwrap(), &want);
+    let got = v(&slope(&x, &|x| x.elu(1.5)));
+    let want = at.map(|x| if x > 0.0 { 1.0 } else { (1.5 * x.exp()) as f32 });
+    close(&got, &want, 1e-6);
+
+    let ends = t(&[f32::NEG_INFINITY, f32::INFINITY], [2]);
+    let ends = ends.to_device(&device).unwrap();
+    assert_eq!(v(&ends.softplus().unwrap()), vec![0.0, f32::INFINITY]);
+    assert_eq!(v(&ends.elu(1.5).unwrap()), vec![-1.5, f32::INFINITY]);
+}
+
+#[test]
+fn softplus_and_elu_keep_small_values_everywhere() {
+    for_each_test_device(softplus_and_elu_keep_small_values);
+}
+
+/// The slope alone may underflow where the slope times the cotangent does not.
+#[test]
+fn softplus_and_elu_backpropagate_tiny_slopes() {
+    let grad = |x: &Tensor, upstream: f64, f: &dyn Fn(&Tensor) -> Result<Tensor>| {
+        let x = x.traced().unwrap();
+        let out = f(&x).unwrap().mul_scalar(upstream).unwrap();
+        let grads = out.backward().unwrap();
+        grads.wrt_input(&x).unwrap().item().unwrap()
+    };
+    let x = Tensor::from_vec(vec![-710.0f64], [1], &CPU).unwrap();
+    let want = (-710.0 + 1e308f64.ln()).exp();
+    let got = grad(&x, 1e308, &Tensor::softplus);
+    assert!((got / want - 1.0).abs() < 1e-9, "{got} vs {want}");
+
+    for_each_test_device(|device| {
+        for dtype in [DType::F16, DType::BF16] {
+            let x = t(&[-16.5], [1]).to_dtype(dtype).unwrap();
+            let Ok(x) = x.to_device(&device) else {
+                continue; // The device does not store this dtype.
+            };
+            let want = (-16.5f64).exp() * 4096.0;
+            let got = grad(&x, 4096.0, &Tensor::softplus);
+            assert!(
+                (got - want).abs() < 2e-6,
+                "softplus {dtype} {device}: {got}"
+            );
+            let got = grad(&x, 4096.0, &|x| x.elu(0.25));
+            assert!(
+                (got - want / 4.0).abs() < 5e-7,
+                "elu {dtype} {device}: {got}"
+            );
+        }
+    });
+}
+
+// ------------------------------------------------------------------
+// Cumulative sum
+// ------------------------------------------------------------------
+
+fn cumsum_everywhere(device: Device) {
+    let on = |x: &Tensor| x.to_device(&device).unwrap();
+    // Every axis of a strided view, against a plain loop.
+    let base = t(&(1..=24).map(|i| i as f32).collect::<Vec<_>>(), [2, 3, 4]);
+    let x = on(&base).transpose(0, 2).unwrap(); // [4, 3, 2]
+    let host = v(&x);
+    let at = |i: usize, j: usize, k: usize| host[(i * 3 + j) * 2 + k];
+    for axis in 0..3 {
+        let mut want = Vec::new();
+        for (i, j, k) in (0..24).map(|n| (n / 6, n / 2 % 3, n % 2)) {
+            let line = |a: usize| match axis {
+                0 => at(a, j, k),
+                1 => at(i, a, k),
+                _ => at(i, j, a),
+            };
+            want.push((0..=[i, j, k][axis]).map(line).sum::<f32>());
+        }
+        assert_eq!(v(&x.cumsum(axis as isize).unwrap()), want, "axis {axis}");
+    }
+
+    // A non-finite element reaches the totals after it and no others.
+    let x = on(&t(&[1.0, 2.0, f32::INFINITY, 4.0], [4]));
+    let inf = f32::INFINITY;
+    assert_eq!(v(&x.cumsum(0).unwrap()), vec![1.0, 3.0, inf, inf]);
+
+    // The backward is the same scan from the other end.
+    let x = on(&t(&[5.0; 5], [5])).traced().unwrap();
+    let w = on(&t(&[1.0, 2.0, 3.0, 4.0, 5.0], [5]));
+    let out = x.cumsum(0).unwrap().mul(&w).unwrap();
+    let grads = out.sum_all().unwrap().backward().unwrap();
+    let grad = grads.wrt_input(&x).unwrap();
+    assert_eq!(v(&grad), vec![15.0, 14.0, 12.0, 9.0, 5.0]);
+
+    // A single element is its own total, gradient included.
+    let x = on(&t(&[7.0], [1])).traced().unwrap();
+    let out = x.cumsum(0).unwrap();
+    assert_eq!(v(&out), vec![7.0]);
+    let grads = out.mul_scalar(3.0).unwrap().backward().unwrap();
+    assert_eq!(v(&grads.wrt_input(&x).unwrap()), vec![3.0]);
+    let mask = x.eq(&x).unwrap();
+    assert!(matches!(
+        mask.cumsum(0),
+        Err(Error::Unsupported { op: "cumsum", .. })
+    ));
+}
+
+#[test]
+fn cumsum_scans_every_axis() {
+    for_each_test_device(cumsum_everywhere);
+}
+
+/// The running total may pass through values the dtype cannot hold; only the
+/// totals themselves are rounded to it.
+#[test]
+fn reduced_cumsum_rounds_each_total_once() {
+    for_each_test_device(|device| {
+        for dtype in [DType::F16, DType::BF16] {
+            let on = |data: &[f32]| {
+                let x = t(data, [data.len()]).to_dtype(dtype).unwrap();
+                x.to_device(&device)
+            };
+            let Ok(x) = on(&[4e4, 4e4, -4e4, -4e4, 1.0]) else {
+                continue; // The device does not store this dtype.
+            };
+            let host = |x: &Tensor| {
+                let x = x.to_device(&CPU).unwrap();
+                x.to_dtype(DType::F64).unwrap().to_vec::<f64>().unwrap()
+            };
+            let top = host(&x)[0];
+            let twice = if dtype == DType::F16 {
+                f64::INFINITY
+            } else {
+                2.0 * top
+            };
+            let got = host(&x.cumsum(0).unwrap());
+            assert_eq!(got, vec![top, twice, top, 0.0, 1.0], "{dtype} {device}");
+
+            let x = on(&[1.0; 4]).unwrap().traced().unwrap();
+            let w = on(&[-4e4, 4e4, 4e4, 1.0]).unwrap();
+            let out = x.cumsum(0).unwrap().mul(&w).unwrap();
+            let grads = out.sum_all().unwrap().backward().unwrap();
+            let got = host(&grads.wrt_input(&x).unwrap());
+            // 1, 4e4 + 1, 8e4 + 1 and 4e4 + 1, each rounded once.
+            assert_eq!(got, vec![top, twice, top, 1.0], "{dtype} {device}");
+        }
+    });
+}
+
+#[test]
+fn cumsum_of_an_empty_tensor_visits_nothing() {
+    // A trillion empty lines one way, no line at all the other.
+    let dims = [1_000_000_000_000, 0];
+    let x = Tensor::zeros(dims, DType::F32, &CPU).unwrap();
+    for axis in [0, 1] {
+        assert_eq!(x.cumsum(axis).unwrap().dims(), dims);
+    }
+}
+
+#[test]
+fn cumsum_is_linear_and_covers_integers() {
+    // An n×n intermediate would need 40 GB here.
+    let n = 100_000;
+    let x = Tensor::ones([n], DType::F32, &CPU).unwrap();
+    let out = v(&x.cumsum(0).unwrap());
+    assert!(out.iter().enumerate().all(|(i, &s)| s == (i + 1) as f32));
+
+    let big = (1i64 << 53) + 1;
+    let i = Tensor::from_vec(vec![big, 1, -big], [3], &CPU).unwrap();
+    let out = i.cumsum(-1).unwrap().to_vec::<i64>().unwrap();
+    assert_eq!(out, vec![big, big + 1, 1]);
+
+    let empty = Tensor::zeros([2, 0], DType::F32, &CPU).unwrap();
+    assert_eq!(empty.cumsum(1).unwrap().dims(), &[2, 0]);
+    assert_eq!(empty.cumsum(0).unwrap().dims(), &[2, 0]);
+}
+
+/// `x⁰` is the constant one, so its gradient is zero even where `x⁻¹` is not
+/// finite. A bare `√` keeps its honest infinite slope.
+#[test]
+fn grad_at_zero_of_pow_zero_and_sqrt() {
+    let slope = |f: fn(&Tensor) -> Result<Tensor>| {
+        let x = t(&[0.0, 4.0], [2]).traced().unwrap();
+        let grads = f(&x).unwrap().sum_all().unwrap().backward().unwrap();
+        v(&grads.wrt_input(&x).unwrap())
+    };
+    assert_eq!(slope(|x| x.pow(0.0)), vec![0.0, 0.0]);
+    assert_eq!(slope(|x| x.pow(1.0)), vec![1.0, 1.0]);
+    assert_eq!(slope(Tensor::sqrt), vec![f32::INFINITY, 0.25]);
+}
+
+// ------------------------------------------------------------------
+// Scalars against an integer dtype
+// ------------------------------------------------------------------
+
+#[test]
+fn integer_scalar_arithmetic_truncates_fractions_and_rejects_the_rest() {
+    let x = Tensor::from_vec(vec![2i64, 4, 6], [3], &CPU).unwrap();
+    let i = |t: &Tensor| t.to_vec::<i64>().unwrap();
+    assert_eq!(i(&x.sub_scalar(-1.9).unwrap()), vec![3, 5, 7]);
+    assert_eq!(i(&x.div_scalar(2.9).unwrap()), vec![1, 2, 3]);
+    // The operators and `leaky_relu` share the rule, so none of them panics
+    // over a finite fraction.
+    assert_eq!(i(&(&x * 0.5)), vec![0, 0, 0]);
+    assert_eq!(i(&(2.9 - &x)), vec![0, -2, -4]);
+    assert_eq!(i(&(9.9 / &x)), vec![4, 2, 1]);
+    let signed = x.neg().unwrap();
+    assert_eq!(i(&signed.leaky_relu(0.5).unwrap()), vec![0, 0, 0]);
+    assert_eq!(i(&signed.leaky_relu(2.5).unwrap()), vec![-4, -8, -12]);
+
+    // `NaN as i64` is 0 and an infinity saturates: neither is the scalar the
+    // caller wrote.
+    let nan = f64::NAN;
+    for bad in [nan, f64::INFINITY, f64::NEG_INFINITY, 2f64.powi(63), -1e300] {
+        for (op, result) in [
+            ("add_scalar", x.add_scalar(bad)),
+            ("sub_scalar", x.sub_scalar(bad)),
+            ("mul_scalar", x.mul_scalar(bad)),
+            ("div_scalar", x.div_scalar(bad)),
+        ] {
+            assert!(
+                matches!(&result, Err(Error::InvalidArg { op: got, .. }) if *got == op),
+                "{op}({bad}): {result:?}"
+            );
+        }
+    }
+    let lowest = Tensor::zeros([1], DType::I64, &CPU).unwrap();
+    let lowest = lowest.add_scalar(-(2f64.powi(63))).unwrap();
+    assert_eq!(i(&lowest), vec![i64::MIN]);
+}
+
+#[test]
+fn integer_masked_fill_narrows_its_value() {
+    let x = Tensor::from_vec(vec![2i64, 4], [2], &CPU).unwrap();
+    let mask = Tensor::from_vec(vec![true, false], [2], &CPU).unwrap();
+    for (value, stored) in [
+        (2.9, 2),
+        (-2.9, -2),
+        (f64::INFINITY, i64::MAX),
+        (f64::NEG_INFINITY, i64::MIN),
+    ] {
+        let out = x.masked_fill(&mask, value).unwrap();
+        assert_eq!(out.to_vec::<i64>().unwrap(), vec![stored, 4], "{value}");
+    }
+    assert!(matches!(
+        x.masked_fill(&mask, f64::NAN),
+        Err(Error::InvalidArg {
+            op: "masked_fill",
+            ..
+        })
+    ));
+}
+
+/// Truncating a bound can move it outwards: `clamp(2.5, 5.0)` returned `2`.
+#[test]
+fn integer_clamp_rounds_its_bounds_inwards() {
+    let x = Tensor::from_vec(vec![-9i64, -3, 0, 2, 4, 9], [6], &CPU).unwrap();
+    let clamp = |min, max| x.clamp(min, max).unwrap().to_vec::<i64>().unwrap();
+    assert_eq!(clamp(2.5, 5.0), vec![3, 3, 3, 3, 4, 5]);
+    assert_eq!(clamp(0.0, 5.5), vec![0, 0, 0, 2, 4, 5]);
+    assert_eq!(clamp(-5.5, -2.5), vec![-5, -3, -3, -3, -3, -3]);
+    assert_eq!(clamp(3.0, f64::INFINITY), vec![3, 3, 3, 3, 4, 9]);
+    assert_eq!(clamp(-1e300, 1e300), vec![-9, -3, 0, 2, 4, 9]);
+    for (min, max) in [(2.2, 2.8), (3.0, 2.0), (f64::NAN, 1.0)] {
+        assert!(matches!(
+            x.clamp(min, max),
+            Err(Error::InvalidArg { op: "clamp", .. })
+        ));
+    }
 }

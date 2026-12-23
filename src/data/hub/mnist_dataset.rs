@@ -374,9 +374,8 @@ mod tests {
     /// cross-entropy, so a wrong label dtype or an out-of-range class would
     /// fail here rather than in a fixture.
     ///
-    /// The objective runs in the split's own `F32` (MNIST pixels are `F32`, and
-    /// the `F32`↔`F64` cast lane is not implemented yet), so the step is
-    /// widened to `1e-2`: below that the central difference is dominated by
+    /// The objective runs in the split's own `F32`, so the step is widened to
+    /// `1e-2`: below that the central difference is dominated by
     /// single-precision roundoff rather than by the backward formula.
     #[test]
     fn a_batch_trains_a_traced_weight() {

@@ -15,7 +15,7 @@ static HARDWARE_LANE: Mutex<()> = Mutex::new(());
 /// pass cleanly. A poisoned lane means an earlier hardware test already
 /// reported the real failure; skipping the rest avoids a misleading
 /// cascade of `PoisonError`s.
-fn hardware_lane() -> Option<MutexGuard<'static, ()>> {
+pub(crate) fn hardware_lane() -> Option<MutexGuard<'static, ()>> {
     if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_some() {
         eprintln!("skipping Metal hardware test: RSTORCH_SKIP_METAL_TESTS is set");
         return None;

@@ -719,8 +719,44 @@ impl Accumulated {
 
     fn scale(&mut self, factor: f64) -> Result<()> {
         self.ensure_wide()?;
-        self.value = self.value.mul_scalar(factor)?;
+        // A factor the gradient's dtype would flush to zero can still have a
+        // representable product with a large gradient, so it is applied in
+        // steps the dtype holds. The product only ever moves towards the
+        // answer, so no step under- or overflows before the answer does.
+        let step = match self.value.dtype() {
+            crate::DType::F64 => 1e-290,
+            _ => 1e-30,
+        };
+        let mut rest = factor;
+        while rest != 0.0 && rest.abs() < step {
+            self.value = self.value.mul_scalar(step)?;
+            rest /= step;
+        }
+        self.value = self.value.mul_scalar(rest)?;
         Ok(())
+    }
+
+    /// The L2 norm of this gradient alone, whatever its magnitude, reading the
+    /// host twice.
+    fn norm(&self) -> Result<f64> {
+        let wide = self.wide()?;
+        if wide.num_elements() == 0 {
+            return Ok(0.0);
+        }
+        let peak = wide.abs()?.max_all()?.item()?;
+        if peak == 0.0 || !peak.is_finite() {
+            return Ok(peak);
+        }
+        // Bring the peak near 1 with a power of two, which is exact, in two
+        // halves, because the whole factor can leave the dtype's normal range
+        // and a device may flush it to zero.
+        let exponent = peak.log2().round() as i32;
+        let half = exponent / 2;
+        let unit = wide
+            .mul_scalar(2f64.powi(-half))?
+            .mul_scalar(2f64.powi(half - exponent))?;
+        let relative = unit.mul(&unit)?.sum_all()?.item()?.sqrt();
+        Ok(relative * 2f64.powi(half) * 2f64.powi(exponent - half))
     }
 
     fn observed(&self) -> Result<Tensor> {
@@ -938,8 +974,7 @@ impl Grads {
 
     /// Whether every gradient is free of NaNs and infinities, for skipping a
     /// diverged step. Reads one value from the device however many parameters
-    /// there are, and unlike a finite [`norm`](Self::norm) it does not
-    /// overflow on gradients that are large but finite.
+    /// there are, and does not overflow on gradients that are large but finite.
     ///
     /// A reduced-precision gradient is judged in the wider dtype it was
     /// accumulated in, which is what the optimizer consumes.
@@ -992,14 +1027,29 @@ impl Grads {
         if norm <= max_norm {
             return Ok(self);
         }
-        self.scale(max_norm / norm)
+        let factor = max_norm / norm;
+        if factor.is_normal() {
+            self.scale(factor)
+        } else {
+            self.scale(1.0 / norm)?.scale(max_norm)
+        }
     }
 
     /// The global L2 norm, shared by [`norm`](Self::norm) and
     /// [`clip_norm`](Self::clip_norm) so the value that is logged and the value
     /// that is clipped against cannot drift apart.
     fn global_norm(&self) -> Result<f64> {
-        Ok(self.sum_over_grads(|g| g.mul(g)?.sum_all())?.sqrt())
+        let total = self.sum_over_grads(|g| g.mul(g)?.sum_all())?;
+        // Squaring doubles the exponent, so an ordinary `f32` gradient of 1e20
+        // has an infinite square, and one of 1e-25 none at all. Outside the
+        // range where the squares are trustworthy, measure each gradient on
+        // its own scale; `hypot` combines them without squaring either.
+        if (1e-20..=f64::MAX).contains(&total) {
+            return Ok(total.sqrt());
+        }
+        self.grads
+            .values()
+            .try_fold(0.0f64, |norm, value| Ok(norm.hypot(value.norm()?)))
     }
 
     /// `Σ term(gₖ)` over every gradient in its accumulation dtype, where
