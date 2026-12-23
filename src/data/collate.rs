@@ -3,6 +3,7 @@
 use crate::data::dataset::check_same_kind;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
+use crate::tensor::ops::require_fillable;
 
 /// Stacks sequences of different lengths into one batch, padding the short
 /// ones at the end, and returns the batch with its padding mask.
@@ -68,6 +69,7 @@ pub fn pad_sequences(sequences: &[&Tensor], pad_value: f64) -> Result<(Tensor, T
             msg: "there are no sequences to stack".to_string(),
         });
     };
+    require_fillable(OP, first.dtype(), pad_value)?;
     for sequence in sequences {
         if sequence.rank() == 0 {
             return Err(Error::RankMismatch {
@@ -96,8 +98,7 @@ pub fn pad_sequences(sequences: &[&Tensor], pad_value: f64) -> Result<(Tensor, T
             if dims[0] == 0 {
                 return Ok((*sequence).clone());
             }
-            let padding = Tensor::full(dims, pad_value, first.dtype(), &first.device())
-                .map_err(|e| e.with_op(OP))?;
+            let padding = Tensor::full(dims, pad_value, first.dtype(), &first.device())?;
             Tensor::cat(&[sequence, &padding], 0)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -191,6 +192,15 @@ mod tests {
     fn sequences_that_cannot_share_a_batch_are_rejected() {
         let ok = sequence(2, 0.0);
         let error = |other: Tensor| pad_sequences(&[&ok, &other], 0.0).unwrap_err();
+        // Refused although nothing here needs padding.
+        let ints = Tensor::zeros([2], DType::I64, &CPU).unwrap();
+        assert!(matches!(
+            pad_sequences(&[&ints, &ints], f64::NAN),
+            Err(Error::InvalidArg {
+                op: "pad_sequences",
+                ..
+            })
+        ));
         assert!(matches!(
             pad_sequences(&[], 0.0),
             Err(Error::InvalidArg { .. })
