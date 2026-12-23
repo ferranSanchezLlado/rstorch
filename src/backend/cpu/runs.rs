@@ -25,6 +25,16 @@ pub(super) struct Runs<const L: usize> {
 impl<const L: usize> Runs<L> {
     /// The runs of `layouts`, which must share one shape.
     pub(super) fn new(layouts: [&Layout; L]) -> Runs<L> {
+        Self::fused(layouts, None)
+    }
+
+    /// The runs of `layouts` held at the start of `axis`, which must not be
+    /// empty: the first element of every line along it.
+    pub(super) fn across(layouts: [&Layout; L], axis: usize) -> Runs<L> {
+        Self::fused(layouts, Some(axis))
+    }
+
+    fn fused(layouts: [&Layout; L], held: Option<usize>) -> Runs<L> {
         debug_assert!(layouts.iter().all(|l| l.dims() == layouts[0].dims()));
         let dims = layouts[0].dims();
         let rank = dims.len();
@@ -32,11 +42,10 @@ impl<const L: usize> Runs<L> {
         let mut axes = 0;
         // A view of no elements has no runs, and strides nothing vouches for.
         let some = !dims.contains(&0);
-        for (axis, &dim) in dims
-            .iter()
-            .enumerate()
-            .filter(|&(_, &dim)| some && dim != 1)
-        {
+        for (axis, &dim) in dims.iter().enumerate() {
+            if !some || dim == 1 || held == Some(axis) {
+                continue;
+            }
             let continues = axes > 0
                 && layouts.iter().enumerate().all(|(lane, layout)| {
                     table[(lane + 1) * rank + axes - 1] == layout.strides()[axis] * dim
@@ -92,10 +101,20 @@ impl<const L: usize> Runs<L> {
         let run = self.dims().last().copied().unwrap_or(1);
         let steps = self.steps();
         let outer = self.axes.saturating_sub(1);
-        let mut walk = Walk::new(
+        // Small tensors take this path too, so only high ranks allocate.
+        let (mut few, mut many) = ([0; 4], Vec::new());
+        let coords = match few.get_mut(..outer) {
+            Some(coords) => coords,
+            None => {
+                many.resize(outer, 0);
+                &mut many[..]
+            }
+        };
+        let mut walk = Walk::with_coords(
             &self.dims()[..outer],
             std::array::from_fn(|lane| self.strides(lane)),
             self.start,
+            coords,
         );
         // Only the window's first run can start midway.
         walk.seek(base / run);

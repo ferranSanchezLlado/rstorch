@@ -96,20 +96,19 @@ fn fold_lines<E: CpuElement, A: Copy>(
     first: impl Fn(E) -> A + Sync,
     step: impl Fn(A, E) -> A + Sync,
     finish: impl Fn(A) -> E + Sync,
-) -> Result<Vec<E>> {
+) -> Vec<E> {
     let axis_len = layout.dims()[axis];
     if axis_len == 0 {
         let lines = reduced_shape(layout, axis).num_elements();
-        return Ok((0..lines).map(|_| finish(empty)).collect());
+        return (0..lines).map(|_| finish(empty)).collect();
     }
     let along = layout.strides()[axis];
-    // The first element of every line, in output order.
-    let starts = layout.narrow(axis, 0, 1)?;
-    let runs = Runs::new([&starts]);
+    // Over the first element of every line, in output order.
+    let runs = Runs::across([layout], axis);
     let [across] = runs.steps();
     let cost = axis_len.saturating_mul(STREAMING_COST);
-    let len = starts.num_elements();
-    Ok(parallel::build(len, E::ZERO, 1, cost, |base, window| {
+    let len = layout.num_elements() / axis_len;
+    parallel::build(len, E::ZERO, 1, cost, |base, window| {
         let mut row = Vec::new();
         runs.for_each(base, window.len(), |at, [start]| {
             let out = &mut window[at];
@@ -146,7 +145,7 @@ fn fold_lines<E: CpuElement, A: Copy>(
                 }
             }
         });
-    }))
+    })
 }
 
 /// `Sum`/`Mean` over one axis, totalled in [`SumElement::Total`]. An empty axis
@@ -156,7 +155,7 @@ fn sum_generic<E: SumElement + CpuElement>(
     slice: &[E],
     layout: &Layout,
     axis: usize,
-) -> Result<Vec<E>> {
+) -> Vec<E> {
     let axis_len = layout.dims()[axis];
     fold_lines(
         slice,
@@ -240,7 +239,7 @@ fn fold_generic<E: CpuElement>(
     layout: &Layout,
     axis: usize,
     step: impl Fn(E::Acc, E::Acc) -> E::Acc + Sync,
-) -> Result<Vec<E>>
+) -> Vec<E>
 where
     E::Acc: NumAcc,
 {
@@ -316,7 +315,7 @@ pub(crate) fn reduce(op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> 
             ReduceOp::Max => fold_generic(data, layout, axis, NumAcc::max),
             ReduceOp::Min => fold_generic(data, layout, axis, NumAcc::min),
             ReduceOp::Prod => fold_generic(data, layout, axis, NumAcc::mul),
-        }?))
+        }))
     })
 }
 

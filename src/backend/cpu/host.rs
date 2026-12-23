@@ -6,6 +6,7 @@
 //! delegation targets of `CpuBackend`.
 
 use std::borrow::Cow;
+use std::ops::DerefMut;
 use std::sync::Arc;
 
 use super::cpu_storage;
@@ -23,10 +24,12 @@ use crate::storage::{CpuStorage, Storage};
 /// subtractions. The walk is shared by [`Runs`] and the index kernels.
 /// A rank-0 walk has one position, and stepping past the end wraps to the
 /// start; callers drive exactly `dims.iter().product()` positions.
-pub(super) struct Walk<'a, const L: usize> {
+///
+/// The coordinates live in `C`: a `Vec` unless the caller lends a buffer.
+pub(super) struct Walk<'a, const L: usize, C = Vec<usize>> {
     dims: &'a [usize],
     strides: [&'a [usize]; L],
-    coords: Vec<usize>,
+    coords: C,
     index: [usize; L],
 }
 
@@ -34,11 +37,25 @@ impl<'a, const L: usize> Walk<'a, L> {
     /// Start a walk at the all-zero coordinate, with lane `l` addressing
     /// `strides[l]` from `start[l]`.
     pub(super) fn new(dims: &'a [usize], strides: [&'a [usize]; L], start: [usize; L]) -> Self {
+        Walk::with_coords(dims, strides, start, vec![0usize; dims.len()])
+    }
+}
+
+impl<'a, const L: usize, C: DerefMut<Target = [usize]>> Walk<'a, L, C> {
+    /// [`new`](Walk::new), keeping its coordinates in `coords`: one zero per
+    /// axis.
+    pub(super) fn with_coords(
+        dims: &'a [usize],
+        strides: [&'a [usize]; L],
+        start: [usize; L],
+        coords: C,
+    ) -> Self {
         debug_assert!(strides.iter().all(|s| s.len() >= dims.len()));
+        debug_assert_eq!(coords.len(), dims.len());
         Walk {
             dims,
             strides,
-            coords: vec![0usize; dims.len()],
+            coords,
             index: start,
         }
     }
@@ -188,14 +205,18 @@ fn copy_transposed<T: Copy>(src: &[T], runs: &Runs<1>, axis: usize, out: &mut [T
     let (dims, strides) = (runs.dims(), runs.strides(0));
     let last = dims.len() - 1;
     let (rows, cols, step) = (dims[axis], dims[last], strides[last]);
-    let mut places = vec![1; dims.len()];
+    let mut scratch = vec![0; 3 * last];
+    let (places, rest) = scratch.split_at_mut(last);
+    let (outer, coords) = rest.split_at_mut(last);
+    let mut place = 1;
     for a in (0..last).rev() {
-        places[a] = places[a + 1] * dims[a + 1];
+        place *= dims[a + 1];
+        places[a] = place;
     }
     // `axis` belongs to the blocks, so the walk stays at its origin.
-    let mut outer = dims[..last].to_vec();
+    outer.copy_from_slice(&dims[..last]);
     outer[axis] = 1;
-    let mut walk = Walk::new(&outer, [strides, &places], [runs.start(0), 0]);
+    let mut walk = Walk::with_coords(outer, [strides, places], [runs.start(0), 0], coords);
     for _ in 0..out.len() / (rows * cols) {
         let (from, to) = (walk.index(0), walk.index(1));
         for top in (0..rows).step_by(TRANSPOSE_BLOCK) {

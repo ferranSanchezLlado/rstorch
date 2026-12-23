@@ -223,9 +223,9 @@ fn ops_stay_under_their_allocation_ceilings() {
 
     let mut linear = Linear::new(64, 48, &Device::Cpu, &mut rng).unwrap();
     let (eval, _) = least(|| linear.forward(&x, Mode::EVAL).unwrap());
-    assert_at_most("Linear eval", eval, 21);
+    assert_at_most("Linear eval", eval, 20);
     let (train, _) = least(|| linear.forward(&x, Mode::TRAIN).unwrap());
-    assert_at_most("Linear train", train, 46);
+    assert_at_most("Linear train", train, 45);
 
     // One more layer costs exactly one more block.
     let ids = Tensor::from_vec((0..32i64).collect(), [2, 16], &Device::Cpu).unwrap();
