@@ -23,6 +23,8 @@ pub(crate) mod index;
 pub(crate) mod matmul;
 pub(crate) mod reduce;
 mod runs;
+#[cfg(test)]
+mod testkit;
 
 /// Borrow the [`CpuStorage`] behind a view.
 ///

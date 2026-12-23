@@ -45,7 +45,7 @@ fn cancelling(x: f64) -> f64 {
 /// Every `STEP`-th `f32` bit pattern: all exponents, both signs, infinities and
 /// NaNs.
 fn sweep() -> impl Iterator<Item = f32> {
-    const STEP: usize = 4_099;
+    const STEP: usize = 521;
     (0..=u32::MAX).step_by(STEP).map(f32::from_bits)
 }
 

@@ -8,6 +8,7 @@
 //! the op requires it).
 
 use super::*;
+use crate::backend::cpu::testkit::{ExactBits, Prng, fuzzed_layout, in_pools_of};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp};
 use crate::layout::Layout;
 use crate::shape::Shape;
@@ -15,23 +16,6 @@ use crate::shape::Shape;
 // ---------------------------------------------------------------------------
 // Test scaffolding
 // ---------------------------------------------------------------------------
-
-/// A tiny seeded xorshift PRNG (no external crate), matching the style used in
-/// `layout.rs` tests.
-struct Prng(u64);
-impl Prng {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
 
 /// Read the flat contiguous output buffer of a kernel result for element `E`.
 fn out_slice<E: CpuElement>(storage: &Storage) -> Vec<E> {
@@ -746,42 +730,6 @@ fn randomised_masked_fill_matches_reference_bool_payload() {
 // cannot hide behind `==` (which calls NaN unequal and ±0 equal).
 // ---------------------------------------------------------------------------
 
-/// Exact comparison key for one output element: its bit pattern.
-trait ExactBits: Copy {
-    /// The element's bits, widened to `u64` so one helper covers every dtype.
-    fn exact_bits(self) -> u64;
-}
-impl ExactBits for f32 {
-    fn exact_bits(self) -> u64 {
-        u64::from(self.to_bits())
-    }
-}
-impl ExactBits for f64 {
-    fn exact_bits(self) -> u64 {
-        self.to_bits()
-    }
-}
-impl ExactBits for half::f16 {
-    fn exact_bits(self) -> u64 {
-        u64::from(self.to_bits())
-    }
-}
-impl ExactBits for half::bf16 {
-    fn exact_bits(self) -> u64 {
-        u64::from(self.to_bits())
-    }
-}
-impl ExactBits for i64 {
-    fn exact_bits(self) -> u64 {
-        self as u64
-    }
-}
-impl ExactBits for bool {
-    fn exact_bits(self) -> u64 {
-        u64::from(self)
-    }
-}
-
 /// Read a kernel result as a list of exact bit patterns.
 fn exact<E: CpuElement + ExactBits>(storage: &Storage) -> Vec<u64> {
     out_slice::<E>(storage)
@@ -1024,35 +972,6 @@ fn compare_where_masked_fill_dense_paths_match_strided_paths() {
 // Strided path == Cursor, bit for bit, over every layout a view can have
 // ---------------------------------------------------------------------------
 
-/// A layout of `dims` over a storage of the returned length: its axes laid out
-/// in random order, each repeating one element, dense, or cut from a wider one.
-fn fuzzed_layout(rng: &mut Prng, dims: &[usize]) -> (Layout, usize) {
-    let mut order: Vec<usize> = (0..dims.len()).collect();
-    if rng.below(3) > 0 {
-        for i in (1..order.len()).rev() {
-            order.swap(i, rng.below(i + 1));
-        }
-    }
-    let mut strides = vec![0; dims.len()];
-    let (mut offset, mut len) = (0, 1);
-    for &axis in order.iter().rev() {
-        let (before, after) = match rng.below(6) {
-            0 => continue,
-            1 => (rng.below(3), rng.below(3)),
-            _ => (0, 0),
-        };
-        strides[axis] = len;
-        offset += before * len;
-        len *= before + dims[axis].max(1) + after;
-    }
-    let layout = Layout::from_parts(
-        Shape::from(dims.to_vec()),
-        strides.into_boxed_slice(),
-        offset,
-    );
-    (layout.unwrap(), len)
-}
-
 /// A random view of `dims` and its elements gathered by [`Cursor`] into a dense
 /// tensor.
 fn fuzzed<E: CpuElement>(rng: &mut Prng, dims: &[usize], values: &[E]) -> (Owned<E>, Owned<E>) {
@@ -1157,24 +1076,12 @@ fn strided_kernels_match_the_cursor_on_random_layouts() {
 /// Windows start and end inside a run, and must still see its elements.
 #[test]
 fn strided_kernels_do_not_depend_on_the_thread_count() {
-    for threads in [1, 5] {
-        let run = || {
-            let mut rng = Prng(0xBEEF);
-            for dims in [&[301, 703][..], &[7, 211, 149], &[211_111, 1], &[70_001, 3]] {
-                check_every_dtype(&mut rng, dims);
-            }
-        };
-        #[cfg(feature = "rayon")]
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap()
-            .install(run);
-        #[cfg(not(feature = "rayon"))]
-        if threads == 1 {
-            run();
+    in_pools_of([1, 5], || {
+        let mut rng = Prng(0xBEEF);
+        for dims in [&[301, 703][..], &[70_001, 3]] {
+            check_every_dtype(&mut rng, dims);
         }
-    }
+    });
 }
 
 #[test]

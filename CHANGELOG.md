@@ -117,6 +117,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   weights, whose gradients arrive transposed. Moments are updated in place, so a
   step's peak memory no longer includes a second copy of the largest
   parameter's. Results are unchanged.
+- `sum`, `mean`, `max`, `min` and `prod` over an axis other than the last are
+  3-10x faster on the CPU, and reductions over an axis use the `rayon` pool.
+  Results are unchanged, whatever the thread count.
 - `DecoderTransformer::generate` runs the prompt in one pass instead of one
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy

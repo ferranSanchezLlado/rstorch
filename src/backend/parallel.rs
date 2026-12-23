@@ -8,8 +8,9 @@
 //! by one task in the same order, so enabling `rayon` does not change floating
 //! point reduction order for the kernels that use this module.
 //!
-//! Axis reductions, scatter-shaped backward kernels, and host copies stay on
-//! their dedicated loops because their writes are not independent output slots.
+//! Whole-tensor totals, scatter-shaped backward kernels, and host copies stay on
+//! their dedicated loops: splitting a total would change its rounding, and the
+//! others do not write independent output slots.
 
 /// Minimum work assigned to one task.
 #[cfg(any(feature = "rayon", test))]
