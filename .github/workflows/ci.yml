@@ -143,6 +143,10 @@ jobs:
       __EGL_VENDOR_LIBRARY_FILENAMES: /dev/null
       # Lavapipe's F32 workgroup reductions are unreliable; select the
       # one-invocation-per-row kernels while retaining parallel rows.
+      # F32 `reduce` and the F16 row kernels have no such version. The
+      # conformance suite also runs them with threads held up at every barrier;
+      # if lavapipe cannot do that, `RSTORCH_SKIP_STALLED_ROW_TESTS: "1"` skips
+      # that one test and leaves the rest of the suite on.
       RSTORCH_WGPU_SERIAL_ROWS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

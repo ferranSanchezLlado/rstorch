@@ -16,6 +16,10 @@
 //! RSTORCH_CONFORMANCE_SEEDS=4711..4712 cargo test --lib generated_cases
 //! ```
 //!
+//! `RSTORCH_SKIP_STALLED_ROW_TESTS=1` skips the tests that stall threads inside
+//! the row kernels, and nothing else. It is for adapters whose own workgroup
+//! reductions cannot be trusted, such as software ones.
+//!
 //! The kernel-coverage gate only applies to the fixed range. The module docs of
 //! [`conformance`](super) say how to add an op.
 
@@ -266,6 +270,16 @@ fn minimize(seed: u64, failure: impl Fn(&Case) -> Option<String>) -> String {
         }
     }
     format!("{}\n    {why}", smallest.name)
+}
+
+/// Whether to run the tests that hold threads up; see the module docs.
+#[allow(dead_code)] // A build may have neither backend.
+pub(crate) fn stalled_rows_enabled() -> bool {
+    let enabled = std::env::var_os("RSTORCH_SKIP_STALLED_ROW_TESTS").is_none();
+    if !enabled {
+        eprintln!("skipping: RSTORCH_SKIP_STALLED_ROW_TESTS is set");
+    }
+    enabled
 }
 
 /// Run the kernels that share scratch memory between the threads of a group on

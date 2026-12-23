@@ -342,14 +342,27 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
 #[test]
 fn row_kernels_match_cpu_however_they_are_scheduled() {
     const BARRIER: &str = "workgroupBarrier();";
-    if !adapter_available() {
+    if !generated::stalled_rows_enabled() || !adapter_available() {
         return;
     }
     let context = context(0).unwrap();
-    let mut modules = vec![(SOURCE, ["reduce", "softmax", "layer_norm"])];
+    // Each kernel, and how many barriers it has.
+    let mut modules = vec![(SOURCE, [("reduce", 2), ("softmax", 5), ("layer_norm", 5)])];
     if context.f16_shaders.is_some() {
-        let kernels = ["f16_reduce", "f16_softmax", "f16_layer_norm"];
+        let kernels = [("f16_reduce", 2), ("f16_softmax", 5), ("f16_layer_norm", 5)];
         modules.push((F16_SOURCE, kernels));
+    }
+    for (source, kernels) in &modules {
+        for (kernel, barriers) in kernels {
+            let (_, body) = source.split_once(&format!("fn {kernel}(")).unwrap();
+            let body = body.split("@compute").next().unwrap();
+            assert_eq!(
+                body.matches(BARRIER).count(),
+                *barriers,
+                "a barrier of {kernel} was added, removed, or spelled differently, and would \
+                 not be stalled"
+            );
+        }
     }
     for stalled in ["id < 32u", "id >= 32u"] {
         // `status[3]` is unused, and the write to it keeps the loop alive.
@@ -362,7 +375,7 @@ fn row_kernels_match_cpu_however_they_are_scheduled() {
             let source = source.replace(BARRIER, &format!("{BARRIER} stall(local.x);"));
             let source = [&source, MATH_SOURCE, &stall].concat();
             let module = shader_module(&context.device, "stalling kernels", &source);
-            for &kernel in kernels {
+            for &(kernel, _) in kernels {
                 let descriptor = ::wgpu::ComputePipelineDescriptor {
                     label: Some(kernel),
                     layout: Some(&context.pipeline_layout),
@@ -377,7 +390,7 @@ fn row_kernels_match_cpu_however_they_are_scheduled() {
         }
         let failures = generated::run_wide_rows(Device::Wgpu(0), 8, 3);
         // The next use compiles the real ones again.
-        for kernel in modules.iter().flat_map(|(_, kernels)| kernels) {
+        for (kernel, _) in modules.iter().flat_map(|(_, kernels)| kernels) {
             lock_cache(&context.pipelines).remove(kernel);
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));

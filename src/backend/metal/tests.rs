@@ -186,9 +186,19 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
 fn row_kernels_match_cpu_however_they_are_scheduled() {
     const BARRIER: &str = "threadgroup_barrier(mem_flags::mem_threadgroup);";
     const ROW_KERNELS: &str = "#define PARALLEL_WIDTH 256";
+    // Two in each of the shared sum, max and min, and one in `layer_norm`.
+    const BARRIERS: usize = 7;
+    if !generated::stalled_rows_enabled() {
+        return;
+    }
     let Some(_lane) = hardware_lane() else { return };
     let context = super::context(0).unwrap();
     let (before, row_kernels) = super::SOURCE.split_once(ROW_KERNELS).unwrap();
+    assert_eq!(
+        row_kernels.matches(BARRIER).count(),
+        BARRIERS,
+        "a barrier was added, removed, or spelled differently, and would not be stalled"
+    );
     let row_kernels = row_kernels.replace(BARRIER, &format!("{BARRIER}stall(tid);"));
     let keys = || {
         let bases = [
