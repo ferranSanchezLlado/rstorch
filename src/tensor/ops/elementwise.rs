@@ -20,19 +20,23 @@
 //!
 //! - Broadcasting is undone in the backward pass by `Tensor::sum_to`, which
 //!   is exactly the transpose of `Layout::broadcast_to`.
+//! - A contribution whose input is untraced is skipped, and an operand only
+//!   that contribution reads is not captured
+//!   (`BackwardCtx::needs`/`BackwardCtx::grad`).
 //! - Output-dependent formulas (`exp`, `sqrt`, `tanh`, `sigmoid`, `recip`,
-//!   `div`, `gelu`) capture the op's output in **detached** form, built
-//!   before the traced output is assembled (the detached-output capture
-//!   rule) — capturing the traced output would create an `Arc` cycle through
-//!   the closure.
+//!   `div`, `gelu`) capture the op's output in **detached** form: the handle
+//!   that exists before `record` assembles the traced one (the
+//!   detached-output capture rule) — capturing the traced output would create
+//!   an `Arc` cycle through the closure.
 //! - Comparisons produce [`Bool`](crate::DType::Bool) and are therefore not
 //!   differentiable: they do not go through the record seam at all. For the
 //!   same reason the [`Bool`](crate::DType::Bool) operand of `masked_fill`
 //!   and `where_cond` is not listed as a graph input.
 
 use super::{require_dtype, same_device, same_dtype};
-use crate::autograd;
+use crate::autograd::{self, BackwardCtx};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View, dispatch};
+use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
@@ -74,6 +78,21 @@ fn binary_forward(op: &'static str, kind: BinaryOp, lhs: &Tensor, rhs: &Tensor) 
     Ok(Tensor::from_parts(storage, Layout::contiguous(out_shape)?))
 }
 
+/// Reject an arithmetic scalar that means nothing to an integer `dtype`: NaN,
+/// an infinity, or a magnitude past its range. Narrowing would turn those into
+/// `0` or the nearest limit and carry on. A fraction is fine, and is truncated.
+fn require_narrowable(op: &'static str, dtype: DType, scalar: f64) -> Result<()> {
+    // `i64::MAX as f64` rounds up to 2^63, hence the half-open range.
+    let range = i64::MIN as f64..i64::MAX as f64;
+    if dtype == DType::I64 && !range.contains(&scalar) {
+        return Err(Error::InvalidArg {
+            op,
+            msg: format!("scalar {scalar} is outside the range of i64"),
+        });
+    }
+    Ok(())
+}
+
 /// The untraced forward of a scalar binary op (`x <op> scalar`). The scalar
 /// broadcasts trivially, so the output keeps `x`'s shape.
 ///
@@ -87,6 +106,10 @@ fn binary_scalar_forward(
     x: &Tensor,
     scalar: f64,
 ) -> Result<Tensor> {
+    // `clamp` chooses its own bounds, and wants the saturation.
+    if !matches!(kind, BinaryOp::Maximum | BinaryOp::Minimum) {
+        require_narrowable(op, x.dtype(), scalar)?;
+    }
     let storage = if crate::lazy::enabled() {
         crate::lazy::scalar(
             op,
@@ -125,6 +148,8 @@ fn unary_name(kind: UnaryOp) -> &'static str {
         UnaryOp::Ceil => "ceil",
         UnaryOp::Round => "round",
         UnaryOp::Erf => "erf",
+        UnaryOp::Softplus => "softplus",
+        UnaryOp::Expm1 => "expm1",
     }
 }
 
@@ -188,9 +213,10 @@ fn extremum_side(g: &Tensor, win: &Tensor, tie: &Tensor, dims: &[usize]) -> Resu
 
 /// The whole `maximum`/`minimum` backward, over the detached operands.
 ///
-/// Both operands always receive a gradient — zero where they lose, half where
-/// they tie — so neither slot is ever a legitimate `None`.
+/// A traced operand always receives a gradient — zero where it loses, half
+/// where the two tie — so only an unneeded slot is ever `None`.
 fn extremum_backward(
+    ctx: &BackwardCtx<'_>,
     g: &Tensor,
     a: &Tensor,
     b: &Tensor,
@@ -202,15 +228,79 @@ fn extremum_backward(
         let tie = a.eq(b)?;
         extremum_side(g, &wins?, &tie, dims)
     };
-    let (a_wins, b_wins) = if is_max {
-        (a.gt(b), b.gt(a))
-    } else {
-        (a.lt(b), b.lt(a))
-    };
     Ok(vec![
-        Some(side(a_wins, a_dims)?),
-        Some(side(b_wins, b_dims)?),
+        ctx.grad(0, || side(if is_max { a.gt(b) } else { a.lt(b) }, a_dims))?,
+        ctx.grad(1, || side(if is_max { b.gt(a) } else { b.lt(a) }, b_dims))?,
     ])
+}
+
+/// Untraced `ln(1 + x)` for `x` in `[0, 1]`, accurate for a tiny `x`: how the
+/// devices without a [`UnaryOp::Softplus`] kernel get theirs.
+///
+/// The rounding of `1 + x` is divided back out: `kept` is the part of `x` that
+/// survived it, and `ln(1 + kept) / kept` barely depends on `kept`. Where
+/// nothing survived the answer is `x`.
+fn ln_1p(x: &Tensor) -> Result<Tensor> {
+    let sum = x.detach().add_scalar(1.0)?;
+    let kept = sum.sub_scalar(1.0)?;
+    let corrected = sum.ln()?.mul(&x.div(&kept)?)?;
+    kept.eq(&kept.zeros_like()?)?.where_cond(x, &corrected)
+}
+
+/// Untraced `exp(x) - 1` for `x <= 0`, accurate for a tiny `x`, for the devices
+/// without a [`UnaryOp::Expm1`] kernel: the mirror of [`ln_1p`]'s correction.
+/// Below `-1` nothing cancels, and the plain difference also covers an
+/// exponential that underflowed to zero.
+fn exp_m1(x: &Tensor) -> Result<Tensor> {
+    let exp = x.detach().exp()?;
+    let plain = exp.sub_scalar(1.0)?;
+    let corrected = plain.mul(&x.div(&exp.ln()?)?)?;
+    let near = plain.eq(&plain.zeros_like()?)?.where_cond(x, &corrected)?;
+    x.lt(&x.full_like(-1.0)?)?.where_cond(&plain, &near)
+}
+
+/// The untraced running total along `axis`, from the end when `reverse`.
+fn scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
+    match dispatch::backend(x.device()).cumsum(x.ready_view()?, axis, reverse) {
+        Ok(storage) => Ok(Tensor::from_parts(
+            storage,
+            Layout::contiguous(x.shape().clone())?,
+        )),
+        Err(Error::Unsupported { dtype, .. })
+            if x.device() != Device::Cpu && dtype != DType::Bool =>
+        {
+            scan_by_doubling(x, axis, reverse).map_err(|e| e.with_op("cumsum"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// [`scan`] composed for a backend without a scan kernel: add the tensor to
+/// itself shifted by 1, 2, 4, … positions, after which every element holds the
+/// total of everything before it. That is `log₂ n` passes over `n` elements
+/// where a triangular `matmul` needs `n²` memory, and since nothing is ever
+/// multiplied by zero, an infinity cannot leak NaN into the totals before it.
+///
+/// The passes run in the accumulation dtype. Their partial sums are not totals
+/// anyone asked for, and one of them can overflow `F16` where no total does.
+fn scan_by_doubling(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
+    let n = x.dims()[axis];
+    let ax = axis as isize;
+    let mut out = x.detach().to_dtype(x.dtype().accumulation_dtype())?;
+    let mut shift = 1;
+    while shift < n {
+        let front = out.narrow(ax, 0, n - shift)?;
+        let back = out.narrow(ax, shift, n - shift)?;
+        let moved = front.add(&back)?;
+        // The elements with nothing left to add stay as they are.
+        out = if reverse {
+            Tensor::cat(&[&moved, &out.narrow(ax, n - shift, shift)?], ax)?
+        } else {
+            Tensor::cat(&[&out.narrow(ax, 0, shift)?, &moved], ax)?
+        };
+        shift *= 2;
+    }
+    out.to_dtype(x.dtype())
 }
 
 impl Tensor {
@@ -227,13 +317,15 @@ impl Tensor {
     /// [`Bool`](crate::DType::Bool)).
     pub fn add(&self, rhs: &Tensor) -> Result<Tensor> {
         let out = binary_forward("add", BinaryOp::Add, self, rhs)?;
-        let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
-        Ok(autograd::record(
-            "add",
-            out,
-            &[self, rhs],
-            Box::new(move |g| Ok(vec![Some(g.sum_to(&ld)?), Some(g.sum_to(&rd)?)])),
-        ))
+        Ok(autograd::record("add", out, &[self, rhs], |_| {
+            let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
+            move |ctx, g| {
+                Ok(vec![
+                    ctx.grad(0, || g.sum_to(&ld))?,
+                    ctx.grad(1, || g.sum_to(&rd))?,
+                ])
+            }
+        }))
     }
 
     /// Element-wise difference, broadcasting to the common shape.
@@ -242,13 +334,15 @@ impl Tensor {
     /// As [`add`](Tensor::add).
     pub fn sub(&self, rhs: &Tensor) -> Result<Tensor> {
         let out = binary_forward("sub", BinaryOp::Sub, self, rhs)?;
-        let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
-        Ok(autograd::record(
-            "sub",
-            out,
-            &[self, rhs],
-            Box::new(move |g| Ok(vec![Some(g.sum_to(&ld)?), Some(g.neg()?.sum_to(&rd)?)])),
-        ))
+        Ok(autograd::record("sub", out, &[self, rhs], |_| {
+            let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
+            move |ctx, g| {
+                Ok(vec![
+                    ctx.grad(0, || g.sum_to(&ld))?,
+                    ctx.grad(1, || g.neg()?.sum_to(&rd))?,
+                ])
+            }
+        }))
     }
 
     /// Element-wise product, broadcasting to the common shape.
@@ -257,19 +351,21 @@ impl Tensor {
     /// As [`add`](Tensor::add).
     pub fn mul(&self, rhs: &Tensor) -> Result<Tensor> {
         let out = binary_forward("mul", BinaryOp::Mul, self, rhs)?;
-        let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
-        let (a, b) = (self.detach(), rhs.detach());
-        Ok(autograd::record(
-            "mul",
-            out,
-            &[self, rhs],
-            Box::new(move |g| {
-                Ok(vec![
-                    Some(g.mul(&b)?.sum_to(&ld)?),
-                    Some(g.mul(&a)?.sum_to(&rd)?),
-                ])
-            }),
-        ))
+        Ok(autograd::record("mul", out, &[self, rhs], |ctx| {
+            let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
+            // Each side's gradient reads only the *other* operand.
+            let a = ctx.needs(1).then(|| self.detach());
+            let b = ctx.needs(0).then(|| rhs.detach());
+            move |_, g| {
+                let side = |other: &Option<Tensor>, dims: &[usize]| {
+                    other
+                        .as_ref()
+                        .map(|other| g.mul(other)?.sum_to(dims))
+                        .transpose()
+                };
+                Ok(vec![side(&b, &ld)?, side(&a, &rd)?])
+            }
+        }))
     }
 
     /// Element-wise quotient, broadcasting to the common shape.
@@ -281,35 +377,41 @@ impl Tensor {
     /// As [`add`](Tensor::add).
     pub fn div(&self, rhs: &Tensor) -> Result<Tensor> {
         let out = binary_forward("div", BinaryOp::Div, self, rhs)?;
-        let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
-        let b = rhs.detach();
         // d(a/b)/db = -a/b² = -(a/b)/b, so the detached output does the work.
-        let out_d = out.detach();
-        Ok(autograd::record(
-            "div",
-            out,
-            &[self, rhs],
-            Box::new(move |g| {
+        let out_d = out.clone();
+        Ok(autograd::record("div", out, &[self, rhs], |ctx| {
+            let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
+            let b = rhs.detach();
+            let quotient = ctx.needs(1).then_some(out_d);
+            move |ctx, g| {
                 Ok(vec![
-                    Some(g.div(&b)?.sum_to(&ld)?),
-                    Some(g.mul(&out_d)?.div(&b)?.neg()?.sum_to(&rd)?),
+                    ctx.grad(0, || g.div(&b)?.sum_to(&ld))?,
+                    quotient
+                        .as_ref()
+                        .map(|q| g.mul(q)?.div(&b)?.neg()?.sum_to(&rd))
+                        .transpose()?,
                 ])
-            }),
-        ))
+            }
+        }))
     }
 
     /// Add a scalar to every element (narrowed to this tensor's dtype).
     ///
+    /// On an [`I64`](crate::DType::I64) tensor the scalar is truncated toward
+    /// zero first, here and in the other scalar arithmetic. That makes
+    /// `mul_scalar(0.5)` a multiplication by zero: cast with
+    /// [`to_dtype`](Tensor::to_dtype) for fractional arithmetic.
+    ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a dtype without arithmetic.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a dtype without arithmetic, and
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) if this tensor is
+    /// [`I64`](crate::DType::I64) and `scalar` is NaN, infinite, or outside the
+    /// range of `i64`.
     pub fn add_scalar(&self, scalar: f64) -> Result<Tensor> {
         let out = binary_scalar_forward("add_scalar", BinaryOp::Add, self, scalar)?;
-        Ok(autograd::record(
-            "add_scalar",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.clone())])),
-        ))
+        Ok(autograd::record("add_scalar", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.clone())])
+        }))
     }
 
     /// Subtract a scalar from every element (`self - scalar`).
@@ -318,26 +420,21 @@ impl Tensor {
     /// As [`add_scalar`](Tensor::add_scalar).
     pub fn sub_scalar(&self, scalar: f64) -> Result<Tensor> {
         let out = binary_scalar_forward("sub_scalar", BinaryOp::Sub, self, scalar)?;
-        Ok(autograd::record(
-            "sub_scalar",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.clone())])),
-        ))
+        Ok(autograd::record("sub_scalar", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.clone())])
+        }))
     }
 
-    /// Scale every element by a scalar.
+    /// Scale every element by a scalar. On an [`I64`](crate::DType::I64) tensor
+    /// the scalar is truncated first, so `mul_scalar(0.5)` gives zeros.
     ///
     /// # Errors
     /// As [`add_scalar`](Tensor::add_scalar).
     pub fn mul_scalar(&self, scalar: f64) -> Result<Tensor> {
         let out = binary_scalar_forward("mul_scalar", BinaryOp::Mul, self, scalar)?;
-        Ok(autograd::record(
-            "mul_scalar",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.mul_scalar(scalar)?)])),
-        ))
+        Ok(autograd::record("mul_scalar", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.mul_scalar(scalar)?)])
+        }))
     }
 
     /// Divide every element by a scalar (`self / scalar`).
@@ -346,12 +443,9 @@ impl Tensor {
     /// As [`add_scalar`](Tensor::add_scalar).
     pub fn div_scalar(&self, scalar: f64) -> Result<Tensor> {
         let out = binary_scalar_forward("div_scalar", BinaryOp::Div, self, scalar)?;
-        Ok(autograd::record(
-            "div_scalar",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.div_scalar(scalar)?)])),
-        ))
+        Ok(autograd::record("div_scalar", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.div_scalar(scalar)?)])
+        }))
     }
 
     /// Element-wise maximum, broadcasting to the common shape.
@@ -363,14 +457,11 @@ impl Tensor {
     /// As [`add`](Tensor::add).
     pub fn maximum(&self, rhs: &Tensor) -> Result<Tensor> {
         let out = binary_forward("maximum", BinaryOp::Maximum, self, rhs)?;
-        let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
-        let (a, b) = (self.detach(), rhs.detach());
-        Ok(autograd::record(
-            "maximum",
-            out,
-            &[self, rhs],
-            Box::new(move |g| extremum_backward(g, &a, &b, &ld, &rd, true)),
-        ))
+        Ok(autograd::record("maximum", out, &[self, rhs], |_| {
+            let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
+            let (a, b) = (self.detach(), rhs.detach());
+            move |ctx, g| extremum_backward(ctx, g, &a, &b, &ld, &rd, true)
+        }))
     }
 
     /// Element-wise minimum, broadcasting to the common shape.
@@ -382,14 +473,11 @@ impl Tensor {
     /// As [`add`](Tensor::add).
     pub fn minimum(&self, rhs: &Tensor) -> Result<Tensor> {
         let out = binary_forward("minimum", BinaryOp::Minimum, self, rhs)?;
-        let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
-        let (a, b) = (self.detach(), rhs.detach());
-        Ok(autograd::record(
-            "minimum",
-            out,
-            &[self, rhs],
-            Box::new(move |g| extremum_backward(g, &a, &b, &ld, &rd, false)),
-        ))
+        Ok(autograd::record("minimum", out, &[self, rhs], |_| {
+            let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
+            let (a, b) = (self.detach(), rhs.detach());
+            move |ctx, g| extremum_backward(ctx, g, &a, &b, &ld, &rd, false)
+        }))
     }
 
     // ---- unary math ------------------------------------------------------
@@ -403,16 +491,13 @@ impl Tensor {
     /// (`relu` is float-only).
     pub fn relu(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Relu, self)?;
-        let x = self.detach();
-        Ok(autograd::record(
-            "relu",
-            out,
-            &[self],
-            Box::new(move |g| {
+        Ok(autograd::record("relu", out, &[self], |_| {
+            let x = self.detach();
+            move |_, g| {
                 let zero = x.zeros_like()?;
                 Ok(vec![Some(x.gt(&zero)?.where_cond(g, &zero)?)])
-            }),
-        ))
+            }
+        }))
     }
 
     /// **Exact** Gaussian error linear unit, `0.5·x·(1 + erf(x/√2))` — not the
@@ -422,13 +507,10 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn gelu(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Gelu, self)?;
-        let x = self.detach();
-        let out_d = out.detach();
-        Ok(autograd::record(
-            "gelu",
-            out,
-            &[self],
-            Box::new(move |g| {
+        let out_d = out.clone();
+        Ok(autograd::record("gelu", out, &[self], |_| {
+            let x = self.detach();
+            move |_, g| {
                 // d/dx [x·Φ(x)] = Φ(x) + x·φ(x). The forward already computed
                 // x·Φ(x), so Φ(x) is a division — with the removable
                 // singularity at x == 0 (where Φ(0) = 1/2) filled in
@@ -443,8 +525,8 @@ impl Tensor {
                     .exp()?
                     .mul_scalar(INV_SQRT_2PI)?;
                 Ok(vec![Some(cdf.add(&x.mul(&pdf)?)?.mul(g)?)])
-            }),
-        ))
+            }
+        }))
     }
 
     /// Element-wise `exp(x)`.
@@ -453,13 +535,10 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn exp(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Exp, self)?;
-        let out_d = out.detach();
-        Ok(autograd::record(
-            "exp",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.mul(&out_d)?)])),
-        ))
+        let out_d = out.clone();
+        Ok(autograd::record("exp", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.mul(&out_d)?)])
+        }))
     }
 
     /// Element-wise natural logarithm.
@@ -468,16 +547,13 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn ln(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Ln, self)?;
-        let x = self.detach();
-        Ok(autograd::record(
-            "ln",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.div(&x)?)])),
-        ))
+        Ok(autograd::record("ln", out, &[self], |_| {
+            let x = self.detach();
+            move |_, g| Ok(vec![Some(g.div(&x)?)])
+        }))
     }
 
-    /// Element-wise square root.
+    /// Element-wise square root. Its gradient at zero is infinite.
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
@@ -489,7 +565,7 @@ impl Tensor {
             out,
             &[self],
             // d√x/dx = 1/(2√x), and √x is the output.
-            Box::new(move |g| Ok(vec![Some(g.div(&out_d)?.mul_scalar(0.5)?)])),
+            |_| move |_, g| Ok(vec![Some(g.div(&out_d)?.mul_scalar(0.5)?)]),
         ))
     }
 
@@ -499,17 +575,19 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn tanh(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Tanh, self)?;
-        let out_d = out.detach();
+        let out_d = out.clone();
         Ok(autograd::record(
             "tanh",
             out,
             &[self],
             // 1 - tanh(x)²
-            Box::new(move |g| {
-                Ok(vec![Some(
-                    out_d.mul(&out_d)?.neg()?.add_scalar(1.0)?.mul(g)?,
-                )])
-            }),
+            |_| {
+                move |_, g| {
+                    Ok(vec![Some(
+                        out_d.mul(&out_d)?.neg()?.add_scalar(1.0)?.mul(g)?,
+                    )])
+                }
+            },
         ))
     }
 
@@ -519,17 +597,19 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn sigmoid(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Sigmoid, self)?;
-        let out_d = out.detach();
+        let out_d = out.clone();
         Ok(autograd::record(
             "sigmoid",
             out,
             &[self],
             // σ(x)·(1 - σ(x))
-            Box::new(move |g| {
-                Ok(vec![Some(
-                    out_d.neg()?.add_scalar(1.0)?.mul(&out_d)?.mul(g)?,
-                )])
-            }),
+            |_| {
+                move |_, g| {
+                    Ok(vec![Some(
+                        out_d.neg()?.add_scalar(1.0)?.mul(&out_d)?.mul(g)?,
+                    )])
+                }
+            },
         ))
     }
 
@@ -540,12 +620,9 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on [`Bool`](crate::DType::Bool).
     pub fn neg(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Neg, self)?;
-        Ok(autograd::record(
-            "neg",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.neg()?)])),
-        ))
+        Ok(autograd::record("neg", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.neg()?)])
+        }))
     }
 
     /// Element-wise absolute value. Defined for floats and
@@ -557,19 +634,16 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on [`Bool`](crate::DType::Bool).
     pub fn abs(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Abs, self)?;
-        let x = self.detach();
-        Ok(autograd::record(
-            "abs",
-            out,
-            &[self],
-            Box::new(move |g| {
+        Ok(autograd::record("abs", out, &[self], |_| {
+            let x = self.detach();
+            move |_, g| {
                 // sign(x)·g, with sign(0) = 0.
                 let zero = x.zeros_like()?;
                 let pos = x.gt(&zero)?.where_cond(g, &zero)?;
                 let neg = x.lt(&zero)?.where_cond(g, &zero)?;
                 Ok(vec![Some(pos.sub(&neg)?)])
-            }),
-        ))
+            }
+        }))
     }
 
     /// `-1`/`0`/`+1` by the sign of each element, NaN preserved.
@@ -580,12 +654,9 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn sign(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Sign, self)?;
-        Ok(autograd::record(
-            "sign",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.zeros_like()?)])),
-        ))
+        Ok(autograd::record("sign", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.zeros_like()?)])
+        }))
     }
 
     /// Element-wise reciprocal `1/x`. IEEE: `1/±0` is an infinity, not an
@@ -595,13 +666,13 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn recip(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Recip, self)?;
-        let out_d = out.detach();
+        let out_d = out.clone();
         Ok(autograd::record(
             "recip",
             out,
             &[self],
             // d(1/x)/dx = -1/x² = -(1/x)².
-            Box::new(move |g| Ok(vec![Some(out_d.mul(&out_d)?.neg()?.mul(g)?)])),
+            |_| move |_, g| Ok(vec![Some(out_d.mul(&out_d)?.neg()?.mul(g)?)]),
         ))
     }
 
@@ -611,12 +682,9 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn floor(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Floor, self)?;
-        Ok(autograd::record(
-            "floor",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.zeros_like()?)])),
-        ))
+        Ok(autograd::record("floor", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.zeros_like()?)])
+        }))
     }
 
     /// Round toward `+∞`. The subgradient is `0` everywhere.
@@ -625,12 +693,9 @@ impl Tensor {
     /// As [`floor`](Tensor::floor).
     pub fn ceil(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Ceil, self)?;
-        Ok(autograd::record(
-            "ceil",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.zeros_like()?)])),
-        ))
+        Ok(autograd::record("ceil", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.zeros_like()?)])
+        }))
     }
 
     /// Round to the nearest integer, **ties to even** (`PyTorch`'s `round`),
@@ -641,12 +706,9 @@ impl Tensor {
     /// As [`floor`](Tensor::floor).
     pub fn round(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Round, self)?;
-        Ok(autograd::record(
-            "round",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.zeros_like()?)])),
-        ))
+        Ok(autograd::record("round", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.zeros_like()?)])
+        }))
     }
 
     /// The Gaussian error function `erf(x)` — the primitive
@@ -656,22 +718,24 @@ impl Tensor {
     /// As [`floor`](Tensor::floor).
     pub fn erf(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Erf, self)?;
-        let x = self.detach();
         Ok(autograd::record(
             "erf",
             out,
             &[self],
             // d(erf(x))/dx = (2/√π)·exp(-x²).
-            Box::new(move |g| {
-                const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
-                Ok(vec![Some(
-                    x.mul(&x)?
-                        .neg()?
-                        .exp()?
-                        .mul_scalar(TWO_OVER_SQRT_PI)?
-                        .mul(g)?,
-                )])
-            }),
+            |_| {
+                let x = self.detach();
+                move |_, g| {
+                    const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
+                    Ok(vec![Some(
+                        x.mul(&x)?
+                            .neg()?
+                            .exp()?
+                            .mul_scalar(TWO_OVER_SQRT_PI)?
+                            .mul(g)?,
+                    )])
+                }
+            },
         ))
     }
 
@@ -700,22 +764,31 @@ impl Tensor {
             OP,
             out,
             &[self],
-            // d(xᵖ)/dx = p·xᵖ⁻¹.
-            Box::new(move |g| {
-                Ok(vec![Some(
-                    x.pow(exponent - 1.0)?.mul_scalar(exponent)?.mul(g)?,
-                )])
-            }),
+            // d(xᵖ)/dx = p·xᵖ⁻¹, except that x⁰ is constant: the formula's
+            // 0·x⁻¹ would be NaN at zero.
+            |_| {
+                move |_, g| {
+                    if exponent == 0.0 {
+                        return Ok(vec![Some(g.zeros_like()?)]);
+                    }
+                    Ok(vec![Some(
+                        x.pow(exponent - 1.0)?.mul_scalar(exponent)?.mul(g)?,
+                    )])
+                }
+            },
         ))
     }
 
-    /// Clamp every element into `[min, max]`.
+    /// Clamp every element into `[min, max]`. On an [`I64`](crate::DType::I64)
+    /// tensor that is the integers inside the interval: `clamp(2.5, 5.5)` keeps
+    /// 3, 4 and 5.
     ///
     /// # Errors
     /// [`Error::InvalidArg`](crate::Error::InvalidArg) if either bound is
     /// `NaN` or if `min > max` — the interval would be empty, and the
     /// unordered comparisons would quietly collapse the call to a `max`
-    /// or to an all-`NaN` tensor with a zero gradient.
+    /// or to an all-`NaN` tensor with a zero gradient. Also if this tensor is
+    /// [`I64`](crate::DType::I64) and no integer lies between the bounds.
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a dtype without
     /// arithmetic. An infinite bound is fine: `clamp(0.0, f64::INFINITY)` is
     /// the one-sided spelling.
@@ -738,21 +811,30 @@ impl Tensor {
                 msg: format!("clamp requires min <= max and neither NaN, got [{min}, {max}]"),
             });
         }
-        let lo = binary_scalar_forward(OP, BinaryOp::Maximum, self, min)?;
-        let out = binary_scalar_forward(OP, BinaryOp::Minimum, &lo, max)?;
-        let x = self.detach();
-        Ok(autograd::record(
-            OP,
-            out,
-            &[self],
-            Box::new(move |g| {
+        // Truncating a fractional bound could widen an integer interval, so
+        // each is rounded to the nearest integer inside it instead.
+        let (lo, hi) = match self.dtype() {
+            DType::I64 => (min.ceil(), max.floor()),
+            _ => (min, max),
+        };
+        if lo > hi {
+            return Err(Error::InvalidArg {
+                op: OP,
+                msg: format!("no integer lies in [{min}, {max}]"),
+            });
+        }
+        let raised = binary_scalar_forward(OP, BinaryOp::Maximum, self, lo)?;
+        let out = binary_scalar_forward(OP, BinaryOp::Minimum, &raised, hi)?;
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let x = self.detach();
+            move |_, g| {
                 let zero = g.zeros_like()?;
                 let ge_min = x.ge(&x.full_like(min)?)?;
                 let le_max = x.le(&x.full_like(max)?)?;
                 let inside = ge_min.where_cond(&le_max.where_cond(g, &zero)?, &zero)?;
                 Ok(vec![Some(inside)])
-            }),
-        ))
+            }
+        }))
     }
 
     // ---- composed activations ---------------------------------------------
@@ -797,15 +879,32 @@ impl Tensor {
     }
 
     /// Numerically stable softplus: `ln(1 + exp(x))`, computed as
-    /// `max(x, 0) + ln(1 + exp(-|x|))` so a large `x` never overflows `exp`.
+    /// `max(x, 0) + ln(1 + exp(-|x|))` so a large `x` never overflows `exp`,
+    /// and accurate in the negative tail, where it approaches `exp(x)`.
     ///
     /// # Errors
     /// As [`exp`](Tensor::exp).
+    ///
+    /// # Gradient
+    /// The logistic [`sigmoid`](Tensor::sigmoid).
     pub fn softplus(&self) -> Result<Tensor> {
-        let zero = self.zeros_like()?;
-        let linear_part = self.maximum(&zero)?;
-        let stable = self.abs()?.neg()?.exp()?.add_scalar(1.0)?.ln()?;
-        linear_part.add(&stable)
+        let x = self.detach();
+        let out = if x.device() == Device::Cpu {
+            unary_forward(UnaryOp::Softplus, &x)?
+        } else {
+            let tail = ln_1p(&x.abs()?.neg()?.exp()?)?;
+            x.maximum(&x.zeros_like()?)?.add(&tail)?
+        };
+        Ok(autograd::record("softplus", out, &[self], |_| {
+            move |_, g| {
+                // Wide, because the slope can underflow a narrow dtype where
+                // its product with `g` does not.
+                let wide = x.dtype().accumulation_dtype();
+                let slope = x.to_dtype(wide)?.sigmoid()?;
+                let dx = slope.mul(&g.to_dtype(wide)?)?;
+                Ok(vec![Some(dx.to_dtype(g.dtype())?)])
+            }
+        }))
     }
 
     /// Exponential linear unit: `x` where `x > 0`, `alpha * (exp(x) - 1)`
@@ -818,15 +917,9 @@ impl Tensor {
     /// # Gradient
     /// `1` above zero, `alpha · exp(x)` at or below it.
     ///
-    /// The exponential is evaluated on `min(x, 0)`, not on `x`. Both branches
-    /// of a [`where_cond`](Tensor::where_cond) stay in the graph, and the
-    /// discarded one is handed a zero cotangent — so an unbounded `exp(x)`
-    /// would saturate to infinity for `x` past the dtype's exponent range
-    /// (about `88` in `F32`) and produce `0 · inf = NaN`, poisoning the
-    /// accumulated gradient of a perfectly ordinary large activation. Masking
-    /// the input first keeps the exponent at or below zero, so it cannot
-    /// overflow, and leaves the selected branch's value and derivative
-    /// unchanged.
+    /// The exponential is evaluated on `min(x, 0)`, not on `x`: `exp(x)`
+    /// saturates to infinity past the dtype's exponent range (about `88` in
+    /// `F32`), and `0 · inf` would then poison the product with the cotangent.
     pub fn elu(&self, alpha: f64) -> Result<Tensor> {
         const OP: &str = "elu";
         if !alpha.is_finite() {
@@ -835,11 +928,25 @@ impl Tensor {
                 msg: format!("alpha must be finite, got {alpha}"),
             });
         }
-        let zero = self.zeros_like()?;
-        let positive = self.gt(&zero)?;
-        let bounded = positive.where_cond(&zero, self)?;
-        let negative_branch = bounded.exp()?.sub_scalar(1.0)?.mul_scalar(alpha)?;
-        positive.where_cond(self, &negative_branch)
+        let x = self.detach();
+        let zero = x.zeros_like()?;
+        let positive = x.gt(&zero)?;
+        let below = if x.device() == Device::Cpu {
+            unary_forward(UnaryOp::Expm1, &x).map_err(|e| e.with_op(OP))?
+        } else {
+            exp_m1(&positive.where_cond(&zero, &x)?)?
+        };
+        let out = positive.where_cond(&x, &below.mul_scalar(alpha)?)?;
+        Ok(autograd::record(OP, out, &[self], |_| {
+            move |_, g| {
+                // Wide for the same reason as `softplus`.
+                let wide = x.dtype().accumulation_dtype();
+                let bounded = positive.where_cond(&zero, &x)?.to_dtype(wide)?;
+                let slope = bounded.exp()?.mul_scalar(alpha)?;
+                let below = slope.mul(&g.to_dtype(wide)?)?.to_dtype(g.dtype())?;
+                Ok(vec![Some(positive.where_cond(g, &below)?)])
+            }
+        }))
     }
 
     // ---- cumulative sum -----------------------------------------------
@@ -847,16 +954,16 @@ impl Tensor {
     /// Inclusive prefix sum along `axis`: element `i` of each line holds the
     /// running total of elements `0..=i`.
     ///
-    /// Implemented as one [`matmul`](Tensor::matmul) against a lower
-    /// triangular ones matrix built with [`tril`](Tensor::tril)
-    /// (`out = x @ Lᵀ`), so the backward (a reverse cumulative sum) comes for
-    /// free from `matmul`'s own recorded gradient rather than a hand-written
-    /// scan.
+    /// Defined for floats and [`I64`](crate::DType::I64), whose totals wrap on
+    /// overflow. The gradient is the same scan run from the other end. The CPU
+    /// has a linear scan kernel; other devices compose it from `log₂ n` shifted
+    /// additions, so [`I64`](crate::DType::I64) works wherever its addition
+    /// does. A non-finite element affects only the totals from it onwards.
     ///
     /// # Errors
     /// [`Error::InvalidAxis`](crate::Error::InvalidAxis) if `axis` is out of
-    /// range, [`Error::Unsupported`](crate::Error::Unsupported) on a
-    /// non-float dtype.
+    /// range, [`Error::Unsupported`](crate::Error::Unsupported) on a dtype
+    /// without arithmetic on this device.
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};
@@ -867,34 +974,10 @@ impl Tensor {
     pub fn cumsum(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "cumsum";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        if !self.dtype().is_float() {
-            return Err(Error::Unsupported {
-                op: OP,
-                device: self.device(),
-                dtype: self.dtype(),
-            });
-        }
-        let n = self.dims()[ax];
-        if n == 0 {
-            return Ok(self.clone());
-        }
-        let rank = self.rank();
-        let last = rank - 1;
-        let moved = if ax == last {
-            self.clone()
-        } else {
-            self.transpose(ax as isize, last as isize)?
-        };
-        let outer = moved.num_elements() / n;
-        let flat = moved.reshape([outer, n])?;
-        let lower = Tensor::ones([n, n], self.dtype(), &self.device())?.tril(0)?;
-        let scanned = flat.matmul(&lower.transpose(0, 1)?)?;
-        let restored = scanned.reshape(moved.dims().to_vec())?;
-        if ax == last {
-            Ok(restored)
-        } else {
-            restored.transpose(ax as isize, last as isize)
-        }
+        let out = scan(self, ax, false)?;
+        Ok(autograd::record(OP, out, &[self], |_| {
+            move |_, g| Ok(vec![Some(scan(g, ax, true)?)])
+        }))
     }
 
     // ---- comparisons -----------------------------------------------------
@@ -969,10 +1052,18 @@ impl Tensor {
     /// [`Bool`](crate::DType::Bool),
     /// [`Error::DeviceMismatch`](crate::Error::DeviceMismatch) if it lives elsewhere, and
     /// [`Error::ShapeMismatch`](crate::Error::ShapeMismatch) if the shapes do not broadcast.
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) if this tensor is
+    /// [`I64`](crate::DType::I64) and `value` is NaN; an infinity saturates.
     pub fn masked_fill(&self, mask: &Tensor, value: f64) -> Result<Tensor> {
         const OP: &str = "masked_fill";
         require_dtype(OP, mask, DType::Bool)?;
         same_device(OP, self, mask)?;
+        if self.dtype() == DType::I64 && value.is_nan() {
+            return Err(Error::InvalidArg {
+                op: OP,
+                msg: "NaN has no i64 value to fill with".to_string(),
+            });
+        }
         let out_shape = self.shape().broadcast_with(mask.shape(), OP)?;
         let xl = self.layout().broadcast_to(&out_shape)?;
         let ml = mask.layout().broadcast_to(&out_shape)?;
@@ -995,14 +1086,11 @@ impl Tensor {
             )?
         };
         let out = Tensor::from_parts(storage, Layout::contiguous(out_shape)?);
-        let dims = self.dims().to_vec();
-        let m = mask.detach();
-        Ok(autograd::record(
-            OP,
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.masked_fill(&m, 0.0)?.sum_to(&dims)?)])),
-        ))
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let dims = self.dims().to_vec();
+            let m = mask.detach();
+            move |_, g| Ok(vec![Some(g.masked_fill(&m, 0.0)?.sum_to(&dims)?)])
+        }))
     }
 
     /// Select from `on_true` where `self` (a [`Bool`](crate::DType::Bool)
@@ -1052,13 +1140,10 @@ impl Tensor {
             )?
         };
         let out = Tensor::from_parts(storage, Layout::contiguous(out_shape)?);
-        let cond = self.detach();
-        let (td, fd) = (on_true.dims().to_vec(), on_false.dims().to_vec());
-        Ok(autograd::record(
-            OP,
-            out,
-            &[on_true, on_false],
-            Box::new(move |g| {
+        Ok(autograd::record(OP, out, &[on_true, on_false], |_| {
+            let cond = self.detach();
+            let (td, fd) = (on_true.dims().to_vec(), on_false.dims().to_vec());
+            move |ctx, g| {
                 let split = |take_true: bool, dims: &[usize]| -> Result<Tensor> {
                     let zero = g.zeros_like()?;
                     let picked = if take_true {
@@ -1068,9 +1153,12 @@ impl Tensor {
                     };
                     picked.sum_to(dims)
                 };
-                Ok(vec![Some(split(true, &td)?), Some(split(false, &fd)?)])
-            }),
-        ))
+                Ok(vec![
+                    ctx.grad(0, || split(true, &td))?,
+                    ctx.grad(1, || split(false, &fd))?,
+                ])
+            }
+        }))
     }
 }
 

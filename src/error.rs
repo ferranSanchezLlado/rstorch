@@ -189,6 +189,23 @@ pub enum Error {
         op: &'static str,
     },
 
+    /// A backward pass run with
+    /// [`BackwardOptions::with_anomaly_detection`](crate::BackwardOptions::with_anomaly_detection)
+    /// met a NaN or an infinity.
+    #[error("{op}: non-finite gradient at `{node}`: {msg}")]
+    #[non_exhaustive]
+    NonFiniteGrad {
+        /// The backward method that was called.
+        op: &'static str,
+        /// Where in the graph it was, by the name of the method that recorded
+        /// the operation (e.g. `"ln"`). `"Param::get"` and `"traced"` stand
+        /// for a parameter and for a traced input.
+        node: &'static str,
+        /// Which gradient it was: one the operation's backward rule computed,
+        /// or the sum of those that reached its output.
+        msg: String,
+    },
+
     /// The optimizer found no gradient for a non-frozen parameter.
     ///
     /// `op` is the public method that reported the missing gradient.
@@ -307,9 +324,9 @@ const _: () = {
 /// docs place in the *execution* half and straddling both respectively, but
 /// which a layer declining a dtype or rejecting an index argument raises just
 /// as directly — plus the three message-carrying wrappers.
-/// [`Error::NotTraced`], [`Error::MissingGrad`] and [`Error::Backend`] have no
-/// constructor on purpose: they report on the autograd engine and on backend
-/// internals, which only this crate owns. [`Error::Io`] is built with
+/// [`Error::NotTraced`], [`Error::NonFiniteGrad`], [`Error::MissingGrad`] and
+/// [`Error::Backend`] have no constructor on purpose: they report on the
+/// autograd engine and on backend internals, which only this crate owns. [`Error::Io`] is built with
 /// `From<std::io::Error>`.
 impl Error {
     /// Two shapes were incompatible for `op`.
@@ -453,6 +470,7 @@ impl Error {
             | Error::IndexOutOfBounds { op: slot, .. }
             | Error::Unsupported { op: slot, .. }
             | Error::NotTraced { op: slot }
+            | Error::NonFiniteGrad { op: slot, .. }
             | Error::MissingGrad { op: slot, .. }
             | Error::InvalidArg { op: slot, .. }
             | Error::Backend { op: slot, .. } => *slot = op,
@@ -556,6 +574,16 @@ mod tests {
             e.to_string(),
             "backward: tensor is not traced \
              (no autograd graph; did you forget Mode::TRAIN or Param::get?)"
+        );
+
+        let e = Error::NonFiniteGrad {
+            op: "backward_with",
+            node: "ln",
+            msg: "the gradient it computed for input 0".to_string(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "backward_with: non-finite gradient at `ln`: the gradient it computed for input 0"
         );
 
         let e = Error::MissingGrad {

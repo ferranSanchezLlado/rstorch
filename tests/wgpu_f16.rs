@@ -210,3 +210,32 @@ fn conv_backward_softmax_and_eval_layer_norm_match_cpu() {
         4e-2,
     );
 }
+
+/// Loud inputs whose squares overflow `F16`, a zero row for the singular
+/// gradient, and the scan composed for devices without a scan kernel.
+#[test]
+fn statistics_and_scans_match_the_cpu() -> Result<()> {
+    if !f16_available_or_loud() {
+        return Ok(());
+    }
+    let run = |device: &Device| -> Result<Vec<f16>> {
+        let x = [300.0, 300.0, -300.0, 400.0, 0.0, 0.0, 0.0, 0.0].map(f16::from_f32);
+        let x = Tensor::from_vec(x.to_vec(), [2, 4], device)?.traced()?;
+        let mut norm = RMSNorm::new([4], device)?;
+        norm.to_dtype(DType::F16)?;
+        let mut values = Vec::new();
+        for out in [
+            norm.forward(&x, Mode::TRAIN)?,
+            x.norm(1, 2.0)?,
+            x.std(1)?,
+            x.cumsum(1)?,
+        ] {
+            values.extend(out.to_vec::<f16>()?);
+            let grads = out.sum_all()?.backward()?;
+            values.extend(grads.wrt_input(&x)?.to_vec::<f16>()?);
+        }
+        Ok(values)
+    };
+    assert_close("statistics", &run(&Device::Cpu)?, &run(&WGPU)?, 2e-3);
+    Ok(())
+}

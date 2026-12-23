@@ -48,7 +48,7 @@
 //! only the float input is listed as a graph input.
 
 use super::{require_dtype, same_device, same_dtype};
-use crate::autograd::{self, BackwardFn};
+use crate::autograd;
 use crate::backend::dispatch;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
@@ -153,17 +153,12 @@ impl CrossEntropyBackward {
 }
 
 /// `2·(pred − target)/n · g`, the cotangent of `mse_loss`'s prediction (the
-/// target's is its negation). `scale` is `2/n`.
+/// target's is its negation). `scale` is `2/n`, and `diff` is in the
+/// accumulation dtype; the product is narrowed once, to `g`'s.
 fn mse_grad(diff: &Tensor, scale: f64, g: &Tensor) -> Result<Tensor> {
-    let dtype = diff.dtype();
-    let accumulation_dtype = dtype.accumulation_dtype();
-    if accumulation_dtype != dtype {
-        let diff = diff.to_dtype(accumulation_dtype)?;
-        let g = g.to_dtype(accumulation_dtype)?;
-        diff.mul_scalar(scale)?.mul(&g)?.to_dtype(dtype)
-    } else {
-        diff.mul_scalar(scale)?.mul(g)
-    }
+    diff.mul_scalar(scale)?
+        .mul(&g.to_dtype(diff.dtype())?)?
+        .to_dtype(g.dtype())
 }
 
 /// The shared body of the two `cross_entropy` spellings; `ignore_index` is
@@ -242,8 +237,9 @@ fn cross_entropy_impl(
         divisor,
         classes,
     };
-    let backward: BackwardFn = Box::new(move |g| Ok(vec![Some(bwd.grad(g)?)]));
-    Ok(autograd::record(op, out, &[logits], backward))
+    Ok(autograd::record(op, out, &[logits], |_| {
+        move |_, g| Ok(vec![Some(bwd.grad(g)?)])
+    }))
 }
 
 impl Tensor {
@@ -385,17 +381,21 @@ impl Tensor {
 
         // Detached forward (see the module docs): one fused node, not a
         // sub/mul/sum graph.
-        let diff = self.detach().sub(&target.detach())?;
-        let out = diff.mul(&diff)?.mean_all()?;
+        // Wide from the start: a residual can need more range, or more bits,
+        // than either operand, and its square more still.
+        let wide = |x: &Tensor| x.detach().to_dtype(x.dtype().accumulation_dtype());
+        let diff = wide(self)?.sub(&wide(target)?)?;
+        let out = diff.mul(&diff)?.mean_all()?.to_dtype(self.dtype())?;
 
         let scale = 2.0 / n as f64;
         // `d(pred)` and `d(target)` are exact negatives of one another.
-        let backward: BackwardFn = Box::new(move |g| {
-            let d = mse_grad(&diff, scale, g)?;
-            let neg = d.neg()?;
-            Ok(vec![Some(d), Some(neg)])
-        });
-        Ok(autograd::record(OP, out, &[self, target], backward))
+        Ok(autograd::record(OP, out, &[self, target], |_| {
+            move |ctx, g| {
+                let d = mse_grad(&diff, scale, g)?;
+                let neg = ctx.grad(1, || d.neg())?;
+                Ok(vec![ctx.needs(0).then_some(d), neg])
+            }
+        }))
     }
 }
 

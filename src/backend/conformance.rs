@@ -523,6 +523,8 @@ fn has_no_accelerator_kernel(call: &Call) -> bool {
                     | UnaryOp::Ceil
                     | UnaryOp::Round
                     | UnaryOp::Erf
+                    | UnaryOp::Softplus
+                    | UnaryOp::Expm1
             )
             | Call::Reduce(ReduceOp::Prod, _)
             | Call::ArgSort { .. }
@@ -550,13 +552,12 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     // from the doc comment above, with its own justifying comment; flattening
     // into one mega or-pattern (as clippy suggests) would erase that mapping.
     #[allow(clippy::unnested_or_patterns)]
-    let outside_common_contract =
-        matches!(
-            (&case.call, input_dtype),
-            // `UnaryOp`'s doc comment: the transcendental unaries are float-only,
-            // and so are the rounding and reciprocal ones — `Neg`/`Abs` are the
-            // whole of the integer unary surface.
-            (
+    let outside_common_contract = matches!(
+        (&case.call, input_dtype),
+        // `UnaryOp`'s doc comment: the transcendental unaries are float-only,
+        // and so are the rounding and reciprocal ones — `Neg`/`Abs` are the
+        // whole of the integer unary surface.
+        (
             Call::Unary(
                 UnaryOp::Relu
                     | UnaryOp::Gelu
@@ -571,6 +572,8 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
                     | UnaryOp::Ceil
                     | UnaryOp::Round
                     | UnaryOp::Erf
+                    | UnaryOp::Softplus
+                    | UnaryOp::Expm1
             ),
             Some(DType::I64)
         )
@@ -596,11 +599,7 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
         // the optimizer steps decline an integer dtype instead of computing
         // something numerically meaningless.
             | (Call::Fused(..), Some(DType::I64 | DType::Bool))
-        // `BackendOps::cast`'s doc comment: the F64 conversion lanes are
-        // deferred, and declining is required to be loud rather than a silent
-        // reinterpretation.
-            | (Call::Cast(DType::F64), _)
-        ) || matches!((&case.call, input_dtype), (Call::Cast(_), Some(DType::F64)));
+    );
     if outside_common_contract {
         return true;
     }
@@ -646,7 +645,8 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
 }
 
 /// WGPU's capability declaration. It answers for the ops in
-/// [`has_no_accelerator_kernel`] too: the sort is the only one it lacks.
+/// [`has_no_accelerator_kernel`] too: it lacks only the sort and the two unaries
+/// the op layer composes.
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 fn wgpu_supports(device: Device, case: &Case) -> bool {
     let input_dtype = case.operands.first().map(|operand| operand.host.dtype());
@@ -654,7 +654,7 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
     let float_supported = |dtype| dtype == DType::F32 || (dtype == DType::F16 && f16);
     let stored = |dtype| float_supported(dtype) || matches!(dtype, DType::I64 | DType::Bool);
     match (&case.call, input_dtype) {
-        (Call::ArgSort { .. }, _) => false,
+        (Call::ArgSort { .. } | Call::Unary(UnaryOp::Softplus | UnaryOp::Expm1), _) => false,
         (Call::Full { dtype, .. }, _) => stored(*dtype),
         (
             Call::CopyStrided
@@ -1330,7 +1330,7 @@ const BINARY_OPS: [BinaryOp; 7] = [
     BinaryOp::Minimum,
     BinaryOp::Pow,
 ];
-const UNARY_OPS: [UnaryOp; 15] = [
+const UNARY_OPS: [UnaryOp; 17] = [
     UnaryOp::Relu,
     UnaryOp::Gelu,
     UnaryOp::Exp,
@@ -1346,6 +1346,8 @@ const UNARY_OPS: [UnaryOp; 15] = [
     UnaryOp::Ceil,
     UnaryOp::Round,
     UnaryOp::Erf,
+    UnaryOp::Softplus,
+    UnaryOp::Expm1,
 ];
 const CMP_OPS: [CmpOp; 6] = [
     CmpOp::Eq,
@@ -1418,7 +1420,7 @@ fn push_elementwise(cases: &mut Vec<Case>) {
         ));
     }
 
-    const UNARY: [UnaryOp; 15] = UNARY_OPS;
+    const UNARY: [UnaryOp; 17] = UNARY_OPS;
     for op in UNARY {
         // Strictly positive data keeps `ln`/`sqrt` in-domain; the signed
         // sample below covers the sign-sensitive unaries.
@@ -3181,8 +3183,6 @@ fn push_f64(cases: &mut Vec<Case>) {
         },
         vec![],
     ));
-    // Both F64 cast directions are the deferred lane: they must decline
-    // loudly, and the row is what proves the decline still happens.
     cases.push(Case::new(
         "cast.f32_to_f64".to_string(),
         Call::Cast(D),
@@ -3350,15 +3350,14 @@ mod tests {
         // - every accumulating or arithmetic entry point on `Bool`, which has
         //   no `NumAcc` and no arithmetic — `arg_sort` included, since it
         //   orders in `Acc`;
-        // - every fused variant on `I64`/`Bool`, which have no `FloatAcc`;
-        // - both `F64` cast lanes, which `BackendOps::cast` defers.
+        // - every fused variant on `I64`/`Bool`, which have no `FloatAcc`.
         let expected: Vec<String> = ["binary.Pow.i64", "binary_scalar.Pow.i64"]
             .iter()
             .map(|name| (*name).to_string())
             .chain(
                 [
                     "Relu", "Gelu", "Exp", "Ln", "Sqrt", "Tanh", "Sigmoid", "Sign", "Recip",
-                    "Floor", "Ceil", "Round", "Erf",
+                    "Floor", "Ceil", "Round", "Erf", "Softplus", "Expm1",
                 ]
                 .iter()
                 .map(|op| format!("unary.{op}.i64")),
@@ -3378,8 +3377,6 @@ mod tests {
                     "binary.Pow.i64.extremes",
                     "binary_scalar.Pow.i64.zero",
                     "binary_scalar.Pow.i64.minus_one",
-                    "cast.f32_to_f64",
-                    "cast.f64_to_f32",
                     "binary.Add.bool",
                     "binary_scalar.Add.bool",
                     "unary.Neg.bool",

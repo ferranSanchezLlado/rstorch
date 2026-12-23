@@ -465,6 +465,8 @@ fn softmax(
         stride /= 2u;
     }
     maximum = row_shared[0];
+    // Everyone must have read slot 0 before invocation 0 reuses it.
+    workgroupBarrier();
     let all_negative_infinity = is_inf(maximum) && maximum < 0.0;
     var total = 0.0;
     k = local.x;
@@ -531,6 +533,8 @@ fn layer_norm(
         stride /= 2u;
     }
     mean = row_shared[0] / f32(width);
+    // Everyone must have read slot 0 before invocation 0 reuses it.
+    workgroupBarrier();
     var variance = 0.0;
     k = local.x;
     loop {

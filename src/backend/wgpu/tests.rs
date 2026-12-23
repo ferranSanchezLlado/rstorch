@@ -1,6 +1,6 @@
 use super::*;
 
-fn adapter_available() -> bool {
+pub(crate) fn adapter_available() -> bool {
     if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
         eprintln!("skipping WGPU hardware test: RSTORCH_SKIP_WGPU_TESTS is set");
         return false;

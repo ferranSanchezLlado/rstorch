@@ -46,7 +46,7 @@
 //! recording axis, through `Param::get`. [`BatchNorm2d`] reads **both**: see
 //! its docs for the two-branch table.
 
-use crate::autograd::{self, BackwardFn};
+use crate::autograd;
 use crate::backend::{FusedOp, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -55,6 +55,7 @@ use crate::layout::Layout;
 use crate::nn::{Forward, Mode, Param};
 use crate::shape::Shape;
 use crate::tensor::Tensor;
+use crate::tensor::ops::same_dtype;
 
 // ---------------------------------------------------------------------------
 // Shared arithmetic
@@ -97,6 +98,21 @@ fn affine(xhat: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tenso
     }
 }
 
+/// `x` in the dtype its statistics are taken in: `F32` for `F16`/`BF16`, whose
+/// squares overflow (300² is past `F16`) and which round a small `eps` to zero.
+/// The layers compute in it throughout and narrow their output once.
+fn widen(x: &Tensor) -> Result<Tensor> {
+    x.to_dtype(x.dtype().accumulation_dtype())
+}
+
+/// [`widen`] a parameter or buffer that `x` is about to meet. The dtypes are
+/// compared first, because widening both would hide a mismatch and promote
+/// implicitly.
+fn widen_with(op: &'static str, x: &Tensor, state: &Tensor) -> Result<Tensor> {
+    same_dtype(op, x, state)?;
+    widen(state)
+}
+
 /// `sqrt(var + eps)`, the divisor shared by every layer here.
 fn scale_from_var(var: &Tensor, eps: f64) -> Result<Tensor> {
     var.add_scalar(eps)?.sqrt()
@@ -111,32 +127,30 @@ fn composed_layer_norm(
     bias: Option<&Tensor>,
     eps: f64,
 ) -> Result<Tensor> {
+    const OP: &str = "LayerNorm::forward";
     let axes = weight.rank();
-    let mu = mean_last(x, axes)?;
-    let centered = x.sub(&mu)?;
+    let weight = widen_with(OP, x, weight)?;
+    let bias = bias.map(|bias| widen_with(OP, x, bias)).transpose()?;
+    let wide = widen(x)?;
+    let centered = wide.sub(&mean_last(&wide, axes)?)?;
     let var = mean_last(&centered.mul(&centered)?, axes)?;
     let xhat = centered.div(&scale_from_var(&var, eps)?)?;
-    affine(&xhat, weight, bias)
+    affine(&xhat, &weight, bias.as_ref())?.to_dtype(x.dtype())
 }
 
-/// The detached values needed by the single-node fused `LayerNorm` backward.
-struct LayerNormBackward {
+/// The detached values needed for the input gradient of the single-node fused
+/// `LayerNorm`; the parameter gradients read at most `xhat`.
+struct LayerNormInputGrad {
     xhat: Tensor,
     inv_std: Tensor,
     weight: Tensor,
     stat_dims: Vec<usize>,
-    affine_dims: Vec<usize>,
     width: f64,
 }
 
-impl LayerNormBackward {
-    fn grad(&self, g: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+impl LayerNormInputGrad {
+    fn grad(&self, g: &Tensor, g_wide: &Tensor) -> Result<Tensor> {
         let state_dtype = self.xhat.dtype();
-        let g_wide = if g.dtype() == state_dtype {
-            g.clone()
-        } else {
-            g.to_dtype(state_dtype)?
-        };
         let weight_wide = if self.weight.dtype() == state_dtype {
             self.weight.clone()
         } else {
@@ -151,7 +165,7 @@ impl LayerNormBackward {
             ];
             dispatch::backend(inputs[0].device()).fused(FusedOp::LayerNorm, &inputs, &[])
         };
-        let dx = match fused {
+        Ok(match fused {
             Ok(mut outputs) if outputs.len() == 1 => {
                 Tensor::from_parts(outputs.remove(0), Layout::contiguous(g.shape().clone())?)
             }
@@ -181,20 +195,15 @@ impl LayerNormBackward {
                 }
             }
             Err(err) => return Err(err),
-        };
-        let dweight = g_wide
-            .mul(&self.xhat)?
-            .sum_to(&self.affine_dims)?
-            .to_dtype(g.dtype())?;
-        let dbias = g_wide.sum_to(&self.affine_dims)?.to_dtype(g.dtype())?;
-        Ok((dx, dweight, dbias))
+        })
     }
 }
 
 /// Last-axis `LayerNorm` through the optional fused backend contract.
 fn fused_layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
     const OP: &str = "LayerNorm::forward";
-    let save_stats = [x, weight, bias].iter().any(|input| input.node().is_some());
+    // The bias gradient is a plain sum of the cotangent.
+    let save_stats = [x, weight].iter().any(|input| input.node().is_some());
     let scalars = [eps, 1.0];
     let mut outputs = dispatch::backend(x.device()).fused(
         FusedOp::LayerNorm,
@@ -213,28 +222,42 @@ fn fused_layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Res
     }
     let out = Tensor::from_parts(outputs.remove(0), Layout::contiguous(x.shape().clone())?);
 
-    if !save_stats {
-        return Ok(out);
-    }
-
     let mut stat_dims = x.dims().to_vec();
     let width = stat_dims[stat_dims.len() - 1];
     *stat_dims.last_mut().expect("LayerNorm input has a suffix") = 1;
-    let xhat = Tensor::from_parts(outputs.remove(0), Layout::contiguous(x.shape().clone())?);
-    let inv_std = Tensor::from_parts(outputs.remove(0), Layout::contiguous(stat_dims.as_slice())?);
-    let backward_state = LayerNormBackward {
-        xhat,
-        inv_std,
-        weight: weight.detach(),
-        stat_dims,
-        affine_dims: weight.dims().to_vec(),
-        width: width as f64,
+    let (xhat, inv_std) = if save_stats {
+        let xhat = Tensor::from_parts(outputs.remove(0), Layout::contiguous(x.shape().clone())?);
+        let inv_std =
+            Tensor::from_parts(outputs.remove(0), Layout::contiguous(stat_dims.as_slice())?);
+        (Some(xhat), Some(inv_std))
+    } else {
+        (None, None)
     };
-    let backward: BackwardFn = Box::new(move |g| {
-        let (dx, dweight, dbias) = backward_state.grad(g)?;
-        Ok(vec![Some(dx), Some(dweight), Some(dbias)])
-    });
-    Ok(autograd::record(OP, out, &[x, weight, bias], backward))
+    Ok(autograd::record(OP, out, &[x, weight, bias], |ctx| {
+        let affine_dims = weight.dims().to_vec();
+        let input = match (&xhat, inv_std) {
+            (Some(xhat), Some(inv_std)) if ctx.needs(0) => Some(LayerNormInputGrad {
+                xhat: xhat.clone(),
+                inv_std,
+                weight: weight.detach(),
+                stat_dims,
+                width: width as f64,
+            }),
+            _ => None,
+        };
+        let xhat = xhat.filter(|_| ctx.needs(1));
+        move |ctx, g| {
+            let g_wide = g.to_dtype(g.dtype().accumulation_dtype())?;
+            let reduce = |d: &Tensor| d.sum_to(&affine_dims)?.to_dtype(g.dtype());
+            let dx = input.as_ref().map(|input| input.grad(g, &g_wide));
+            let dweight = xhat.as_ref().map(|xhat| reduce(&g_wide.mul(xhat)?));
+            Ok(vec![
+                dx.transpose()?,
+                dweight.transpose()?,
+                ctx.grad(2, || reduce(&g_wide))?,
+            ])
+        }
+    }))
 }
 
 /// `LayerNorm` over caller-owned parameter tensors.
@@ -261,9 +284,11 @@ pub(crate) fn layer_norm_forward(
 /// The [`RMSNorm`] formula over plain tensors: divide by the root mean square
 /// of the last `weight.rank()` axes — no mean subtraction, no bias.
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let ms = mean_last(&x.mul(x)?, weight.rank())?;
-    let xhat = x.div(&scale_from_var(&ms, eps)?)?;
-    affine(&xhat, weight, None)
+    let weight = widen_with("RMSNorm::forward", x, weight)?;
+    let wide = widen(x)?;
+    let ms = mean_last(&wide.mul(&wide)?, weight.rank())?;
+    let xhat = wide.div(&scale_from_var(&ms, eps)?)?;
+    affine(&xhat, &weight, None)?.to_dtype(x.dtype())
 }
 
 /// `RMSNorm` over a caller-owned parameter tensor.
@@ -329,6 +354,12 @@ pub(crate) fn batch_norm2d_forward(
             rhs: Shape::from(vec![channels]),
         });
     }
+    let dtype = x.dtype();
+    let weight = widen_with(OP, x, weight)?;
+    let bias = widen_with(OP, x, bias)?;
+    let running_mean = widen_with(OP, x, running_mean)?;
+    let running_var = widen_with(OP, x, running_var)?;
+    let x = widen(x)?;
     let count = n * h * w;
     let (mu, var) = if mode.is_training() {
         if count < 2 {
@@ -341,7 +372,7 @@ pub(crate) fn batch_norm2d_forward(
                 ),
             });
         }
-        batch_stats(x)?
+        batch_stats(&x)?
     } else {
         let stat_shape = [1, c, 1, 1];
         (
@@ -351,7 +382,7 @@ pub(crate) fn batch_norm2d_forward(
     };
 
     // Build the output first: a rejected affine must not age the buffers.
-    let out = batch_norm(x, &mu, &var, weight, bias, eps)?;
+    let out = batch_norm(&x, &mu, &var, &weight, &bias, eps)?.to_dtype(dtype)?;
     if !mode.is_training() {
         return Ok((out, None));
     }
@@ -364,10 +395,12 @@ pub(crate) fn batch_norm2d_forward(
     let mean = running_mean
         .mul_scalar(keep)?
         .add(&batch_mean.mul_scalar(momentum)?)?
+        .to_dtype(dtype)?
         .detach();
     let variance = running_var
         .mul_scalar(keep)?
         .add(&batch_var.mul_scalar(momentum)?)?
+        .to_dtype(dtype)?
         .detach();
     Ok((out, Some((mean, variance))))
 }

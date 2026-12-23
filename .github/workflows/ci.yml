@@ -187,6 +187,7 @@ jobs:
           cargo test --features wgpu
           --test wgpu_training --test wgpu_workloads --test wgpu_fused_parity
           --test wgpu_conv_backward --test wgpu_f16
+          --test recurrent
       # `wgpu_f16` is not skipped: it asks the adapter for `SHADER_F16` and
       # asserts native F16 results when the feature is present and a loud
       # `Error::Unsupported` when it is not, so it is meaningful either way on
@@ -325,6 +326,8 @@ jobs:
       # that the conformance table deliberately does not cover.
       - name: Test Metal fused parity and conv backward
         run: cargo +stable test --features metal --test metal_fused_parity --test metal_conv_backward
+      - name: Test the recurrent layers on Metal
+        run: cargo +stable test --features metal --test recurrent
       # `backend::conformance` is a `#[cfg(test)] pub(crate) mod`, so its op ×
       # dtype table has no test target of its own; it runs from the in-crate
       # test `backend::metal::tests::required_backend_table_matches_cpu`. This

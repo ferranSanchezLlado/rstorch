@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::cpu_storage;
 use crate::backend::View;
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_all};
-use crate::dtype::DType;
+use crate::dtype::{DType, Element, bf16_from_f64, f16_from_f64};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::storage::{CpuStorage, Storage};
@@ -333,39 +333,87 @@ pub(crate) fn copy_into(src: View<'_>, dst: &mut Storage, dst_layout: &Layout) -
     Ok(())
 }
 
-/// See [`BackendOps::full`](crate::backend::BackendOps::full).
-pub(crate) fn full(len: usize, dtype: DType, value: f64) -> Storage {
-    let storage = match dtype {
-        DType::F16 => CpuStorage::F16(std::sync::Arc::new(vec![half::f16::from_f64(value); len])),
-        DType::BF16 => {
-            CpuStorage::BF16(std::sync::Arc::new(vec![half::bf16::from_f64(value); len]))
-        }
-        DType::F32 => CpuStorage::F32(std::sync::Arc::new(vec![value as f32; len])),
-        DType::F64 => CpuStorage::F64(std::sync::Arc::new(vec![value; len])),
-        DType::I64 => CpuStorage::I64(std::sync::Arc::new(vec![value as i64; len])),
-        DType::Bool => CpuStorage::Bool(std::sync::Arc::new(vec![value != 0.0; len])),
-    };
-    Storage::Cpu(storage)
+/// The error for a host buffer the allocator cannot provide.
+fn unallocatable<T: Element>(op: &'static str, len: usize) -> Error {
+    Error::Backend {
+        op,
+        msg: format!("cannot allocate {len} {} elements on the host", T::DTYPE),
+    }
 }
 
-/// See [`BackendOps::cast`](crate::backend::BackendOps::cast). Supports the
-/// reduced-precision matrix used by public algorithms: F16/BF16 with F32,
-/// each other, I64, and Bool, plus the existing F32/I64/Bool lanes.
+/// Build a host buffer of `len` elements from `element(index)`, in order.
+///
+/// The length comes straight from a caller-supplied shape, so the allocation is
+/// fallible: `collect` and `vec!` abort the process on a size the allocator
+/// refuses. It also happens before the first call to `element`, so a refused
+/// draw consumes no randomness.
+pub(crate) fn try_from_fn<T: Element>(
+    op: &'static str,
+    len: usize,
+    element: impl FnMut(usize) -> T,
+) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| unallocatable::<T>(op, len))?;
+    values.extend((0..len).map(element));
+    Ok(values)
+}
+
+/// `len` zeros straight from the allocator, which hands out large blocks as
+/// untouched zero pages. This is what `vec![0.0; len]` does, minus the abort on
+/// failure; the standard library has no stable fallible spelling of it.
+fn try_zeroed<T: Element>(op: &'static str, len: usize) -> Result<Vec<T>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<T>(len).map_err(|_| unallocatable::<T>(op, len))?;
+    // SAFETY: `len` is non-zero and no `Element` is zero-sized, so `layout` has
+    // a non-zero size.
+    let data = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if data.is_null() {
+        return Err(unallocatable::<T>(op, len));
+    }
+    // SAFETY: `data` came from the global allocator with exactly the layout of
+    // a `Vec<T>` of capacity `len`, and all-zero bytes are a valid value of
+    // each of the six sealed `Element` types.
+    Ok(unsafe { Vec::from_raw_parts(data, len, len) })
+}
+
+/// See [`BackendOps::full`](crate::backend::BackendOps::full).
+pub(crate) fn full(len: usize, dtype: DType, value: f64) -> Result<Storage> {
+    const OP: &str = "full";
+    // Positive zero is the all-zero bit pattern in every dtype; `-0.0` is not.
+    if value.to_bits() == 0 {
+        return Ok(dispatch_all!(dtype, E => { E::storage(try_zeroed::<E>(OP, len)?) }));
+    }
+    let storage = match dtype {
+        DType::F16 => {
+            let value = half::f16::from_f64(value);
+            CpuStorage::F16(Arc::new(try_from_fn(OP, len, |_| value)?))
+        }
+        DType::BF16 => {
+            let value = half::bf16::from_f64(value);
+            CpuStorage::BF16(Arc::new(try_from_fn(OP, len, |_| value)?))
+        }
+        DType::F32 => CpuStorage::F32(Arc::new(try_from_fn(OP, len, |_| value as f32)?)),
+        DType::F64 => CpuStorage::F64(Arc::new(try_from_fn(OP, len, |_| value)?)),
+        DType::I64 => CpuStorage::I64(Arc::new(try_from_fn(OP, len, |_| value as i64)?)),
+        DType::Bool => CpuStorage::Bool(Arc::new(try_from_fn(OP, len, |_| value != 0.0)?)),
+    };
+    Ok(Storage::Cpu(storage))
+}
+
+/// See [`BackendOps::cast`](crate::backend::BackendOps::cast). Covers every
+/// pair of dtypes.
 ///
 /// The source view is first materialized in row-major order, then each
 /// element is converted with familiar Rust/PyTorch semantics:
 /// float→int is a saturating truncation toward zero (Rust `as`), numeric→bool
 /// is `x != 0`, and bool→numeric is `0`/`1`. An identity cast (`to` equals
-/// the source dtype) returns a contiguous copy. F64 lanes remain outside this
-/// task's cast scope and return [`Error::Unsupported`](crate::Error::Unsupported),
-/// never a silent reinterpretation.
-pub(crate) fn cast(x: View<'_>, to: DType) -> Result<Storage> {
+/// the source dtype) returns a contiguous copy.
+pub(crate) fn cast(x: View<'_>, to: DType) -> Storage {
     let from = x.dtype();
-    let unsupported = || Error::Unsupported {
-        op: "to_dtype",
-        device: x.device(),
-        dtype: from,
-    };
 
     // Materialize the (possibly strided) source contiguously first so the
     // per-lane conversion is a flat map. `CopyOwned`, not `ShareOrCopy`:
@@ -373,12 +421,17 @@ pub(crate) fn cast(x: View<'_>, to: DType) -> Result<Storage> {
     // this function documents that as "a contiguous copy".
     let src = materialize(x, CopyOwned);
 
-    // One line per supported lane, each naming only its conversion. `convert`
+    // One line per lane, each naming only its conversion. `convert`
     // supplies the plumbing the lanes used to spell out: borrow the source
     // elements, map, re-tag as the destination dtype.
     let out = match (from, to) {
         // Identity: a contiguous copy, no conversion.
-        (a, b) if a == b => src,
+        (DType::F16, DType::F16)
+        | (DType::BF16, DType::BF16)
+        | (DType::F32, DType::F32)
+        | (DType::F64, DType::F64)
+        | (DType::I64, DType::I64)
+        | (DType::Bool, DType::Bool) => src,
 
         // Reduced floats <-> F32 and each other.
         (DType::F16, DType::F32) => convert(&src, half::f16::to_f32),
@@ -388,7 +441,17 @@ pub(crate) fn cast(x: View<'_>, to: DType) -> Result<Storage> {
         (DType::F16, DType::BF16) => convert(&src, |e: half::f16| half::bf16::from_f32(e.to_f32())),
         (DType::BF16, DType::F16) => convert(&src, |e: half::bf16| half::f16::from_f32(e.to_f32())),
 
+        // F64 <-> the narrower floats.
+        (DType::F32, DType::F64) => convert(&src, |e: f32| f64::from(e)),
+        (DType::F64, DType::F32) => convert(&src, |e: f64| e as f32),
+        (DType::F16, DType::F64) => convert(&src, half::f16::to_f64),
+        (DType::F64, DType::F16) => convert(&src, f16_from_f64),
+        (DType::BF16, DType::F64) => convert(&src, half::bf16::to_f64),
+        (DType::F64, DType::BF16) => convert(&src, bf16_from_f64),
+
         // Float <-> I64.
+        (DType::F64, DType::I64) => convert(&src, |e: f64| e as i64),
+        (DType::I64, DType::F64) => convert(&src, |e: i64| e as f64),
         (DType::F32, DType::I64) => convert(&src, |e: f32| e as i64),
         (DType::I64, DType::F32) => convert(&src, |e: i64| e as f32),
         (DType::F16, DType::I64) => convert(&src, |e: half::f16| e.to_f32() as i64),
@@ -396,7 +459,9 @@ pub(crate) fn cast(x: View<'_>, to: DType) -> Result<Storage> {
         (DType::BF16, DType::I64) => convert(&src, |e: half::bf16| e.to_f32() as i64),
         (DType::I64, DType::BF16) => convert(&src, |e: i64| half::bf16::from_f32(e as f32)),
 
-        // F32 <-> Bool.
+        // Float <-> Bool.
+        (DType::F64, DType::Bool) => convert(&src, |e: f64| e != 0.0),
+        (DType::Bool, DType::F64) => convert(&src, |e: bool| if e { 1.0f64 } else { 0.0 }),
         (DType::F32, DType::Bool) => convert(&src, |e: f32| e != 0.0),
         (DType::Bool, DType::F32) => convert(&src, |e: bool| if e { 1.0f32 } else { 0.0 }),
         (DType::F16, DType::Bool) => convert(&src, |e: half::f16| e.to_f32() != 0.0),
@@ -411,12 +476,9 @@ pub(crate) fn cast(x: View<'_>, to: DType) -> Result<Storage> {
         // I64 <-> Bool.
         (DType::I64, DType::Bool) => convert(&src, |e: i64| e != 0),
         (DType::Bool, DType::I64) => convert(&src, |e: bool| i64::from(e)),
-
-        // F64 cast scope remains deferred: loud, never a silent reinterpretation.
-        _ => return Err(unsupported()),
     };
 
-    Ok(Storage::Cpu(out))
+    Storage::Cpu(out)
 }
 
 /// One cast lane: map every element of a materialized `S` buffer through `f`
@@ -774,20 +836,29 @@ mod tests {
 
     #[test]
     fn full_fills_each_dtype() {
-        assert_eq!(as_f32(cpu(&full(3, DType::F32, 2.5))), vec![2.5, 2.5, 2.5]);
-        assert_eq!(as_i64(cpu(&full(2, DType::I64, 7.0))), vec![7, 7]);
+        assert_eq!(
+            as_f32(cpu(&full(3, DType::F32, 2.5).unwrap())),
+            vec![2.5, 2.5, 2.5]
+        );
+        assert_eq!(as_i64(cpu(&full(2, DType::I64, 7.0).unwrap())), vec![7, 7]);
         // Bool: non-zero is true, zero is false.
-        assert_eq!(as_bool(cpu(&full(2, DType::Bool, 1.0))), vec![true, true]);
-        assert_eq!(as_bool(cpu(&full(2, DType::Bool, 0.0))), vec![false, false]);
+        assert_eq!(
+            as_bool(cpu(&full(2, DType::Bool, 1.0).unwrap())),
+            vec![true, true]
+        );
+        assert_eq!(
+            as_bool(cpu(&full(2, DType::Bool, 0.0).unwrap())),
+            vec![false, false]
+        );
         // Zero-length fill.
-        assert!(as_f32(cpu(&full(0, DType::F32, 1.0))).is_empty());
+        assert!(as_f32(cpu(&full(0, DType::F32, 1.0).unwrap())).is_empty());
     }
 
     #[test]
     fn full_narrows_float_to_int_truncating() {
         // f64 -> i64 truncates toward zero.
-        assert_eq!(as_i64(cpu(&full(1, DType::I64, 2.9))), vec![2]);
-        assert_eq!(as_i64(cpu(&full(1, DType::I64, -2.9))), vec![-2]);
+        assert_eq!(as_i64(cpu(&full(1, DType::I64, 2.9).unwrap())), vec![2]);
+        assert_eq!(as_i64(cpu(&full(1, DType::I64, -2.9).unwrap())), vec![-2]);
     }
 
     // ------------------------------------------------------------------
@@ -798,7 +869,7 @@ mod tests {
     fn cast_f32_to_i64_truncates_toward_zero() {
         let storage = f32_storage(vec![1.9, -1.9, 0.0, 3.2]);
         let layout = Layout::contiguous([4]).unwrap();
-        let out = cast(View::new(&storage, &layout), DType::I64).unwrap();
+        let out = cast(View::new(&storage, &layout), DType::I64);
         assert_eq!(as_i64(cpu(&out)), vec![1, -1, 0, 3]);
     }
 
@@ -806,7 +877,7 @@ mod tests {
     fn cast_i64_to_f32() {
         let storage = i64_storage(vec![0, -5, 42]);
         let layout = Layout::contiguous([3]).unwrap();
-        let out = cast(View::new(&storage, &layout), DType::F32).unwrap();
+        let out = cast(View::new(&storage, &layout), DType::F32);
         assert_eq!(as_f32(cpu(&out)), vec![0.0, -5.0, 42.0]);
     }
 
@@ -814,10 +885,10 @@ mod tests {
     fn cast_f32_bool_round_trip() {
         let storage = f32_storage(vec![0.0, 1.0, -3.0, 0.0]);
         let layout = Layout::contiguous([4]).unwrap();
-        let to_bool = cast(View::new(&storage, &layout), DType::Bool).unwrap();
+        let to_bool = cast(View::new(&storage, &layout), DType::Bool);
         assert_eq!(as_bool(cpu(&to_bool)), vec![false, true, true, false]);
         // Bool -> F32 yields 0.0 / 1.0.
-        let back = cast(View::new(&to_bool, &layout), DType::F32).unwrap();
+        let back = cast(View::new(&to_bool, &layout), DType::F32);
         assert_eq!(as_f32(cpu(&back)), vec![0.0, 1.0, 1.0, 0.0]);
     }
 
@@ -825,9 +896,9 @@ mod tests {
     fn cast_i64_bool_round_trip() {
         let storage = i64_storage(vec![0, 5, -1, 0]);
         let layout = Layout::contiguous([4]).unwrap();
-        let to_bool = cast(View::new(&storage, &layout), DType::Bool).unwrap();
+        let to_bool = cast(View::new(&storage, &layout), DType::Bool);
         assert_eq!(as_bool(cpu(&to_bool)), vec![false, true, true, false]);
-        let back = cast(View::new(&to_bool, &layout), DType::I64).unwrap();
+        let back = cast(View::new(&to_bool, &layout), DType::I64);
         assert_eq!(as_i64(cpu(&back)), vec![0, 1, 1, 0]);
     }
 
@@ -835,12 +906,12 @@ mod tests {
     fn cast_identity_is_a_copy() {
         let storage = f32_storage(vec![1.0, 2.0, 3.0]);
         let layout = Layout::contiguous([3]).unwrap();
-        let out = cast(View::new(&storage, &layout), DType::F32).unwrap();
+        let out = cast(View::new(&storage, &layout), DType::F32);
         assert_eq!(as_f32(cpu(&out)), vec![1.0, 2.0, 3.0]);
 
         let buffer = Arc::new(vec![half::bf16::from_f32(1.0); 3]);
         let storage = Storage::Cpu(CpuStorage::BF16(Arc::clone(&buffer)));
-        let out = cast(View::new(&storage, &layout), DType::BF16).unwrap();
+        let out = cast(View::new(&storage, &layout), DType::BF16);
         let Storage::Cpu(CpuStorage::BF16(out)) = out else {
             panic!("expected bf16")
         };
@@ -854,23 +925,19 @@ mod tests {
         let data = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]; // [[1,2,3],[4,5,6]]
         let storage = f32_storage(data);
         let layout = Layout::contiguous([2, 3]).unwrap().transpose(0, 1).unwrap();
-        let out = cast(View::new(&storage, &layout), DType::I64).unwrap();
+        let out = cast(View::new(&storage, &layout), DType::I64);
         // Transposed row-major walk: 1,4,2,5,3,6 truncated to i64.
         assert_eq!(as_i64(cpu(&out)), vec![1, 4, 2, 5, 3, 6]);
 
-        let reduced = cast(View::new(&storage, &layout), DType::BF16).unwrap();
+        let reduced = cast(View::new(&storage, &layout), DType::BF16);
         let dense = Layout::contiguous([3, 2]).unwrap();
-        let back = cast(View::new(&reduced, &dense), DType::F32).unwrap();
+        let back = cast(View::new(&reduced, &dense), DType::F32);
         assert_eq!(as_f32(cpu(&back)), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
     }
 
     // ------------------------------------------------------------------
-    // cast: reduced-precision matrix and unchanged F64 scope
+    // cast: the full dtype matrix
     // ------------------------------------------------------------------
-
-    // `Storage` (the Ok payload) is intentionally not `Debug`, so these
-    // error assertions pattern-match the `Result` directly rather than
-    // calling `unwrap_err` (which would require `T: Debug`).
 
     #[test]
     fn reduced_cast_matrix_covers_float_integer_and_bool_lanes() {
@@ -879,43 +946,104 @@ mod tests {
             let source = cast(
                 View::new(&f32_storage(vec![0.0, 1.75, -2.25, 3.5]), &layout),
                 reduced,
-            )
-            .unwrap();
-            let f32s = cast(View::new(&source, &layout), DType::F32).unwrap();
+            );
+            let f32s = cast(View::new(&source, &layout), DType::F32);
             assert_eq!(as_f32(cpu(&f32s)), vec![0.0, 1.75, -2.25, 3.5]);
 
-            let ints = cast(View::new(&source, &layout), DType::I64).unwrap();
+            let ints = cast(View::new(&source, &layout), DType::I64);
             assert_eq!(as_i64(cpu(&ints)), vec![0, 1, -2, 3]);
-            let from_ints = cast(View::new(&ints, &layout), reduced).unwrap();
-            let ints_back = cast(View::new(&from_ints, &layout), DType::F32).unwrap();
+            let from_ints = cast(View::new(&ints, &layout), reduced);
+            let ints_back = cast(View::new(&from_ints, &layout), DType::F32);
             assert_eq!(as_f32(cpu(&ints_back)), vec![0.0, 1.0, -2.0, 3.0]);
 
-            let bools = cast(View::new(&source, &layout), DType::Bool).unwrap();
+            let bools = cast(View::new(&source, &layout), DType::Bool);
             assert_eq!(as_bool(cpu(&bools)), vec![false, true, true, true]);
-            let from_bools = cast(View::new(&bools, &layout), reduced).unwrap();
-            let bools_back = cast(View::new(&from_bools, &layout), DType::F32).unwrap();
+            let from_bools = cast(View::new(&bools, &layout), reduced);
+            let bools_back = cast(View::new(&from_bools, &layout), DType::F32);
             assert_eq!(as_f32(cpu(&bools_back)), vec![0.0, 1.0, 1.0, 1.0]);
         }
 
         let f16 = cast(
             View::new(&f32_storage(vec![0.5, -1.5, 2.0, 4.0]), &layout),
             DType::F16,
-        )
-        .unwrap();
-        let bf16 = cast(View::new(&f16, &layout), DType::BF16).unwrap();
-        let round_trip = cast(View::new(&bf16, &layout), DType::F16).unwrap();
-        let round_trip_f32 = cast(View::new(&round_trip, &layout), DType::F32).unwrap();
+        );
+        let bf16 = cast(View::new(&f16, &layout), DType::BF16);
+        let round_trip = cast(View::new(&bf16, &layout), DType::F16);
+        let round_trip_f32 = cast(View::new(&round_trip, &layout), DType::F32);
         assert_eq!(as_f32(cpu(&round_trip_f32)), vec![0.5, -1.5, 2.0, 4.0]);
     }
 
     #[test]
-    fn cast_f64_lanes_are_unsupported() {
-        // F64 is a real dtype, but these cast kernels do not support it.
-        let storage = f32_storage(vec![1.0]);
-        let layout = Layout::contiguous([1]).unwrap();
-        assert!(matches!(
-            cast(View::new(&storage, &layout), DType::F64),
-            Err(Error::Unsupported { op: "to_dtype", .. })
-        ));
+    fn every_dtype_pair_casts() {
+        const DTYPES: [DType; 6] = [
+            DType::F16,
+            DType::BF16,
+            DType::F32,
+            DType::F64,
+            DType::I64,
+            DType::Bool,
+        ];
+        // Exact in every float dtype, so only the integer and bool lanes
+        // change a value.
+        let values = [0.0, 1.0, -3.0, 2.75, -0.5];
+        let through = |dtype: DType, v: f64| match dtype {
+            DType::I64 => v.trunc(),
+            DType::Bool => f64::from(u8::from(v != 0.0)),
+            _ => v,
+        };
+        let layout = Layout::contiguous([values.len()]).unwrap();
+        let start = Storage::Cpu(CpuStorage::F64(Arc::new(values.to_vec())));
+        for from in DTYPES {
+            for to in DTYPES {
+                let source = cast(View::new(&start, &layout), from);
+                let out = cast(View::new(&source, &layout), to);
+                assert_eq!((source.dtype(), out.dtype()), (from, to));
+                let back = cast(View::new(&out, &layout), DType::F64);
+                let CpuStorage::F64(back) = cpu(&back) else {
+                    panic!("expected F64")
+                };
+                let want = values.map(|v| through(to, through(from, v)));
+                assert_eq!(back.as_slice(), want, "{from} -> {to}");
+            }
+        }
+    }
+
+    /// Just off a midpoint, by less than `f32` can see: the bits that break the
+    /// tie are the ones a careless narrowing drops.
+    #[test]
+    fn f64_casts_round_correctly_beside_a_midpoint() {
+        for (to, half_step) in [(DType::BF16, 2f64.powi(-8)), (DType::F16, 2f64.powi(-11))] {
+            let step = 2.0 * half_step;
+            let hair = 2f64.powi(-45);
+            let above = 1.0 + half_step + hair;
+            let values = vec![above, -above, 1.0 + half_step, 1.0 + half_step - hair];
+            let layout = Layout::contiguous([4]).unwrap();
+            let wide = Storage::Cpu(CpuStorage::F64(Arc::new(values)));
+            let narrow = cast(View::new(&wide, &layout), to);
+            let back = cast(View::new(&narrow, &layout), DType::F64);
+            let CpuStorage::F64(back) = cpu(&back) else {
+                panic!("expected F64")
+            };
+            let want = [1.0 + step, -1.0 - step, 1.0, 1.0];
+            assert_eq!(back.as_slice(), want, "{to}");
+        }
+    }
+
+    #[test]
+    fn f64_casts_round_saturate_and_keep_their_width() {
+        let layout = Layout::contiguous([3]).unwrap();
+        let wide = Storage::Cpu(CpuStorage::F64(Arc::new(vec![0.1, 1e300, f64::NAN])));
+        let narrow = cast(View::new(&wide, &layout), DType::F32);
+        let narrow = as_f32(cpu(&narrow));
+        assert_eq!(narrow[..2], [0.1f32, f32::INFINITY]);
+        assert!(narrow[2].is_nan());
+        let ints = cast(View::new(&wide, &layout), DType::I64);
+        assert_eq!(as_i64(cpu(&ints)), vec![0, i64::MAX, 0]);
+
+        // 2^24 + 1 is where a detour through f32 would lose the last bit.
+        let odd = i64_storage(vec![16_777_217, -16_777_217, 0]);
+        let odd = cast(View::new(&odd, &layout), DType::F64);
+        let odd = cast(View::new(&odd, &layout), DType::I64);
+        assert_eq!(as_i64(cpu(&odd)), vec![16_777_217, -16_777_217, 0]);
     }
 }

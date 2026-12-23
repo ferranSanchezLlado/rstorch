@@ -185,6 +185,8 @@ fn f16_softmax(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgrou
         workgroupBarrier(); stride /= 2u;
     }
     maximum = row_shared[0];
+    // Everyone must have read slot 0 before invocation 0 reuses it.
+    workgroupBarrier();
     var total = 0.0;
     k = local.x;
     loop {
@@ -220,6 +222,8 @@ fn f16_layer_norm(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workg
     var stride = 128u;
     loop { if (stride == 0u) { break; } if (local.x < stride) { row_shared[local.x] += row_shared[local.x + stride]; } workgroupBarrier(); stride /= 2u; }
     let mean = row_shared[0] / f32(width);
+    // Everyone must have read slot 0 before invocation 0 reuses it.
+    workgroupBarrier();
     partial = 0.0; k = local.x;
     loop { if (k >= width) { break; } let d = f32(a[address_fast(start + k, 8u, p[5] != 0u)]) - mean; partial += d * d; k += 256u; }
     row_shared[local.x] = partial; workgroupBarrier(); stride = 128u;
