@@ -4,6 +4,10 @@
 //! Nothing here knows about a particular model: the loop asks a closure for
 //! logits. Sampling reads them on the host, so it behaves the same on every
 //! device.
+//!
+//! Token ids on the host are `usize`, as in [`Tokenizer`](crate::text::Tokenizer);
+//! only tensors hold them as `I64`. [`Tensor::index_vec`] turns the first into
+//! the second.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -44,7 +48,7 @@ pub struct GenerateOptions {
     top_k: Option<usize>,
     top_p: f64,
     repetition_penalty: f64,
-    stop_tokens: Vec<i64>,
+    stop_tokens: Vec<usize>,
 }
 
 impl GenerateOptions {
@@ -104,7 +108,10 @@ impl GenerateOptions {
 
     /// End a sequence once it produces any of `stop_tokens`. The stop token
     /// itself is part of the output.
-    pub fn with_stop_tokens(mut self, stop_tokens: &[i64]) -> GenerateOptions {
+    ///
+    /// A tokenizer's end-of-text id goes in as it is:
+    /// `with_stop_tokens(tokenizer.eos_id().as_slice())`.
+    pub fn with_stop_tokens(mut self, stop_tokens: &[usize]) -> GenerateOptions {
         self.stop_tokens = stop_tokens.to_vec();
         self
     }
@@ -186,10 +193,10 @@ impl GenerateOptions {
 /// ```
 pub fn sample(
     logits: &Tensor,
-    history: &[Vec<i64>],
+    history: &[Vec<usize>],
     options: &GenerateOptions,
     rng: &mut Rng,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<usize>> {
     const OP: &str = "sample";
     options.validate(OP)?;
     let (rows, vocab) = match *logits.dims() {
@@ -274,7 +281,7 @@ pub fn sample(
 /// let options = GenerateOptions::new(10).with_top_k(1).with_stop_tokens(&[4]);
 ///
 /// let mut streamed = Vec::new();
-/// let mut on_token = |_row: usize, id: i64| {
+/// let mut on_token = |_row: usize, id: usize| {
 ///     streamed.push(id);
 ///     ControlFlow::Continue(())
 /// };
@@ -287,9 +294,9 @@ pub fn generate_tokens(
     prompt: &Tensor,
     options: &GenerateOptions,
     rng: &mut Rng,
-    mut on_token: Option<&mut dyn FnMut(usize, i64) -> ControlFlow<()>>,
+    mut on_token: Option<&mut dyn FnMut(usize, usize) -> ControlFlow<()>>,
     mut next_logits: impl FnMut(&Tensor) -> Result<Tensor>,
-) -> Result<Vec<Vec<i64>>> {
+) -> Result<Vec<Vec<usize>>> {
     const OP: &str = "generate_tokens";
     options.validate(OP)?;
     let (batch, prompt_len) = prompt.dims2()?;
@@ -300,10 +307,19 @@ pub fn generate_tokens(
         });
     }
 
-    let mut rows: Vec<Vec<i64>> = prompt
+    let ids = prompt
         .to_vec::<i64>()?
+        .into_iter()
+        .map(|id| {
+            usize::try_from(id).map_err(|_| Error::InvalidArg {
+                op: OP,
+                msg: format!("the prompt holds {id}, which is not a token id"),
+            })
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let mut rows: Vec<Vec<usize>> = ids
         .chunks_exact(prompt_len)
-        .map(<[i64]>::to_vec)
+        .map(<[usize]>::to_vec)
         .collect();
     let mut streams: Vec<Rng> = (0..batch)
         .map(|_| {
@@ -345,8 +361,8 @@ pub fn generate_tokens(
         }
         // An ended row repeats its last token, only to keep the batch
         // rectangular.
-        let last = rows.iter().map(|row| row[row.len() - 1]).collect();
-        input = Tensor::from_vec(last, [batch, 1], &prompt.device())?;
+        let last: Vec<usize> = rows.iter().map(|row| row[row.len() - 1]).collect();
+        input = Tensor::index_vec(&last, &prompt.device())?.reshape([batch, 1])?;
     }
     Ok(rows
         .into_iter()
@@ -374,19 +390,16 @@ fn host_values(op: &'static str, logits: &Tensor) -> Result<Vec<f64>> {
 fn sample_row(
     op: &'static str,
     logits: &mut [f64],
-    seen: &[i64],
+    seen: &[usize],
     options: &GenerateOptions,
     rng: &mut Rng,
-) -> Result<i64> {
+) -> Result<usize> {
     let vocab = logits.len();
-    for id in seen.iter().copied().collect::<HashSet<i64>>() {
-        let logit = usize::try_from(id)
-            .ok()
-            .and_then(|id| logits.get_mut(id))
-            .ok_or_else(|| Error::InvalidArg {
-                op,
-                msg: format!("history holds token {id}, outside a vocabulary of {vocab}"),
-            })?;
+    for id in seen.iter().copied().collect::<HashSet<usize>>() {
+        let logit = logits.get_mut(id).ok_or_else(|| Error::InvalidArg {
+            op,
+            msg: format!("history holds token {id}, outside a vocabulary of {vocab}"),
+        })?;
         if *logit > 0.0 {
             *logit /= options.repetition_penalty;
         } else {
@@ -418,7 +431,7 @@ fn sample_row(
         });
     };
     if options.is_greedy() {
-        return Ok(best as i64);
+        return Ok(best);
     }
     if let Some(top_k) = options.top_k.filter(|&top_k| top_k < kept.len()) {
         kept.select_nth_unstable_by(top_k, rank);
@@ -444,7 +457,7 @@ fn sample_row(
     // Rounding can put the draw on the total itself, past every token. The
     // most likely one is then as good as any.
     let picked = first_reaching(&weights, |sum| sum > draw);
-    Ok(picked.map_or(best, |index| kept[index]) as i64)
+    Ok(picked.map_or(best, |index| kept[index]))
 }
 
 /// The first index at which the running sum of `weights` satisfies `reached`.

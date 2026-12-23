@@ -35,7 +35,7 @@
 //!   same reason the [`Bool`](crate::DType::Bool) operand of `masked_fill`
 //!   and `where_cond` is not listed as a graph input.
 
-use super::{require_dtype, same_device, same_dtype};
+use super::{require_dtype, require_fillable, same_device, same_dtype};
 use crate::autograd::{self, BackwardCtx, Saved};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View, dispatch};
 use crate::device::Device;
@@ -676,7 +676,8 @@ impl Tensor {
     /// The subgradient is `0` everywhere — `sign` is piecewise constant.
     ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
     pub fn sign(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Sign, self)?;
         Ok(autograd::record("sign", out, &[self], |_| {
@@ -688,7 +689,8 @@ impl Tensor {
     /// error.
     ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
     pub fn recip(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Recip, self)?;
         let out_d = out.clone();
@@ -710,7 +712,8 @@ impl Tensor {
     /// Round toward `-∞`. The subgradient is `0` everywhere.
     ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
     pub fn floor(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Floor, self)?;
         Ok(autograd::record("floor", out, &[self], |_| {
@@ -1092,12 +1095,7 @@ impl Tensor {
         const OP: &str = "masked_fill";
         require_dtype(OP, mask, DType::Bool)?;
         same_device(OP, self, mask)?;
-        if self.dtype() == DType::I64 && value.is_nan() {
-            return Err(Error::InvalidArg {
-                op: OP,
-                msg: "NaN has no i64 value to fill with".to_string(),
-            });
-        }
+        require_fillable(OP, self.dtype(), value)?;
         let out_shape = self.shape().broadcast_with(mask.shape(), OP)?;
         let xl = self.layout().broadcast_to(&out_shape)?;
         let ml = mask.layout().broadcast_to(&out_shape)?;

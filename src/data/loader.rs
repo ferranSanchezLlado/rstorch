@@ -128,6 +128,13 @@ impl<D: Dataset> DataLoader<D> {
     /// [`SubsetSampler`](crate::data::SubsetSampler) for a train/validation
     /// split and a [`WeightedSampler`](crate::data::WeightedSampler) for
     /// unbalanced classes. Implement [`Sampler`] for anything else.
+    ///
+    /// The sampler must be [`UnwindSafe`] and [`RefUnwindSafe`], so that a
+    /// loader over a dataset that is both stays both, and can still cross
+    /// [`catch_unwind`](std::panic::catch_unwind), whatever sampler it holds.
+    /// Plain data qualifies. A [`Tensor`](crate::Tensor) does not, so a sampler
+    /// that holds one does not compile: read its values out when building the
+    /// sampler and keep those.
     #[must_use]
     pub fn with_sampler(
         mut self,

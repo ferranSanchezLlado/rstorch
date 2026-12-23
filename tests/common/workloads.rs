@@ -41,22 +41,13 @@ fn values<M: Module>(model: &M) -> Result<Values> {
         .collect()
 }
 
-/// Every parameter's gradient, by path. A model's parameters are private, so
-/// `Grads::wrt` cannot name them; a unit SGD step from zero writes each one's
-/// negated gradient where `state_dict` can read it.
-fn gradients<M: Module>(model: &mut M, grads: Grads) -> Result<Values> {
-    let saved = model.state_dict()?;
-    let mut zeros = StateDict::new();
-    for path in saved.paths() {
-        zeros.insert(path, saved.get(path).unwrap().zeros_like()?)?;
-    }
-    model.load_state_dict(&zeros)?;
-    Sgd::new(1.0).step(model, grads)?;
-    let mut result = values(model)?;
-    for value in result.values_mut().flatten() {
-        *value = -*value;
-    }
-    model.load_state_dict(&saved)?;
+/// Every parameter's gradient, by path.
+fn gradients<M: Module>(model: &M, grads: &Grads) -> Result<Values> {
+    let mut result = Values::new();
+    model.for_each_param(&mut |path, param| {
+        result.insert(path.to_owned(), grads.wrt(param)?.to_vec::<f32>()?);
+        Ok(())
+    })?;
     Ok(result)
 }
 
@@ -142,14 +133,10 @@ fn run_classifier(device: &Device) -> Result<Trace> {
         parameters: Vec::new(),
     };
     for _ in 0..STEPS {
-        let grads = model
-            .forward(&x, Mode::TRAIN)?
-            .cross_entropy(&y)?
-            .backward()?;
-        trace.gradients.push(gradients(&mut model, grads)?);
-
         let loss = model.forward(&x, Mode::TRAIN)?.cross_entropy(&y)?;
-        optimizer.step(&mut model, loss.backward()?)?;
+        let grads = loss.backward()?;
+        trace.gradients.push(gradients(&model, &grads)?);
+        optimizer.step(&mut model, grads)?;
         trace.losses.push(loss.item()? as f32);
         trace.parameters.push(values(&model)?);
 
@@ -183,16 +170,6 @@ fn run_transformer(device: &Device) -> Result<Trace> {
         [18],
         device,
     )?;
-    let backward = |model: &mut DecoderTransformer| {
-        let loss = model
-            .logits(&ids, Mode::TRAIN)?
-            .reshape([18, 11])?
-            .cross_entropy_ignore_index(&labels, IGNORED)?;
-        let grads = loss.backward()?;
-        let norm = grads.norm()?;
-        assert!(norm > MAX_NORM, "clipping is not exercised: norm {norm}");
-        Ok::<_, Error>((loss, norm, grads.clip_norm(MAX_NORM)?))
-    };
     let mut optimizer = AdamW::new(0.01, 0.01);
     let mut trace = Trace {
         losses: Vec::new(),
@@ -201,10 +178,15 @@ fn run_transformer(device: &Device) -> Result<Trace> {
         parameters: Vec::new(),
     };
     for _ in 0..STEPS {
-        let (_, _, grads) = backward(&mut model)?;
-        trace.gradients.push(gradients(&mut model, grads)?);
-
-        let (loss, norm, grads) = backward(&mut model)?;
+        let loss = model
+            .logits(&ids, Mode::TRAIN)?
+            .reshape([18, 11])?
+            .cross_entropy_ignore_index(&labels, IGNORED)?;
+        let grads = loss.backward()?;
+        let norm = grads.norm()?;
+        assert!(norm > MAX_NORM, "clipping is not exercised: norm {norm}");
+        let grads = grads.clip_norm(MAX_NORM)?;
+        trace.gradients.push(gradients(&model, &grads)?);
         optimizer.step(&mut model, grads)?;
         trace.losses.push(loss.item()? as f32);
         trace.metrics.push(norm as f32);
@@ -473,7 +455,7 @@ pub(crate) fn second_order_matches_cpu(device: &Device) -> Result<()> {
         // Not `pow`, which CUDA has no kernel for.
         let penalty = excess.mul(&excess)?.mean_all()?;
         let grads = score.add(&penalty)?.into_backward()?;
-        gradients(&mut model, grads)
+        gradients(&model, &grads)
     };
     let (cpu, got) = (penalty(&Device::Cpu)?, penalty(device)?);
     for (path, cpu) in &cpu {

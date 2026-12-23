@@ -116,6 +116,9 @@ impl Param {
 
     /// Mark this parameter frozen: [`get`](Param::get) never traces it and
     /// the optimizer skips it (legitimately, because freezing is explicit).
+    ///
+    /// [`ModuleExt::freeze`](crate::nn::ModuleExt::freeze) does this by path
+    /// for the parameters inside a model, and describes what freezing covers.
     pub fn freeze(&mut self) {
         self.frozen = true;
     }

@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use crate::autograd::{GradKey, Grads};
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut};
@@ -65,6 +66,13 @@ pub(crate) trait Rule: Copy {
     /// One parameter's buffers under the names [`decode`](Rule::decode) reads
     /// them back by.
     fn buffers(buffers: &Self::Buffers) -> Vec<(&'static str, &Tensor)>;
+
+    /// The buffers the next update of a parameter of `dtype` will read.
+    fn read_by_update(
+        buffers: &Self::Buffers,
+        hyper: Self::Hyper,
+        dtype: DType,
+    ) -> [Option<&Tensor>; 2];
 
     /// Take a checkpoint's hyperparameters, rejecting a file this optimizer
     /// cannot resume. Called on a *copy* of the optimizer's configuration, so a
@@ -294,9 +302,10 @@ impl<R: Rule> Engine<R> {
     /// more update, [`Rule::check`] must accept the hyperparameters resolved for
     /// that path together with the clock value the step would give it, and it
     /// must be a float tensor with a gradient of matching shape, dtype and
-    /// device. No parameter, frozen or not, may be visited twice. In particular
-    /// a non-frozen parameter with no gradient is [`Error::MissingGrad`] naming
-    /// its path, never a silent skip.
+    /// device, and so must the buffers this update reads: a parameter converted
+    /// after an earlier step left them behind. No parameter, frozen or not, may
+    /// be visited twice. In particular a non-frozen parameter with no gradient
+    /// is [`Error::MissingGrad`] naming its path, never a silent skip.
     ///
     /// Hyperparameters are range-checked here, before a single `Param::set`. The
     /// kernel checks them too, but it runs once per parameter *during* the
@@ -338,7 +347,8 @@ impl<R: Rule> Engine<R> {
                 frozen.insert(key, path.to_string());
                 return;
             }
-            let Some(clock) = self.param_steps(param).checked_add(1) else {
+            let state = self.state.get(&key);
+            let Some(clock) = state.map_or(0, |state| state.clock).checked_add(1) else {
                 exhausted.get_or_insert_with(|| path.to_string());
                 return;
             };
@@ -354,7 +364,11 @@ impl<R: Rule> Engine<R> {
             if rejected.is_some() {
                 return;
             }
-            if let Err(error) = check_gradient(op, path, param, grads) {
+            let checked = check_gradient(op, path, param, grads).and_then(|()| match state {
+                Some(state) => check_buffers::<R>(op, param.value(), &state.buffers, hyper),
+                None => Ok(()),
+            });
+            if let Err(error) = checked {
                 rejected = Some(error);
                 return;
             }
@@ -603,6 +617,30 @@ fn check_gradient(op: &'static str, path: &str, param: &Param, grads: &Grads) ->
             },
             error => error,
         })
+}
+
+/// Require the buffers the next update reads to match the parameter, in its
+/// accumulation dtype.
+fn check_buffers<R: Rule>(
+    op: &'static str,
+    value: &Tensor,
+    buffers: &R::Buffers,
+    hyper: R::Hyper,
+) -> Result<()> {
+    let expected = value.dtype().accumulation_dtype();
+    let read = R::read_by_update(buffers, hyper, value.dtype());
+    for buffer in read.into_iter().flatten() {
+        if buffer.dtype() != expected {
+            return Err(Error::dtype_mismatch(op, expected, buffer.dtype()));
+        }
+        if buffer.device() != value.device() {
+            return Err(Error::device_mismatch(op, value.device(), buffer.device()));
+        }
+        if buffer.dims() != value.dims() {
+            return Err(Error::shape_mismatch(op, value.dims(), buffer.dims()));
+        }
+    }
+    Ok(())
 }
 
 /// Prove that the mutable walk reaches exactly the planned parameters, each

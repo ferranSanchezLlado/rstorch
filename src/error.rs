@@ -339,12 +339,12 @@ const _: () = {
 /// [`Error::Unsupported`] and [`Error::IndexOutOfBounds`] — which the module
 /// docs place in the *execution* half and straddling both respectively, but
 /// which a layer declining a dtype or rejecting an index argument raises just
-/// as directly — plus the three message-carrying wrappers.
-/// [`Error::NotTraced`], [`Error::NonFiniteGrad`], [`Error::NotDifferentiable`],
-/// [`Error::MissingGrad`] and [`Error::Backend`] have no constructor on purpose:
-/// they report on the autograd engine and on backend internals, which only this
-/// crate owns. [`Error::Io`] is built with
-/// `From<std::io::Error>`.
+/// as directly — plus [`Error::MissingGrad`], which an optimizer written
+/// outside the crate reports like the built-in ones, and the three
+/// message-carrying wrappers. [`Error::NotTraced`], [`Error::NonFiniteGrad`],
+/// [`Error::NotDifferentiable`] and [`Error::Backend`] have no constructor on
+/// purpose: they report on the autograd engine and on backend internals, which
+/// only this crate owns. [`Error::Io`] is built with `From<std::io::Error>`.
 impl Error {
     /// Two shapes were incompatible for `op`.
     pub fn shape_mismatch(op: &'static str, lhs: impl Into<Shape>, rhs: impl Into<Shape>) -> Error {
@@ -403,6 +403,15 @@ impl Error {
     /// copying through the host: a missing kernel is loud, never silent.
     pub fn unsupported(op: &'static str, device: Device, dtype: DType) -> Error {
         Error::Unsupported { op, device, dtype }
+    }
+
+    /// `op` needs a gradient for the non-frozen parameter at the dotted path
+    /// `path`, and the backward pass produced none.
+    pub fn missing_grad(op: &'static str, path: impl Into<String>) -> Error {
+        Error::MissingGrad {
+            op,
+            path: path.into(),
+        }
     }
 
     /// A scalar or argument precondition of `op` was violated. The catch-all
@@ -795,6 +804,11 @@ mod tests {
         assert_eq!(
             Error::unsupported("erf", Device::Cpu, DType::Bool).to_string(),
             "erf: unsupported on cpu for dtype bool"
+        );
+        assert_eq!(
+            Error::missing_grad("step", "fc1.weight").to_string(),
+            "step: missing gradient for non-frozen parameter `fc1.weight` \
+             (was it used under a recording Mode?)"
         );
         assert_eq!(
             Error::invalid_arg("dropout", "p must be in [0, 1)").to_string(),

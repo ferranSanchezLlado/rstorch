@@ -1303,7 +1303,7 @@ impl BackendOps for CudaBackend {
 
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         // `Pow` has no PTX kernel yet — a loud decline, not a silent CPU
-        // fallback, matching Metal and WGPU.
+        // fallback.
         if lhs.dtype() == DType::Bool || matches!(op, BinaryOp::Pow) {
             return Err(unsupported("binary", lhs));
         }
@@ -1345,7 +1345,7 @@ impl BackendOps for CudaBackend {
         if x.dtype() == DType::Bool
             || (x.dtype() == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs))
             // No PTX kernel yet for these — a loud decline, not a silent CPU
-            // fallback, matching Metal and WGPU.
+            // fallback.
             || matches!(
                 op,
                 UnaryOp::Sign
@@ -1459,8 +1459,7 @@ impl BackendOps for CudaBackend {
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         supported("reduce", x.dtype(), x.device())?;
         check_axis("reduce", x, axis)?;
-        // `Prod` has no PTX reduction kernel yet — a loud decline, matching
-        // Metal and WGPU.
+        // `Prod` has no PTX reduction kernel yet — a loud decline.
         if x.dtype() == DType::Bool || matches!(op, ReduceOp::Prod) {
             return Err(unsupported("reduce", x));
         }

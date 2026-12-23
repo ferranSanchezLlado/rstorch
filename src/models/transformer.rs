@@ -590,13 +590,9 @@ impl DecoderTransformer {
             .lookup(token_ids, mode)?
             .add(&self.position_embedding.lookup(&positions, mode)?)?;
         // The new positions are the last rows of the full causal mask: each is
-        // blocked from what comes after it. A single one needs no mask. Built on
-        // the host because WGPU has no kernel for `Tensor::causal_mask`.
+        // blocked from what comes after it. A single one needs no mask.
         let mask = if sequence > 1 {
-            let blocked = (start..end)
-                .flat_map(|query| (0..end).map(move |key| key > query))
-                .collect::<Vec<bool>>();
-            Some(Tensor::from_vec(blocked, [sequence, end], &device)?)
+            Some(Tensor::causal_mask_from(start, end, &device)?)
         } else {
             None
         };
@@ -666,13 +662,14 @@ impl DecoderTransformer {
     /// Sample up to [`max_new_tokens`](GenerateOptions::max_new_tokens) tokens
     /// after each row of `prompt`, stopping early at a stop token.
     ///
-    /// Returns the new ids of each row, without the prompt and including the
-    /// stop token that ended it, so rows may differ in length. `on_token` is
-    /// called with the row and the id of every token as soon as it is chosen;
-    /// returning [`ControlFlow::Break`] ends that row. Each row samples from its
-    /// own stream, split off `rng`, so its draws do not depend on the other rows.
-    /// See [`generate_tokens`] for the details, and to generate from another kind
-    /// of model.
+    /// Returns the new ids of each row, ready for
+    /// [`Tokenizer::decode`](crate::text::Tokenizer::decode), without the prompt
+    /// and including the stop token that ended it, so rows may differ in length.
+    /// `on_token` is called with the row and the id of every token as soon as it
+    /// is chosen; returning [`ControlFlow::Break`] ends that row. Each row samples
+    /// from its own stream, split off `rng`, so its draws do not depend on the
+    /// other rows. See [`generate_tokens`] for the details, and to generate from
+    /// another kind of model.
     ///
     /// # Errors
     ///
@@ -687,20 +684,24 @@ impl DecoderTransformer {
     /// use std::ops::ControlFlow;
     ///
     /// use rstorch::models::{DecoderTransformer, GenerateOptions, TransformerConfig};
+    /// use rstorch::text::{CharTokenizer, Tokenizer};
     /// use rstorch::{Device, Rng, Tensor};
     ///
     /// let mut rng = Rng::seed(0);
-    /// let config = TransformerConfig::new(16, 32, 4, 2, 1);
+    /// let tokenizer = CharTokenizer::from_text("hello world");
+    /// let config = TransformerConfig::new(tokenizer.vocab_size(), 32, 4, 2, 1);
     /// let mut model = DecoderTransformer::new(config, &Device::Cpu, &mut rng)?;
-    /// let prompt = Tensor::from_vec(vec![1i64, 2, 3], [1, 3], &Device::Cpu)?;
     /// let options = GenerateOptions::new(20).with_temperature(0.8).with_top_k(5);
     ///
-    /// let rows = model.generate_with(&prompt, &options, &mut rng, None)?;
-    /// assert_eq!(rows[0].len(), 20);
+    /// let prompt = tokenizer.encode("hell", false)?;
+    /// let prompt = Tensor::index_vec(&prompt, &Device::Cpu)?.unsqueeze(0)?;
+    /// let until_end = options.clone().with_stop_tokens(tokenizer.eos_id().as_slice());
+    /// let rows = model.generate_with(&prompt, &until_end, &mut rng, None)?;
+    /// println!("hell{}", tokenizer.decode(&rows[0])?);
     ///
     /// // Print tokens as they arrive, and give up after three.
     /// let mut count = 0;
-    /// let mut print = |_row: usize, id: i64| {
+    /// let mut print = |_row: usize, id: usize| {
     ///     print!("{id} ");
     ///     count += 1;
     ///     if count == 3 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
@@ -714,8 +715,8 @@ impl DecoderTransformer {
         prompt: &Tensor,
         options: &GenerateOptions,
         rng: &mut Rng,
-        on_token: Option<&mut dyn FnMut(usize, i64) -> ControlFlow<()>>,
-    ) -> Result<Vec<Vec<i64>>> {
+        on_token: Option<&mut dyn FnMut(usize, usize) -> ControlFlow<()>>,
+    ) -> Result<Vec<Vec<usize>>> {
         let total = self.check_generation(
             prompt,
             options.max_new_tokens(),

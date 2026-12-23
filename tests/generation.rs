@@ -39,7 +39,7 @@ fn ids(values: &[i64], batch: usize, device: &Device) -> Tensor {
 
 const PROMPT: [i64; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
 /// What greedy decoding appends to each row of [`PROMPT`].
-const GREEDY: [[i64; 8]; 2] = [
+const GREEDY: [[usize; 8]; 2] = [
     [19, 17, 25, 19, 1, 15, 21, 15],
     [19, 17, 25, 19, 1, 25, 15, 4],
 ];
@@ -49,7 +49,10 @@ fn greedy_generation_is_pinned() {
     for device in devices() {
         let prompt = ids(&PROMPT, 2, &device);
         let mut model = model(&device);
-        let expected = [&PROMPT[..4], &GREEDY[0], &PROMPT[4..], &GREEDY[1]].concat();
+        let expected = {
+            let new = GREEDY.map(|row| row.map(|id| id as i64));
+            [&PROMPT[..4], &new[0], &PROMPT[4..], &new[1]].concat()
+        };
 
         let tokens = model.generate(&prompt, 8).unwrap();
         assert_eq!(tokens.dims(), &[2, 12]);
@@ -102,7 +105,7 @@ fn generation_stops_at_a_stop_token_or_when_the_callback_says_so() {
     assert_eq!(rows, [&GREEDY[0][..3]]);
 
     let mut streamed = Vec::new();
-    let mut on_token = |row: usize, id: i64| {
+    let mut on_token = |row: usize, id: usize| {
         assert_eq!(row, 0);
         streamed.push(id);
         if streamed.len() == 5 {

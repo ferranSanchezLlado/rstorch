@@ -655,10 +655,8 @@ impl Loader<'_, '_> {
         let nodes = self.nodes;
         for output in &nodes[id].outputs {
             self.check(output, value.dtype(), value.dims())?;
-            let mut value = value.clone();
-            if self.cast_floats {
-                value = value.cast_float(self.current[output.as_str()].dtype())?;
-            }
+            // The dtypes can only differ here if `cast_floats` allowed it.
+            let value = value.cast_float(self.current[output.as_str()].dtype())?;
             self.tensors.insert(output.clone(), value);
         }
         Ok(())

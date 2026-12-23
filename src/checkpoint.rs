@@ -83,11 +83,12 @@ impl HostTensor {
     /// are floats, so a float never becomes an integer (or the reverse) by
     /// accident.
     ///
-    /// Done on the host because no backend is guaranteed to cast between every
-    /// pair of float dtypes.
-    pub(crate) fn cast_float(self, to: DType) -> Result<HostTensor> {
+    /// Rounds as [`Tensor::to_dtype`] does, but straight from bytes to bytes:
+    /// going through a tensor would hold several more copies of a weight that
+    /// may barely fit.
+    pub(crate) fn cast_float(&self, to: DType) -> Result<HostTensor> {
         if self.dtype() == to || !self.dtype().is_float() || !to.is_float() {
-            return Ok(self);
+            return Ok(self.clone());
         }
         // `f64` represents every value of the narrower floats exactly.
         let bytes = match self.dtype() {

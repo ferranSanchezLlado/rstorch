@@ -17,7 +17,7 @@
 //! Files live in the same cache as the bundled datasets, under
 //! `<root>/huggingface/models--<owner>--<name>/<revision>/<file>`, or
 //! `datasets--…` for a [dataset repository](HfRepo::dataset). `<root>` is
-//! [`DatasetHub::default_cache`] unless [`cache`](HfRepo::cache) says
+//! [`DatasetHub::default_cache`] unless [`with_cache`](HfRepo::with_cache) says
 //! otherwise. A `/` or any other unusual character in the revision is
 //! percent-encoded, so a revision is always one directory.
 //!
@@ -26,7 +26,7 @@
 //! A cached file is never looked up again, so it stays what the revision was on
 //! the day of the download. `main`, the default, can move: files fetched months
 //! apart may come from different commits. Pin a commit hash with
-//! [`revision`](HfRepo::revision) for reproducible results, and delete
+//! [`with_revision`](HfRepo::with_revision) for reproducible results, and delete
 //! [`path`](HfRepo::path) to refresh one file.
 //!
 //! # Interrupted and concurrent downloads
@@ -73,7 +73,7 @@ const EXPIRED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 ///
 /// // A commit hash instead of a branch makes the result reproducible.
 /// let repo = HfRepo::new("openai-community/gpt2")
-///     .revision("607a30d783dfa663caf39e06633721c8d4cfcd7e");
+///     .with_revision("607a30d783dfa663caf39e06633721c8d4cfcd7e");
 /// let weights = repo.get_with_progress("model.safetensors", |done, total| {
 ///     eprint!("\r{}%", done * 100 / total.max(1));
 /// })?;
@@ -94,8 +94,8 @@ const EXPIRED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// `https://huggingface.co` (for a mirror), and `HF_TOKEN` is the access token
 /// that private and gated repositories need. The token is sent to the endpoint
 /// only, never to the storage host it redirects to, and appears in neither
-/// error messages nor the `Debug` output. An empty [`token`](Self::token) opts
-/// out of an inherited `HF_TOKEN`.
+/// error messages nor the `Debug` output. Passing an empty
+/// one to [`with_token`](Self::with_token) opts out of an inherited `HF_TOKEN`.
 #[derive(Clone)]
 pub struct HfRepo {
     kind: RepoKind,
@@ -143,7 +143,7 @@ impl HfRepo {
     /// Prefer a commit hash when the result has to be reproducible: a branch
     /// can move, and a cached file is not checked against the Hub again.
     #[must_use]
-    pub fn revision(mut self, revision: impl Into<String>) -> HfRepo {
+    pub fn with_revision(mut self, revision: impl Into<String>) -> HfRepo {
         self.revision = revision.into();
         self
     }
@@ -151,7 +151,7 @@ impl HfRepo {
     /// Download from `endpoint` instead of `HF_ENDPOINT` or
     /// `https://huggingface.co`.
     #[must_use]
-    pub fn endpoint(mut self, endpoint: impl Into<String>) -> HfRepo {
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> HfRepo {
         self.endpoint = endpoint.into();
         self
     }
@@ -159,14 +159,14 @@ impl HfRepo {
     /// Authenticate with `token` instead of `HF_TOKEN`, or, if it is empty,
     /// not at all.
     #[must_use]
-    pub fn token(mut self, token: impl Into<String>) -> HfRepo {
+    pub fn with_token(mut self, token: impl Into<String>) -> HfRepo {
         self.token = Some(token.into()).filter(|token| !token.is_empty());
         self
     }
 
     /// Store files under `cache` instead of [`DatasetHub::default_cache`].
     #[must_use]
-    pub fn cache(mut self, cache: DatasetHub) -> HfRepo {
+    pub fn with_cache(mut self, cache: DatasetHub) -> HfRepo {
         self.cache = cache;
         self
     }
@@ -233,8 +233,8 @@ impl HfRepo {
     /// compared with the Hub, where a branch such as the default `main` may
     /// have moved on, and unlike the files of
     /// [`DatasetHub::ensure_resource`] it is not hashed again. Pin a commit
-    /// hash with [`revision`](Self::revision) for reproducibility, and delete
-    /// [`path`](Self::path) to refresh the file.
+    /// hash with [`with_revision`](Self::with_revision) for reproducibility, and
+    /// delete [`path`](Self::path) to refresh the file.
     ///
     /// # Errors
     ///
