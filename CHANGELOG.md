@@ -83,6 +83,18 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   infinity bans its token.
 - `DecoderTransformer::prefill` runs a whole prompt through the model in one
   pass and fills the key/value cache.
+- `ModuleExt::freeze` and `unfreeze` select parameters by dotted path and return
+  how many matched, and `num_trainable_params` counts what is left to train.
+  Parameters inside the built-in layers could not be frozen before.
+- `ModuleExt::for_each_param` and `for_each_param_mut` visit every `Param` with
+  its path, for weight averaging, per-layer gradient logging, or an optimizer of
+  your own. See `examples/custom_optimizer.rs`.
+  Compatibility: a module type with an inherent `&mut self` method named
+  `freeze`, `unfreeze`, `for_each_param`, `for_each_param_mut` or
+  `num_trainable_params`, or an extension trait with such a method in scope next
+  to the prelude, may need a qualified call such as `MyModel::freeze(&mut model)`.
+- `Error::missing_grad` builds `Error::MissingGrad`, for optimizers written
+  outside the crate.
 
 ### Changed
 
@@ -195,6 +207,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   `visit_mut` reports a parameter under a different path than `visit` is
   rejected before anything is updated, and one whose `visit_mut` changes while
   the update runs is an error instead of a silent partial step.
+- A parameter whose dtype or device changed after an optimizer step makes the
+  next step fail before anything is updated. The mismatch with its moments used
+  to surface only after the parameters before it had been updated.
 - An `Sgd` momentum too small for the accumulation dtype counts as zero
   everywhere. It used to fail the step with an `Error::Backend` after earlier
   parameters had already been updated.
