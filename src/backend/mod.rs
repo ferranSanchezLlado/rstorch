@@ -174,6 +174,10 @@ pub(crate) enum UnaryOp {
     /// Error function `erf(x)`: the primitive [`Gelu`](UnaryOp::Gelu) is
     /// built from, exposed on its own.
     Erf,
+    /// `ln(1 + exp(x))`, accurate in both tails.
+    Softplus,
+    /// `exp(x) - 1`, accurate near zero.
+    Expm1,
 }
 
 /// Element-wise comparisons; every variant produces a [`Bool`](DType::Bool)
@@ -358,11 +362,10 @@ pub(crate) trait BackendOps: Send + Sync {
     /// `f64` and narrowed by the kernel.
     fn full(&self, len: usize, dtype: DType, value: f64) -> Result<Storage>;
 
-    /// Cast `x` to dtype `to`. Implemented lanes are `F32↔I64`, `F32↔Bool`,
-    /// `I64↔Bool`, plus F16/BF16 with F32, each other, I64, and Bool. F64
-    /// conversion remains outside the current cast scope. An unimplemented
-    /// lane is [`Error::Unsupported`](crate::Error::Unsupported), never a
-    /// silent reinterpretation.
+    /// Cast `x` to dtype `to`. The CPU converts between every pair of dtypes;
+    /// an accelerator converts between the ones it stores. Any other lane is
+    /// [`Error::Unsupported`](crate::Error::Unsupported), never a silent
+    /// reinterpretation.
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage>;
 
     /// Element-wise binary op over two **pre-broadcast, shape-identical**
@@ -395,6 +398,25 @@ pub(crate) trait BackendOps: Send + Sync {
     /// The empty-reduction policy is enforced by the op
     /// layer before calling.
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage>;
+
+    /// The sum of every element of `x`, or their mean, as one element.
+    ///
+    /// Optional, like [`cumsum`](BackendOps::cumsum): a backend that keeps this
+    /// default has the op layer [`reduce`](BackendOps::reduce) axis by axis,
+    /// which rounds to the accumulation dtype between axes.
+    fn total(&self, x: View<'_>, _mean: bool) -> Result<Storage> {
+        Err(crate::Error::unsupported("reduce", x.device(), x.dtype()))
+    }
+
+    /// Running total of `x` along `axis` (pre-resolved), in `x`'s shape:
+    /// inclusive prefix sums, or suffix sums when `reverse`.
+    ///
+    /// Optional, like [`fused`](BackendOps::fused): a backend without a scan
+    /// kernel keeps this default and the op layer composes the scan from its
+    /// other entry points. Only the CPU has one today.
+    fn cumsum(&self, x: View<'_>, _axis: usize, _reverse: bool) -> Result<Storage> {
+        Err(crate::Error::unsupported("cumsum", x.device(), x.dtype()))
+    }
 
     /// Index-producing reduction (`argmax`/`argmin`) along `axis`, returning
     /// an [`I64`](DType::I64) tensor.
@@ -508,7 +530,7 @@ impl BackendOps for CpuBackend {
         cpu::host::full(len, dtype, value)
     }
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage> {
-        cpu::host::cast(x, to)
+        Ok(cpu::host::cast(x, to))
     }
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         #[cfg(test)]
@@ -536,6 +558,12 @@ impl BackendOps for CpuBackend {
     }
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         cpu::reduce::reduce(op, x, axis)
+    }
+    fn total(&self, x: View<'_>, mean: bool) -> Result<Storage> {
+        cpu::reduce::total(x, mean)
+    }
+    fn cumsum(&self, x: View<'_>, axis: usize, reverse: bool) -> Result<Storage> {
+        cpu::reduce::cumsum(x, axis, reverse)
     }
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         cpu::reduce::arg_reduce(op, x, axis)
@@ -581,6 +609,22 @@ impl BackendOps for CpuBackend {
         #[cfg(test)]
         launches::note(format_args!("{op:?}{scalars:?}"));
         cpu::fused::fused(op, inputs, scalars)
+    }
+}
+
+/// Run a numerics test on the CPU and on each accelerator this build has,
+/// unless its `RSTORCH_SKIP_*_TESTS` variable is set. Metal runs take the
+/// hardware lane, because other tests there count what crosses the host.
+#[cfg(test)]
+pub(crate) fn for_each_test_device(test: impl Fn(Device)) {
+    test(Device::Cpu);
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(_lane) = metal::tests::hardware_lane() {
+        test(Device::Metal(0));
+    }
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    if wgpu::tests::adapter_available() {
+        test(Device::Wgpu(0));
     }
 }
 

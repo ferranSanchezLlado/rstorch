@@ -1,3 +1,7 @@
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[path = "common/metal.rs"]
+mod gpu;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -500,5 +504,143 @@ fn reduced_gradients_reach_the_optimizer_without_narrowing() {
             "{dtype}: the velocity holds {stored}, so the gradient was narrowed to \
              {dtype} before the optimizer saw it (exact gradient is 2049)"
         );
+    }
+}
+
+/// Every statistic here squares its input, and 300² does not fit in `F16`.
+/// The results do, so each must match the same computation carried out in F32.
+/// `BF16` has the range but only eight bits, which the squares must not lose.
+fn reduced_statistics_match_f32(device: &Device, reduced: DType) -> Result<()> {
+    let loud = [300.0f32, 300.0, -300.0, 400.0];
+    // Squared deviations up to 262.5², but a variance `F16` can hold.
+    let spread = [-250.0f32, 100.0, 100.0, 100.0];
+    let tolerance = if reduced == DType::F16 { 2e-3 } else { 1e-2 };
+    let check_on =
+        |input: &[f32], what: &str, f: &dyn Fn(&Tensor) -> Result<Tensor>| -> Result<()> {
+            let run = |dtype: DType| -> Result<Vec<f32>> {
+                let x = Tensor::from_vec(input.to_vec(), [1, 1, 2, 2], device)?
+                    .to_dtype(dtype)?
+                    .traced()?;
+                let out = f(&x)?;
+                assert_eq!(out.dtype(), dtype, "{what}");
+                // An uneven readout, so a normalization's gradient is not zero.
+                let weights = (0..out.num_elements()).map(|i| 0.25 + i as f32);
+                let weights = Tensor::from_vec(weights.collect(), out.dims(), device)?;
+                let readout = out.mul(&weights.to_dtype(dtype)?)?.sum_all()?;
+                let grad = readout.backward()?.wrt_input(&x)?;
+                let mut values = out.to_dtype(DType::F32)?.to_vec::<f32>()?;
+                values.extend(grad.to_dtype(DType::F32)?.to_vec::<f32>()?);
+                Ok(values)
+            };
+            for (got, want) in run(reduced)?.into_iter().zip(run(DType::F32)?) {
+                assert!(
+                    (got - want).abs() <= tolerance * want.abs() + 1e-5,
+                    "{what} {reduced} on {device}: {got} vs {want}"
+                );
+            }
+            Ok(())
+        };
+
+    let check = |what: &str, f: &dyn Fn(&Tensor) -> Result<Tensor>| check_on(&loud, what, f);
+
+    check_on(&spread, "var_all", &|x| x.var_all())?;
+    check_on(&spread, "var", &|x| x.reshape([4])?.var(0))?;
+    check_on(&spread, "var_keepdim", &|x| {
+        x.reshape([4, 1])?.var_keepdim(0)
+    })?;
+    check("norm", &|x| x.norm(3, 2.0))?;
+    check("norm_all", &|x| x.norm_all(2.0))?;
+    check("std", &|x| x.std(3))?;
+    check("std_keepdim", &|x| x.std_keepdim(3))?;
+    check("std_all", &|x| x.std_all())?;
+    check("rms_norm", &|x| {
+        let mut layer = nn::RMSNorm::new([2, 2], device)?;
+        layer.to_dtype(x.dtype())?;
+        layer.forward(x, Mode::TRAIN)
+    })?;
+    check("layer_norm", &|x| {
+        let mut layer = nn::LayerNorm::new([2, 2], device)?;
+        layer.to_dtype(x.dtype())?;
+        layer.forward(x, Mode::TRAIN)
+    })?;
+    for mode in [Mode::TRAIN, Mode::EVAL.recorded()] {
+        check("batch_norm", &|x| {
+            let mut layer = nn::BatchNorm2d::new(1, device)?;
+            layer.to_dtype(x.dtype())?;
+            // Eval needs realistic statistics to divide by.
+            layer.forward(x, Mode::TRAIN)?;
+            layer.forward(x, mode)
+        })?;
+    }
+
+    // The running estimate keeps its dtype and holds the finite moving average.
+    let mut layer = nn::BatchNorm2d::new(1, device)?;
+    layer.to_dtype(reduced)?;
+    let x = Tensor::from_vec(vec![300.0f32, 300.0, -300.0, -300.0], [1, 1, 2, 2], device)?;
+    layer.forward(&x.to_dtype(reduced)?, Mode::TRAIN)?;
+    let var = layer.running_var();
+    assert_eq!(var.dtype(), reduced);
+    assert!((var.item()? - 12_000.9).abs() < 64.0, "{var:?}");
+
+    // An eps below F16's smallest subnormal still guards a zero row.
+    let mut layer = nn::RMSNorm::with_eps([2], 1e-8, device)?;
+    layer.to_dtype(reduced)?;
+    let out = layer.forward(&Tensor::zeros([1, 2], reduced, device)?, Mode::EVAL)?;
+    let out = out.to_dtype(DType::F32)?.to_vec::<f32>()?;
+    assert_eq!(out, vec![0.0, 0.0]);
+
+    // One loud residual in a quiet batch: 80 000 itself is past F16, but
+    // 80 000² / 100 000 = 64 000 is not, and neither is the gradient.
+    let one_loud = |value: f32| {
+        let mut data = vec![0.0f32; 100_000];
+        data[0] = value;
+        Tensor::from_vec(data, [100_000], device)?.to_dtype(reduced)
+    };
+    let pred = one_loud(4e4)?.traced()?;
+    let loss = pred.mse_loss(&one_loud(-4e4)?)?;
+    assert_eq!(loss.dtype(), reduced);
+    assert!((loss.item()? / 64_000.0 - 1.0).abs() < f64::from(tolerance));
+    let grad = loss.backward()?.wrt_input(&pred)?.to_dtype(DType::F32)?;
+    assert!((grad.to_vec::<f32>()?[0] / 1.6 - 1.0).abs() < tolerance);
+
+    // A residual that needs more bits than either operand.
+    let target = Tensor::full([1], -(2f64.powi(-11)), reduced, device)?;
+    let loss = target.ones_like()?.mse_loss(&target)?.item()?;
+    let want = if reduced == DType::F16 {
+        1.000_976_562_5
+    } else {
+        1.0
+    };
+    assert_eq!(loss, want);
+    Ok(())
+}
+
+#[test]
+fn reduced_statistics_do_not_overflow() {
+    for dtype in [DType::F16, DType::BF16] {
+        reduced_statistics_match_f32(&Device::Cpu, dtype).unwrap();
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn f16_statistics_do_not_overflow_on_metal() {
+    if gpu::available() {
+        reduced_statistics_match_f32(&Device::Metal(0), DType::F16).unwrap();
+    }
+}
+
+/// Widening inside a layer must not turn into an implicit promotion.
+#[test]
+fn normalization_layers_still_reject_mixed_dtypes() {
+    use rstorch::Error::DTypeMismatch;
+    let x = Tensor::ones([1, 1, 2, 2], DType::F16, &Device::Cpu).unwrap();
+    let mut rms = nn::RMSNorm::new([2], &Device::Cpu).unwrap();
+    let mut layer = nn::LayerNorm::new([2, 2], &Device::Cpu).unwrap();
+    let mut batch = nn::BatchNorm2d::new(1, &Device::Cpu).unwrap();
+    for mode in [Mode::TRAIN, Mode::EVAL] {
+        assert!(matches!(rms.forward(&x, mode), Err(DTypeMismatch { .. })));
+        assert!(matches!(layer.forward(&x, mode), Err(DTypeMismatch { .. })));
+        assert!(matches!(batch.forward(&x, mode), Err(DTypeMismatch { .. })));
     }
 }

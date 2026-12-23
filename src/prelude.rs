@@ -12,13 +12,16 @@ pub use crate::nn::{BatchNorm2d, LayerNorm, RMSNorm};
 // Optimizers commonly used in the examples.
 pub use crate::optim::{Adam, AdamW, Sgd};
 
-pub use crate::text::{BpeTokenizer, CharTokenizer, Tokenizer};
+pub use crate::text::{BpeTokenizer, ByteLevelBpe, CharTokenizer, Tokenizer};
 
 // In-memory datasets and the data loader.
 pub use crate::data::{DataLoader, Dataset, TensorDataset, VecDataset};
 
 // Attention and embedding layers.
 pub use crate::nn::{AttentionInput, Embedding, MultiHeadAttention};
+
+// Recurrent layers.
+pub use crate::nn::{Gru, Lstm, LstmState, RecurrentConfig, RecurrentInput, Rnn};
 
 // The trait and derive macro intentionally share the name `Module`.
 pub use crate::Module;

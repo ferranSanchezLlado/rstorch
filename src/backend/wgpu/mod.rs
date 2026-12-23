@@ -676,7 +676,9 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         | UnaryOp::Floor
         | UnaryOp::Ceil
         | UnaryOp::Round
-        | UnaryOp::Erf => {
+        | UnaryOp::Erf
+        | UnaryOp::Softplus
+        | UnaryOp::Expm1 => {
             unreachable!("guarded by the caller")
         }
     }
@@ -1143,6 +1145,8 @@ impl BackendOps for WgpuBackend {
                 | UnaryOp::Ceil
                 | UnaryOp::Round
                 | UnaryOp::Erf
+                | UnaryOp::Softplus
+                | UnaryOp::Expm1
         ) {
             return Err(Error::unsupported("unary", x.device(), dtype));
         }
@@ -1723,10 +1727,10 @@ impl BackendOps for WgpuBackend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn adapter_available() -> bool {
+    pub(crate) fn adapter_available() -> bool {
         if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
             eprintln!("skipping WGPU hardware test: RSTORCH_SKIP_WGPU_TESTS is set");
             return false;
