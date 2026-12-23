@@ -35,6 +35,10 @@ const COMMIT_THRESHOLD: usize = 64;
 const TARGET_THREADS_PER_GROUP: usize = 256;
 const PARALLEL_REDUCTION_WIDTH: usize = 256;
 const MAX_GRID_SIZE: usize = u32::MAX as usize;
+/// Most factors of one product a command buffer multiplies. They go in order on
+/// a single thread, so this many take about a tenth of a second on an M4 Pro,
+/// and a command buffer that runs for seconds may be killed.
+const PRODUCT_SEGMENT: usize = 1 << 20;
 type ContextResult = std::result::Result<Arc<Context>, String>;
 type ContextRegistry = Mutex<HashMap<usize, ContextResult>>;
 struct MetalObject<P: ?Sized>(Retained<ProtocolObject<P>>);
@@ -1649,6 +1653,107 @@ impl MetalBackend {
         ])
     }
 
+    /// One reduction dispatch. With `resume`, a product carries on from what
+    /// `output` holds.
+    fn reduce_into(
+        &self,
+        op: ReduceOp,
+        x: View<'_>,
+        axis: usize,
+        output: &MetalStorage,
+        resume: bool,
+    ) -> Result<()> {
+        let context = context(self.ordinal)?;
+        check_context("reduce", &context, &[x])?;
+        let input = metal_storage("reduce", self.ordinal, x)?;
+        let len = output.len;
+        // A product is never parallel: regrouped factors can overflow in one
+        // part and underflow in another, turning a finite answer into `inf * 0`.
+        let parallel = !matches!(op, ReduceOp::Prod)
+            && matches!(x.dtype(), DType::F16 | DType::F32)
+            && x.layout().dims()[axis] >= 64;
+        let pipe = pipeline_typed(
+            &context,
+            if parallel {
+                "reduce_parallel"
+            } else {
+                "reduce"
+            },
+            x.dtype(),
+        )?;
+        let code = match op {
+            ReduceOp::Sum => 0,
+            ReduceOp::Mean => 1,
+            ReduceOp::Max => 2,
+            ReduceOp::Min => 3,
+            ReduceOp::Prod => 4,
+        };
+        let resources = [&input.buffer, &output.buffer];
+        let set_args = |encoder: &MetalEncoderRef| {
+            encoder.set_buffer(0, Some(&input.buffer), 0);
+            encoder.set_buffer(1, Some(&output.buffer), 0);
+            layout_args(encoder, 2, x.layout());
+            set_bytes(encoder, 6, &[len as u64]);
+            set_bytes(encoder, 7, &[axis as u32]);
+            set_bytes(encoder, 8, &[code]);
+            set_bytes(encoder, 9, &[u32::from(resume)]);
+        };
+        if parallel && len != 0 {
+            encode_threadgroups(
+                &context,
+                &pipe,
+                MTLSize {
+                    width: len,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: PARALLEL_REDUCTION_WIDTH,
+                    height: 1,
+                    depth: 1,
+                },
+                &resources,
+                set_args,
+            )?;
+        } else {
+            encode(&context, &pipe, len, &resources, set_args)?;
+        }
+        Ok(())
+    }
+
+    /// `prod` along an axis too long for one command buffer: every `segment`
+    /// elements get their own, which multiplies on from the last one's result.
+    /// The factors keep their order, so the result has the bits a single
+    /// dispatch would give.
+    fn long_product(&self, x: View<'_>, axis: usize, segment: usize) -> Result<Storage> {
+        let context = context(self.ordinal)?;
+        let (layout, count) = (x.layout(), x.layout().dims()[axis]);
+        // F16 products run in F32 and are rounded once, at the end.
+        let half = x.dtype() == DType::F16;
+        let dtype = if half { DType::F32 } else { x.dtype() };
+        let len = reduced_len(layout, axis);
+        let output = output_for(&context, dtype, len)?;
+        for start in (0..count).step_by(segment) {
+            let part = layout.narrow(axis, start, segment.min(count - start))?;
+            let part = View::new(x.storage(), &part);
+            let wide = half.then(|| self.cast(part, dtype)).transpose()?;
+            let dense = Layout::contiguous(part.layout().dims())?;
+            let part = wide.as_ref().map_or(part, |wide| View::new(wide, &dense));
+            self.reduce_into(ReduceOp::Prod, part, axis, &output, start != 0)?;
+            commit_open(
+                &mut context
+                    .submission
+                    .lock()
+                    .expect("Metal submission state poisoned"),
+            );
+        }
+        let product = Storage::Metal(output);
+        if half {
+            return self.cast(View::new(&product, &Layout::contiguous([len])?), DType::F16);
+        }
+        Ok(product)
+    }
+
     /// `simdgroup_matrix` allows the `gemm` shader, which needs GPU support.
     fn matmul_with(&self, lhs: View<'_>, rhs: View<'_>, simdgroup_matrix: bool) -> Result<Storage> {
         let dtype = same_dtype("matmul", &[lhs, rhs])?;
@@ -2218,61 +2323,12 @@ impl BackendOps for MetalBackend {
         if x.dtype() == DType::Bool {
             return Err(unsupported("reduce", x));
         }
-        let context = context(self.ordinal)?;
-        check_context("reduce", &context, &[x])?;
-        let input = metal_storage("reduce", self.ordinal, x)?;
-        let len = reduced_len(x.layout(), axis);
-        let output = output_for(&context, x.dtype(), len)?;
-        // A product is never split: regrouped factors can overflow in one part
-        // and underflow in another, turning a finite answer into `inf * 0`.
-        let parallel = !matches!(op, ReduceOp::Prod)
-            && matches!(x.dtype(), DType::F16 | DType::F32)
-            && x.layout().dims()[axis] >= 64;
-        let pipe = pipeline_typed(
-            &context,
-            if parallel {
-                "reduce_parallel"
-            } else {
-                "reduce"
-            },
-            x.dtype(),
-        )?;
-        let code = match op {
-            ReduceOp::Sum => 0,
-            ReduceOp::Mean => 1,
-            ReduceOp::Max => 2,
-            ReduceOp::Min => 3,
-            ReduceOp::Prod => 4,
-        };
-        let resources = [&input.buffer, &output.buffer];
-        let set_args = |encoder: &MetalEncoderRef| {
-            encoder.set_buffer(0, Some(&input.buffer), 0);
-            encoder.set_buffer(1, Some(&output.buffer), 0);
-            layout_args(encoder, 2, x.layout());
-            set_bytes(encoder, 6, &[len as u64]);
-            set_bytes(encoder, 7, &[axis as u32]);
-            set_bytes(encoder, 8, &[code]);
-        };
-        if parallel && len != 0 {
-            encode_threadgroups(
-                &context,
-                &pipe,
-                MTLSize {
-                    width: len,
-                    height: 1,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: PARALLEL_REDUCTION_WIDTH,
-                    height: 1,
-                    depth: 1,
-                },
-                &resources,
-                set_args,
-            )?;
-        } else {
-            encode(&context, &pipe, len, &resources, set_args)?;
+        if op == ReduceOp::Prod && x.layout().dims()[axis] > PRODUCT_SEGMENT {
+            return self.long_product(x, axis, PRODUCT_SEGMENT);
         }
+        let len = reduced_len(x.layout(), axis);
+        let output = output_for(&context(self.ordinal)?, x.dtype(), len)?;
+        self.reduce_into(op, x, axis, &output, false)?;
         Ok(Storage::Metal(output))
     }
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {

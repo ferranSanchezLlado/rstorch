@@ -169,9 +169,10 @@ kernel void reduce_##NAME( \
     constant ulong* d [[buffer(2)]], constant ulong* s [[buffer(3)]], \
     constant uint& r [[buffer(4)]], constant ulong& off [[buffer(5)]], \
     constant ulong& out_len [[buffer(6)]], constant uint& axis [[buffer(7)]], \
-    constant uint& op [[buffer(8)]], uint gid [[thread_position_in_grid]]) { \
+    constant uint& op [[buffer(8)]], constant uint& resume [[buffer(9)]], uint gid [[thread_position_in_grid]]) { \
     if(gid>=out_len)return; ulong base=reduced_offset(gid,d,s,r,axis,off), n=d[axis]; \
-    ACC acc=ACC(op==4); for(ulong i=0;i<n;i++){ACC v=TO_ACC(x[base+i*s[axis]]); \
+    /* A long product takes several dispatches, each resuming from `out`. */ \
+    ACC acc=resume?TO_ACC(out[gid]):ACC(op==4); for(ulong i=0;i<n;i++){ACC v=TO_ACC(x[base+i*s[axis]]); \
       if(op<2)acc+=v;else if(op==4)acc=MUL(acc,v);else if(i==0)acc=v;else if(value_nan(acc)||value_nan(v))acc=acc+v;else if(op==2)acc=acc>=v?acc:v;else acc=acc<=v?acc:v;} \
     if(op==1)acc/=ACC(n); out[gid]=FROM_ACC(acc); \
 } \

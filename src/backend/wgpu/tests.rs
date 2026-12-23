@@ -867,6 +867,57 @@ fn heavy_dispatches_are_submitted_alone() -> Result<()> {
     Ok(())
 }
 
+/// A split product has the bits of a single dispatch, along any axis and with
+/// F16 rounded once. The factors make every regrouping round differently.
+#[test]
+fn a_long_product_is_split_without_changing_it() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    const N: usize = 100_000;
+    let wgpu = WgpuBackend { ordinal: 0 };
+    let submissions = || {
+        let count = &context(0).unwrap().submissions;
+        count.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut rng = crate::Rng::seed(11);
+    let factors: Vec<f32> = (0..2 * N)
+        .map(|_| rng.uniform(0.99, 1.0101) as f32)
+        .collect();
+    for dtype in [DType::F32, DType::F16] {
+        if dtype == DType::F16 && !supports_f16(Device::Wgpu(0)) {
+            continue;
+        }
+        for (dims, axis) in [([2, N], 1), ([N, 2], 0)] {
+            let x = crate::Tensor::from_vec(factors.clone(), dims, &Device::Wgpu(0))?;
+            let x = x.to_dtype(dtype)?.contiguous()?;
+            let bits = |segment: usize| -> Result<Vec<u8>> {
+                let product = wgpu.long_product(x.view(), axis, segment)?;
+                let Storage::Wgpu(product) = &product else {
+                    unreachable!()
+                };
+                assert_eq!((product.dtype, product.len), (dtype, 2));
+                product
+                    .context
+                    .read(&[], &product.buffer, 2 * element_bytes(dtype).unwrap())
+            };
+            let whole = bits(N)?;
+            for segment in [N - 1, N / 2, 30_011] {
+                assert_eq!(bits(segment)?, whole, "{dtype} {dims:?} by {segment}");
+            }
+        }
+    }
+    // Under the real budget, two full segments go out alone and the odd element
+    // with the read. One dispatch for the line would make two submissions.
+    let line = 2 * (BATCH_WORK / SERIAL_STEP) as usize + 1;
+    let x = crate::Tensor::full([1, line], 1.0, DType::F32, &Device::Wgpu(0))?.contiguous()?;
+    x.realize()?;
+    let before = submissions();
+    assert_eq!(x.prod(1)?.to_vec::<f32>()?, [1.0]);
+    assert!(submissions() - before >= 3);
+    Ok(())
+}
+
 /// The loops whose length is not visible in the output size.
 #[test]
 fn work_estimates_count_the_inner_loop() {
@@ -883,6 +934,8 @@ fn work_estimates_count_the_inner_loop() {
         assert_eq!(estimated_work(entry, &params), 10_000, "{entry}");
     }
     assert_eq!(estimated_work("binary", &params), 10);
+    params[2] = PRODUCT;
+    assert_eq!(estimated_work("reduce", &params), 1000 * SERIAL_STEP);
 
     // batch 2, 3 -> 5 channels, 7 x 7 kernel, 11 x 13 output, stride 2 x 3.
     params[3..8].copy_from_slice(&[2, 3, 17, 19, 5]);

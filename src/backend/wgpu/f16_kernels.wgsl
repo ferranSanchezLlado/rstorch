@@ -121,9 +121,9 @@ fn f16_reduce(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup
     // In order, for the same reason as in `kernels.wgsl`.
     if (p[2] == 4u) {
         if (local.x == 0u) {
-            for (var i = 0u; i < count; i += 1u) {
-                value *= f32(a[address_reduced_fast(oi, 8u, p[3], i, count, p[5] != 0u)]);
-            }
+            let start = address_reduced(oi, 8u, p[3], 0u);
+            let step = p[18u + p[3]];
+            for (var i = 0u; i < count; i += 1u) { value *= f32(a[start + i * step]); }
             out[oi] = f16(value);
         }
         return;
