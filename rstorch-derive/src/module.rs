@@ -1,8 +1,8 @@
 //! Expansion for `#[derive(Module)]`.
 //!
 //! Field classification first honors explicit `#[module(param)]`,
-//! `#[module(buffer)]`, `#[module(child)]`, and `#[module(skip)]` overrides,
-//! then falls back to syntactic type matching. This keeps aliases loud by
+//! `#[module(buffer)]`, `#[module(rng)]`, `#[module(child)]`, and
+//! `#[module(skip)]` overrides, then falls back to syntactic type matching. This keeps aliases loud by
 //! default while providing an intentional escape hatch.
 
 use proc_macro2::TokenStream;
@@ -58,6 +58,7 @@ fn classify(field: &syn::Field) -> Result<FieldKind> {
         return Ok(match override_kind {
             shared::FieldOverride::Param => FieldKind::Param,
             shared::FieldOverride::Buffer => FieldKind::Buffer,
+            shared::FieldOverride::Rng => FieldKind::Rng,
             shared::FieldOverride::Child => FieldKind::Module,
             shared::FieldOverride::Skip => FieldKind::Skip,
         });
@@ -241,6 +242,13 @@ mod tests {
     }
 
     #[test]
+    fn rng_override_emits_a_random_stream() {
+        let out = expand_str("struct M { #[module(rng)] noise: Rng }");
+        assert!(out.contains("visitor . rng (\"noise\" , & self . noise)"));
+        assert!(out.contains("visitor . rng (\"noise\" , & mut self . noise)"));
+    }
+
+    #[test]
     fn generic_struct_gets_bounds_from_where_clause() {
         // Generics flow through untouched; the caller supplies the bound.
         let out = expand_str("struct M<T> where T: ::rstorch::nn::Module { inner: T }");
@@ -264,7 +272,7 @@ mod tests {
     fn unknown_module_option_is_rejected() {
         let err = expand_err("struct M { #[module(rename = \"x\")] w: Param }");
         assert!(
-            err.contains("supported options are `param`, `buffer`, `child`, and `skip`"),
+            err.contains("supported options are `param`, `buffer`, `rng`, `child`, and `skip`"),
             "{err}"
         );
     }

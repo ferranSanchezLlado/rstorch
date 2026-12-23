@@ -621,6 +621,7 @@ where
 
 /// The dropout layers of a model. All blocks share them, so that each kind
 /// draws from one random stream whatever the number of blocks.
+#[derive(rstorch::Module)]
 struct Dropouts {
     embedding: Dropout,
     attention: Dropout,
@@ -803,7 +804,6 @@ pub struct DecoderTransformer {
     /// second copy of that parameter instead would make optimizers see one
     /// parameter under two paths.
     output: Option<Linear>,
-    #[module(skip)]
     dropouts: Dropouts,
     #[module(skip)]
     config: TransformerConfig,
@@ -873,8 +873,9 @@ impl DecoderTransformer {
     /// [`new`](Self::new) does. Nothing happens in a model without dropout.
     ///
     /// A loaded model needs this for its masks to differ between runs: neither
-    /// a checkpoint nor a GPT-2 file says where the streams were, so the
-    /// loaders always start the same ones.
+    /// a model checkpoint nor a GPT-2 file says where the streams were, so the
+    /// loaders always start the same ones. A run saved as a
+    /// [`TrainState`](crate::persist::TrainState) continues its own.
     ///
     /// ```
     /// use rstorch::models::{DecoderTransformer, TransformerConfig};
@@ -1248,9 +1249,11 @@ impl DecoderTransformer {
     /// tensors in the file before anything is built, so a corrupt or hostile one
     /// cannot make construction allocate more elements than the file holds.
     ///
-    /// Dropout masks are not part of a checkpoint: a loaded model with dropout
-    /// always starts the same sequence of them, unless
-    /// [`reseed_dropout`](Self::reseed_dropout) starts another.
+    /// This file holds the model only: a loaded model with dropout always
+    /// starts the same sequence of masks, unless
+    /// [`reseed_dropout`](Self::reseed_dropout) starts another. To continue a
+    /// training run where it stopped, masks included, save it as a
+    /// [`TrainState`](crate::persist::TrainState) instead.
     ///
     /// # Errors
     ///

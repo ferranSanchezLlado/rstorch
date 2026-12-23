@@ -10,8 +10,8 @@
 //! resolution is independent of `#[module(...)]` and `#[typed_module(...)]`.
 //!
 //! Provides `#[derive(Module)]`: loud-by-default field classification, with
-//! `#[module(param)]`, `#[module(buffer)]`, `#[module(child)]`, and
-//! `#[module(skip)]` as explicit field controls.
+//! `#[module(param)]`, `#[module(buffer)]`, `#[module(rng)]`,
+//! `#[module(child)]`, and `#[module(skip)]` as explicit field controls.
 //! # `#[derive(Module)]`
 //!
 //! Generates both walks of the `rstorch::nn::Module` trait (`visit` /
@@ -31,6 +31,7 @@
 //! | `Vec<M>` | `v.module("name.0", &self.name[0])`, `…("name.1", …)`, … (indexed) |
 //! | `Option<M>` | `if let Some(m) = &self.name { v.module("name", m) }` |
 //! | primitive whitelist (`f32`, `f64`, `usize`, `bool`, …) | skipped |
+//! | `#[module(rng)]` on an `Rng` | `v.rng("name", &self.name)` (saved by `TrainState`) |
 //! | `#[module(skip)]` (any type) | skipped |
 //! | **anything else** | `v.module("name", &self.name)` — child module |
 //!
@@ -141,6 +142,10 @@ fn runtime_crate() -> TokenStream2 {
 ///
 /// - `#[module(skip)]` on a field opts it out of both walks. It is the only
 ///   sanctioned way to keep a non-whitelisted, non-`Module` field.
+/// - `#[module(rng)]` on an `Rng` field makes the layer's random numbers part of
+///   what a resumed training run restores. It never enters a state dictionary.
+/// - `#[module(param)]`, `#[module(buffer)]` and `#[module(child)]` choose the
+///   other visitor calls where a type alias hides the type.
 #[proc_macro_derive(Module, attributes(module))]
 pub fn derive_module(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);

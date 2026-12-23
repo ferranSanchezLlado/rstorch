@@ -8,11 +8,12 @@
 //! public free-function spelling: two ways to write `state_dict` would be two
 //! ways forever.
 //!
-//! Three groups: the read-only walks ([`num_params`], [`state_dict`]), the
+//! Four groups: the read-only walks ([`num_params`], [`state_dict`]), the
 //! mutating conversions ([`load_state_dict`], [`to_device`], [`to_dtype`]),
-//! which validate the whole walk before swapping anything, and the walks that
+//! which validate the whole walk before swapping anything, the walks that
 //! hand each parameter to the caller ([`for_each_param`],
-//! [`for_each_param_mut`], [`set_frozen`]).
+//! [`for_each_param_mut`], [`set_frozen`]), and the ones over random streams
+//! ([`rng_states`], [`set_rng_states`]).
 //!
 //! `state_dict` uses an opaque [`StateDict`] with validated paths and
 //! controlled mutation. Values are `Arc`-cheap clones. The representation is
@@ -38,8 +39,10 @@ use crate::autograd::GradKey;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut};
+use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut, visit_rngs, visit_rngs_mut};
 use crate::nn::{Module, Param};
+use crate::persist::{LoadOptions, MissingPolicy, UnexpectedPolicy};
+use crate::rng::Rng;
 use crate::tensor::Tensor;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -177,6 +180,76 @@ fn for_each_param_mut<M: Module + ?Sized>(
         )),
         None => Ok(()),
     }
+}
+
+/// The state of every random stream of `module`, by path.
+pub(crate) fn rng_states<M: Module + ?Sized>(module: &M) -> Result<BTreeMap<String, u64>> {
+    const OP: &str = "rng_states";
+    let mut states = BTreeMap::new();
+    let mut failure = None;
+    visit_rngs(module, &mut |path, rng| {
+        if failure.is_none() {
+            failure = validate_path(path, OP).err();
+        }
+        if states.insert(path.to_string(), rng.state()).is_some() {
+            failure.get_or_insert_with(|| {
+                Error::invalid_arg(OP, format!("module emits the random stream `{path}` twice"))
+            });
+        }
+    });
+    failure.map_or(Ok(states), Err)
+}
+
+/// Whether `states` can be given to [`set_rng_states`]. Takes the module
+/// mutably only to compare its two walks; nothing is changed.
+pub(crate) fn check_rng_states<M: Module + ?Sized>(
+    module: &mut M,
+    states: &BTreeMap<String, u64>,
+    options: &LoadOptions,
+) -> Result<()> {
+    const OP: &str = "load_rng_states";
+    let current = rng_states(module)?;
+    let mut mutable = Vec::new();
+    visit_rngs_mut(module, &mut |path, _| mutable.push(path.to_string()));
+    mutable.sort_unstable();
+    if !mutable.iter().eq(current.keys()) {
+        return Err(Error::invalid_arg(
+            OP,
+            "visit and visit_mut disagree about the module's random streams",
+        ));
+    }
+    match options.unexpected {
+        UnexpectedPolicy::Reject => {
+            if let Some(path) = states.keys().find(|path| !current.contains_key(*path)) {
+                return Err(Error::invalid_arg(
+                    OP,
+                    format!("unexpected random stream `{path}`: the module has none at that path"),
+                ));
+            }
+        }
+        UnexpectedPolicy::Allow => {}
+    }
+    match options.missing {
+        MissingPolicy::Reject => {
+            if let Some(path) = current.keys().find(|path| !states.contains_key(*path)) {
+                return Err(Error::invalid_arg(
+                    OP,
+                    format!("missing the state of random stream `{path}`"),
+                ));
+            }
+        }
+        MissingPolicy::Allow => {}
+    }
+    Ok(())
+}
+
+/// Continue every random stream of `module` that `states` names from there.
+pub(crate) fn set_rng_states<M: Module + ?Sized>(module: &mut M, states: &BTreeMap<String, u64>) {
+    visit_rngs_mut(module, &mut |path, rng| {
+        if let Some(&state) = states.get(path) {
+            *rng = Rng::from_state(state);
+        }
+    });
 }
 
 /// Collect the module's parameters **and buffers** into a validated,
@@ -504,8 +577,9 @@ pub trait ModuleExt: Module {
     ///
     /// The flag belongs to the live model. [`load_state_dict`](Self::load_state_dict),
     /// [`to_device`](Self::to_device) and [`to_dtype`](Self::to_dtype) keep it,
-    /// but no state dict or checkpoint records it, so freeze again after
-    /// building a new model to load into.
+    /// but no state dict or model checkpoint records it, so freeze again after
+    /// building a new model to load into. Only a
+    /// [`TrainState`](crate::persist::TrainState) saves and restores it.
     ///
     /// Freezing covers parameters, not behavior: a [`Mode`](crate::nn::Mode)
     /// that trains still runs dropout and still updates the running statistics
@@ -630,6 +704,67 @@ pub trait ModuleExt: Module {
     /// device mismatch, or a malformed walk.
     fn load_state_dict(&mut self, state: &StateDict) -> Result<()> {
         load_state_dict(self, state)
+    }
+
+    /// The state of every random stream in this module by dotted path, as
+    /// [`Rng::state`] gives it: one for every layer that draws random numbers
+    /// in `forward`, such as `encoder.dropout.rng` for a
+    /// [`Dropout`](crate::nn::Dropout) that drops anything.
+    ///
+    /// Streams are not part of [`state_dict`](Self::state_dict). With both, a
+    /// copy of a model produces what the original would, dropout masks
+    /// included. To stop and resume a training run, use
+    /// [`TrainState`](crate::persist::TrainState), which saves the streams with
+    /// everything else.
+    ///
+    /// A layer of your own takes part by marking its `Rng` field
+    /// `#[module(rng)]`, or by calling [`Visitor::rng`](crate::nn::Visitor::rng)
+    /// in a hand-written walk.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) if a hand-written
+    /// [`Module`] emits two streams under one path, or an invalid path.
+    ///
+    /// ```
+    /// use rstorch::persist::LoadOptions;
+    /// use rstorch::prelude::*;
+    ///
+    /// let mut rng = Rng::seed(0);
+    /// let mut model = Sequential::new().push(Dropout::new(0.5, &mut rng)?);
+    /// let mut copy = Sequential::new().push(Dropout::new(0.5, &mut rng)?);
+    /// copy.load_rng_states(&model.rng_states()?, &LoadOptions::strict())?;
+    ///
+    /// let x = Tensor::ones([32], DType::F32, &Device::Cpu)?;
+    /// let masked = model.forward(&x, Mode::TRAIN)?;
+    /// assert_eq!(copy.forward(&x, Mode::TRAIN)?.to_vec::<f32>()?, masked.to_vec::<f32>()?);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    fn rng_states(&self) -> Result<BTreeMap<String, u64>> {
+        rng_states(self)
+    }
+
+    /// Continue this module's random streams from `states`, which
+    /// [`rng_states`](Self::rng_states) returned.
+    ///
+    /// The paths have to match as `options` says: under
+    /// [`LoadOptions::strict`] every stream needs a state and every state a
+    /// stream, and [`allow_missing`](LoadOptions::allow_missing) leaves the
+    /// streams without a state as they are. Nothing changes unless all of them
+    /// can be restored.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg), naming the path, on a
+    /// missing or unexpected stream, or for a malformed walk.
+    fn load_rng_states(
+        &mut self,
+        states: &BTreeMap<String, u64>,
+        options: &LoadOptions,
+    ) -> Result<()> {
+        check_rng_states(self, states, options)?;
+        set_rng_states(self, states);
+        Ok(())
     }
 
     /// Move every parameter and buffer to `device`, all-or-nothing: a
@@ -1645,5 +1780,69 @@ mod tests {
         replica.cell.weight.set(t(&[7.0; 4], &[2, 2])).unwrap();
         assert_eq!(values(src.cell.weight.value()), vec![5.0; 4]);
         assert_eq!(values(replica.cell.weight.value()), vec![7.0; 4]);
+    }
+
+    // ---- random streams ---------------------------------------------------
+
+    /// Emits its streams under the names it holds, separately per walk.
+    struct Streams {
+        read: Vec<&'static str>,
+        write: Vec<&'static str>,
+        rngs: Vec<Rng>,
+    }
+
+    fn streams(read: &[&'static str], write: &[&'static str]) -> Streams {
+        Streams {
+            read: read.to_vec(),
+            write: write.to_vec(),
+            rngs: (0..read.len().max(write.len()) as u64)
+                .map(Rng::from_state)
+                .collect(),
+        }
+    }
+
+    impl Module for Streams {
+        fn visit(&self, v: &mut Visitor) {
+            for (name, rng) in self.read.iter().zip(&self.rngs) {
+                v.rng(name, rng);
+            }
+        }
+
+        fn visit_mut(&mut self, v: &mut VisitorMut) {
+            for (name, rng) in self.write.iter().zip(&mut self.rngs) {
+                v.rng(name, rng);
+            }
+        }
+    }
+
+    #[test]
+    fn random_streams_load_all_or_nothing_by_path() {
+        let states = |entries: &[(&str, u64)]| -> BTreeMap<String, u64> {
+            entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()
+        };
+        let strict = LoadOptions::strict();
+        let mut m = streams(&["a", "b"], &["a", "b"]);
+        assert!(m.state_dict().unwrap().is_empty());
+        for wrong in [states(&[("a", 7)]), states(&[("a", 7), ("b", 8), ("c", 9)])] {
+            assert!(m.load_rng_states(&wrong, &strict).is_err());
+            assert_eq!(m.rng_states().unwrap(), states(&[("a", 0), ("b", 1)]));
+        }
+        let lax = strict.allow_missing().allow_unexpected();
+        m.load_rng_states(&states(&[("b", 8), ("c", 9)]), &lax)
+            .unwrap();
+        assert_eq!(m.rng_states().unwrap(), states(&[("a", 0), ("b", 8)]));
+
+        let mut twice = streams(&["a", "a"], &["a", "a"]);
+        assert!(twice.rng_states().is_err());
+        assert!(
+            twice
+                .load_rng_states(&states(&[("a", 7)]), &strict)
+                .is_err()
+        );
+        for (read, write) in [(&["a", "b"][..], &["a"][..]), (&["a"], &["a", "b"])] {
+            let mut lopsided = streams(read, write);
+            let current = lopsided.rng_states().unwrap();
+            assert!(lopsided.load_rng_states(&current, &lax).is_err());
+        }
     }
 }

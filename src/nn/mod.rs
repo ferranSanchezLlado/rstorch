@@ -15,7 +15,9 @@
 //! model — only `Param`s count toward [`ModuleExt::num_params`] and receive
 //! gradients. [`ModuleExt::for_each_param`] and
 //! [`ModuleExt::for_each_param_mut`] hand every `Param` of a model to a closure
-//! together with its path. Every leaf is named by the dotted path its walk emits (for
+//! together with its path. A layer's random stream is neither: it is reached with
+//! [`ModuleExt::rng_states`] and saved by
+//! [`TrainState`](crate::persist::TrainState). Every leaf is named by the dotted path its walk emits (for
 //! example, `fc1.weight` or `blocks.3.attention.q_proj.weight`); those names
 //! are the `state_dict` keys.
 //!
@@ -168,7 +170,7 @@ mod param;
 mod pool;
 mod recurrent;
 mod sequential;
-mod util;
+pub(crate) mod util;
 pub(crate) mod visit;
 
 pub use activation::{Gelu, GeluTanh, Relu};

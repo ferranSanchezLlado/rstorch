@@ -34,8 +34,10 @@ impl DecoderTransformer {
     /// The dropout probabilities are those of the config, 0.1 in the original
     /// models, and act under a training [`Mode`](crate::nn::Mode) only. A loaded
     /// model always starts the same sequence of dropout masks. Before
-    /// fine-tuning, or resuming it, start another with
-    /// [`reseed_dropout`](Self::reseed_dropout).
+    /// fine-tuning, start another with
+    /// [`reseed_dropout`](Self::reseed_dropout). To stop and resume the
+    /// fine-tuning, save a [`TrainState`](crate::persist::TrainState), which
+    /// keeps the masks going.
     ///
     /// Save the model with
     /// [`save_checkpoint`](Self::save_checkpoint) to load it with
