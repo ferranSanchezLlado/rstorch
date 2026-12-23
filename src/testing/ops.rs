@@ -147,6 +147,7 @@ fn table() -> Vec<Entry> {
         // ---- elementwise, one operand ----
         unary("relu", |x| x[0].relu()),
         unary("gelu", |x| x[0].gelu()),
+        unary("gelu_tanh", |x| x[0].gelu_tanh()),
         unary("exp", |x| x[0].exp()),
         unary("tanh", |x| x[0].tanh()),
         unary("sigmoid", |x| x[0].sigmoid()),
@@ -369,6 +370,7 @@ fn table() -> Vec<Entry> {
         // ---- layers ----
         unary("Relu", |x| nn::Relu.forward(&x[0], Mode::TRAIN)),
         unary("Gelu", |x| nn::Gelu.forward(&x[0], Mode::TRAIN)),
+        unary("GeluTanh", |x| nn::GeluTanh.forward(&x[0], Mode::TRAIN)),
         unary("Identity", |x| {
             nn::Identity.forward(&x[0], Mode::TRAIN)?.add_scalar(0.0)
         }),
@@ -840,8 +842,7 @@ fn metal_matches_the_cpu() {
 #[test]
 fn wgpu_matches_the_cpu() {
     if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_none() {
-        // Not at 300: `tanh` is NaN there on some adapters.
-        matches_the_cpu(Device::Wgpu(0), &[1.0], &["sort", "topk"]);
+        matches_the_cpu(Device::Wgpu(0), &[1.0, 300.0], &["sort", "topk"]);
     }
 }
 

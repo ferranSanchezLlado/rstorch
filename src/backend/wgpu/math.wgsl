@@ -92,6 +92,14 @@ fn apply_binary(op: u32, x: f32, y: f32) -> f32 {
     }
 }
 
+// Some drivers divide two exponentials, which overflow long before infinity: on
+// Metal `tanh` is 0 near 44 and NaN from 44.5. From 10 up it rounds to one.
+fn tanh_saturating(x: f32) -> f32 {
+    let magnitude = bitcast<u32>(x) & 0x7fffffffu;
+    let saturated = magnitude >= bitcast<u32>(10.0) && magnitude <= INFINITY_BITS;
+    return select(tanh(x), sign(x), saturated);
+}
+
 fn apply_unary(op: u32, x: f32) -> f32 {
     switch op {
         case 0u: { return nan_max(x, 0.0); }
@@ -99,7 +107,7 @@ fn apply_unary(op: u32, x: f32) -> f32 {
         case 2u: { return exp(x); }
         case 3u: { return log(x); }
         case 4u: { return sqrt(x); }
-        case 5u: { return select(tanh(x), sign(x), is_inf(x)); }
+        case 5u: { return tanh_saturating(x); }
         case 6u: { return 1.0 / (1.0 + exp(-x)); }
         case 7u: { return -x; }
         case 8u: { return abs(x); }

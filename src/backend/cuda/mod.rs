@@ -46,6 +46,8 @@ struct PendingValidation {
 
 impl Context {
     fn function(&self, name: &str) -> Result<CudaFunction> {
+        #[cfg(test)]
+        crate::backend::conformance::coverage::note(|| name.to_owned());
         let mut functions = self.functions.lock().map_err(|_| Error::Backend {
             op: "cuda_kernel",
             msg: "CUDA function cache poisoned".to_owned(),
@@ -2178,6 +2180,7 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::conformance::{self, coverage, generated};
 
     static HARDWARE_LANE: Mutex<()> = Mutex::new(());
 
@@ -2226,13 +2229,43 @@ mod tests {
         if !hardware_available() {
             return;
         }
-        let report = crate::backend::conformance::run_device(Device::Cuda(0));
+        let report = conformance::run_device(Device::Cuda(0));
         assert!(
             report.skipped.is_empty(),
             "unexpected unsupported rows: {:?}",
             report.skipped
         );
         report.into_result(Device::Cuda(0)).unwrap();
+    }
+
+    #[test]
+    fn generated_cases_match_cpu_and_reach_every_kernel_if_device_exists() {
+        let _lane = HARDWARE_LANE.lock().unwrap();
+        if !hardware_available() {
+            return;
+        }
+        let dead = "every F32 and I64 call its fast path covers takes the atomic kernel";
+        let huge = "only runs past 65535 batches or tile rows";
+        let excused = [
+            ("index_add_axis0_f32", dead),
+            ("index_add_axis0_i64", dead),
+            ("scatter_add_last_f32", dead),
+            ("scatter_add_last_i64", dead),
+            ("matmul_f16", huge),
+            ("matmul_f32", huge),
+        ];
+        let declared = coverage::declared(PTX, ".entry", " ");
+        generated::check(Device::Cuda(0), &declared, &excused, |_| vec![]);
+    }
+
+    #[test]
+    fn row_kernels_match_cpu_however_they_are_scheduled_if_device_exists() {
+        let _lane = HARDWARE_LANE.lock().unwrap();
+        if !hardware_available() {
+            return;
+        }
+        let failures = generated::run_wide_rows(Device::Cuda(0), 64, 20);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

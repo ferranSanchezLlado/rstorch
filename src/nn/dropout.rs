@@ -100,6 +100,12 @@ impl Dropout {
         })
     }
 
+    /// Replace this layer's stream by one split off `rng`, as
+    /// [`new`](Dropout::new) does.
+    pub(crate) fn reseed(&mut self, rng: &mut Rng) {
+        self.rng = rng.split();
+    }
+
     /// The drop probability.
     pub fn p(&self) -> f64 {
         self.p

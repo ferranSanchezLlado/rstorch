@@ -3,8 +3,9 @@
 
 mod cache;
 mod generate;
+mod gpt2;
 mod transformer;
 
 pub use cache::KvCache;
 pub use generate::{GenerateOptions, generate_tokens, sample};
-pub use transformer::{DecoderTransformer, TransformerConfig};
+pub use transformer::{Activation, DecoderTransformer, TransformerConfig};

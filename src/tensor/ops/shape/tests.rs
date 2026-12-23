@@ -711,6 +711,18 @@ fn pick(t: &Tensor, flat: usize) -> Result<Tensor> {
 const EPS: f64 = 1e-3;
 const TOL: f64 = 1e-4;
 
+/// The sum of the sizes must not wrap around to the axis length.
+#[test]
+fn split_sizes_that_overflow_are_refused() {
+    let x = Tensor::zeros([4], DType::F32, &CPU).unwrap();
+    for sizes in [&[usize::MAX, 5][..], &[usize::MAX, 1], &[3], &[]] {
+        assert!(matches!(
+            x.split(sizes, 0),
+            Err(Error::InvalidArg { op: "split", .. })
+        ));
+    }
+}
+
 #[test]
 fn grad_repeat_sums_over_the_tiled_copies() {
     // `repeat` is built from `cat`, which records one edge per occurrence of

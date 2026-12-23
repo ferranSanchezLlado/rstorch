@@ -67,7 +67,7 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
 | `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |
-| `models` | `DecoderTransformer`, its key/value cache, and token sampling with streaming output for any language model |
+| `models` | `DecoderTransformer`, which can also load GPT-2, its key/value cache, and token sampling with streaming output for any language model |
 | `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
 
 Model checkpoints contain model state. The transformer convenience checkpoint
@@ -89,6 +89,25 @@ WeightImporter::new("model.safetensors.index.json")
     .load_into(&mut model, &LoadOptions::strict())?;
 ```
 
+## Run GPT-2
+
+`DecoderTransformer::load_gpt2` loads the weights Hugging Face publishes, and
+gives the logits that Transformers does. With the `hub` feature:
+
+```rust,ignore
+let repo = HfRepo::new("openai-community/gpt2"); // 548 MB, downloaded once
+let mut model = DecoderTransformer::load_gpt2_from_hub(&repo, &device, &Limits::default())?;
+let tokenizer = ByteLevelBpe::load_gpt2(repo.get("vocab.json")?, repo.get("merges.txt")?)?;
+
+let prompt = tokenizer.encode("The meaning of life is", false)?;
+let prompt = Tensor::index_vec(&prompt, &device)?.unsqueeze(0)?;
+let options = GenerateOptions::new(100).with_temperature(0.8).with_top_k(50);
+let rows = model.generate_with(&prompt, &options, &mut Rng::seed(0), None)?;
+println!("{}", String::from_utf8_lossy(&tokenizer.decode_bytes(&rows[0])?));
+```
+
+[`examples/gpt2.rs`](examples/gpt2.rs) prints the text as it is generated.
+
 ## Examples
 
 ```sh
@@ -101,6 +120,7 @@ cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
 cargo run --release --example cifar10 --features hub
 cargo run --release --example tiny_shakespeare --features hub
+cargo run --release --example gpt2 --features hub -- "The meaning of life is"
 cargo run --release --example typed_mnist --features typed,hub
 ```
 
@@ -146,8 +166,15 @@ Metal accumulates the gradients of repeated indices with unordered atomic adds,
 and so does CUDA for dense F32 tables, so an embedding gradient can differ in
 its last bits from one run to the next. CPU results do not.
 
-Metal arithmetic and comparisons treat F32 subnormals (below about `1.2e-38`)
-as zero. Sorting does not, and orders them as the CPU does.
+Metal treats F32 subnormals (below about `1.2e-38`) as zero, and so does WGPU
+where its driver does. `1e-40` equals `0` there, `argmax` of `[0, 1e-40]` is `0`
+instead of `1`, and on Metal, but not on WGPU, casting `1e-40` to `Bool` gives
+`false`. Sorting on Metal orders them as the CPU does.
+
+The CPU adds F32 values in F64. The accelerators add them in F32, WGPU always and
+Metal and CUDA from 64 elements on as partial sums, so a `sum` or `mean` of
+values near the F32 limit can overflow there although its result would not.
+`[3e38, -3e38, 3e38, -3e38]` sums to `0` on the CPU and to NaN on WGPU.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU

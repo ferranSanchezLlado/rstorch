@@ -112,6 +112,23 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   to the prelude, may need a qualified call such as `MyModel::freeze(&mut model)`.
 - `Error::missing_grad` builds `Error::MissingGrad`, for optimizers written
   outside the crate.
+- `Tensor::gelu_tanh` and the `nn::GeluTanh` layer: the `tanh` approximation of
+  GELU that GPT-2 uses, PyTorch's `gelu(approximate="tanh")`.
+- `TransformerConfig` options for attention biases, an output layer that is tied
+  to the token embedding or has no bias, the activation (`models::Activation`),
+  and dropout on the embeddings, the attention weights and the residual
+  branches. The defaults are the model of 1.0.0, and such a model is still saved
+  as a file 1.0.0 can load. A checkpoint of any other is refused by 1.0.0 with
+  "unsupported transformer config version 2".
+- `DecoderTransformer::load_gpt2` loads GPT-2 as Hugging Face Transformers
+  publishes it, from a directory with its `config.json` and `model.safetensors`,
+  and `load_gpt2_from_hub` (feature `hub`) downloads the two first. Any size of
+  GPT-2, distilgpt2 and fine-tuned models load. A config that cannot be
+  represented exactly, or a tensor that is missing or left over, is an error.
+  An output layer that differs from the embedding is kept, as Transformers does.
+  See `examples/gpt2.rs`.
+- `DecoderTransformer::reseed_dropout` starts new dropout masks, which a loaded
+  model needs for them to differ between runs.
 
 ### Changed
 
@@ -141,7 +158,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy
   the whole cached prefix in every layer for each token.
-- Loading a model checkpoint makes one fewer copy of every tensor.
+- Loading a model checkpoint makes one fewer copy of every tensor, and
+  `DecoderTransformer::load_checkpoint` no longer draws random weights first.
 - Backward computes only the gradients that are used. An op with an untraced
   input (the data entering the first layer, a frozen weight) no longer runs the
   kernel for that input's gradient, nor keeps alive an operand only that
@@ -228,6 +246,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `Grads::norm` and `clip_norm` handle every finite gradient. Squares that
   overflow or underflow `f32` used to give an infinite or zero norm, and a clip
   factor below the range of `f32` cleared the gradients.
+- `Tensor::split` returns `Error::InvalidArg` for sizes whose sum overflows
+  `usize` instead of panicking in debug builds.
 - `tril` and `triu` no longer overflow on diagonals far outside the matrix;
   `tril(isize::MAX)` keeps every element.
 - `DecoderTransformer::load_checkpoint` checks the stored configuration against
@@ -285,6 +305,20 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   does, instead of whichever one the adapter reached first.
 - After a driver error on WGPU, later operations return `Error::Backend`
   instead of panicking as well.
+- `tanh` on WGPU over Metal is 1 for large positive inputs. It was 0 around 44
+  and NaN from 44.5 up, in both F32 and F16. Its gradient and everything built
+  on it, such as `Rnn`, `Lstm` and `Gru`, were affected.
+- `Sgd`, `Adam` and `AdamW` on Metal can step an `F32` parameter that is the head
+  of a larger tensor, such as `Param::new(table.narrow(0, 0, 4)?)`. The step
+  failed with an `Error::Backend` after updating the parameters before it, and
+  read past the end of the gradient.
+- `argmax` and `argmin` of `F16` values on WGPU over Metal select the first NaN,
+  as they do in `F32` and on the other devices. They used to ignore every NaN
+  after the first element.
+- `prod` on WGPU multiplies in order, as the CPU and Metal do. It used to
+  multiply halves first, so `[1e30, 1e-30, 1e30, 1e-30]` gave NaN instead of 1.
+  A product along one very long axis is slower for it: 65,536 elements take
+  15 ms instead of 2 ms on an Apple M4 Pro.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, every gradient reports an out-of-range index or class label behind
