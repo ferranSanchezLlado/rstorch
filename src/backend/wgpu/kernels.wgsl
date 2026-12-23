@@ -670,20 +670,14 @@ fn matmul(@builtin(global_invocation_id) gid: vec3<u32>) {
     out[oi] = bitcast<u32>(sum);
 }
 
-fn report_bad(lo: u32, hi: u32, axis: u32) {
-    loop {
-        let claimed = atomicCompareExchangeWeak(&status[0], 0u, 1u);
-        if (claimed.exchanged) {
-            atomicStore(&status[1], lo); atomicStore(&status[2], hi); atomicStore(&status[3], axis);
-            return;
-        }
-        if (claimed.old_value != 0u) { return; }
-    }
-}
+// `status[0]` is the complement of the first out-of-range position, or zero if
+// there is none: a maximum, so the outcome does not depend on scheduling.
+// `first_bad_index` then looks up the index at that position.
+fn report_bad(logical: u32) { atomicMax(&status[0], ~logical); }
 
-fn index_from_b(logical: u32, bound: u32, axis: u32) -> u32 {
+fn index_from_b(logical: u32, bound: u32) -> u32 {
     let at = address(logical, 26u) * 2u; let lo = b[at]; let hi = b[at + 1u];
-    if (hi != 0u || lo >= bound) { report_bad(lo, hi, axis); return 0u; }
+    if (hi != 0u || lo >= bound) { report_bad(logical); return 0u; }
     return lo;
 }
 
@@ -692,14 +686,23 @@ fn validate_indices(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid); if (i >= p[1]) { return; }
     let at = address(i, 26u) * 2u;
     let lo = b[at]; let hi = b[at + 1u];
-    if (hi != 0u || lo >= p[3]) { report_bad(lo, hi, p[2]); }
+    if (hi != 0u || lo >= p[3]) { report_bad(i); }
+}
+
+@compute @workgroup_size(1)
+fn first_bad_index() {
+    let found = atomicLoad(&status[0]);
+    if (found == 0u) { return; }
+    let at = address(~found, 26u) * 2u;
+    atomicStore(&status[1], b[at]);
+    atomicStore(&status[2], b[at + 1u]);
 }
 
 @compute @workgroup_size(256)
 fn index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let j = coord(oi, 44u, axis);
-    let selected = index_from_b(j, p[3], axis);
+    let selected = index_from_b(j, p[3]);
     out[oi] = a[address_mapped(oi, 8u, 44u, axis, selected)];
 }
 
@@ -707,7 +710,7 @@ fn index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn i64_index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let j = coord(oi, 44u, axis);
-    let selected = index_from_b(j, p[3], axis);
+    let selected = index_from_b(j, p[3]);
     let source = address_mapped(oi, 8u, 44u, axis, selected) * 2u;
     out[oi * 2u] = a[source];
     out[oi * 2u + 1u] = a[source + 1u];
@@ -716,7 +719,7 @@ fn i64_index_select(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oi = invocation(gid); if (oi >= p[0]) { return; }
-    let axis = p[2]; let selected = index_from_b(oi, p[3], axis);
+    let axis = p[2]; let selected = index_from_b(oi, p[3]);
     out[oi] = a[address_mapped(oi, 8u, 26u, axis, selected)];
 }
 
@@ -727,7 +730,7 @@ fn index_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     var j = 0u;
     loop {
         if (j >= p[4]) { break; }
-        let selected = index_from_b(j, p[3], axis);
+        let selected = index_from_b(j, p[3]);
         if (selected == wanted) { sum += bitcast<f32>(c[address_mapped(oi, 44u, 8u, axis, j)]); }
         j += 1u;
     }
@@ -758,7 +761,7 @@ fn scatter_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     loop {
         if (!covered || j >= p[4]) { break; }
         let si = logical_replacing(oi, 8u, 26u, axis, j);
-        let selected = index_from_b(si, p[3], axis);
+        let selected = index_from_b(si, p[3]);
         if (selected == wanted) { sum += bitcast<f32>(c[address(si, 44u)]); }
         j += 1u;
     }

@@ -532,8 +532,7 @@ impl Context {
                         .expect("F16 pipeline requested without SHADER_F16");
                     if matches!(
                         entry,
-                        "f16_validate_indices"
-                            | "f16_where"
+                        "f16_where"
                             | "f16_masked_fill"
                             | "f16_index_select"
                             | "f16_gather"
@@ -683,20 +682,19 @@ impl Context {
         });
         // Index kernels reserve p[1] for their logical index count. If the
         // output is empty, run only this validation pass so no index is skipped.
-        if validate_indices && dispatch_len == 0 && params[1] != 0 {
-            let validation_entry = if entry.starts_with("f16_") {
-                "f16_validate_indices"
-            } else {
-                "validate_indices"
-            };
+        let indexed = validate_indices && params[1] != 0;
+        if indexed && dispatch_len == 0 {
             let groups = params[1].div_ceil(WORKGROUP);
-            self.record(validation_entry, &bind_group, params, groups);
+            self.record("validate_indices", &bind_group, params, groups);
         } else if dispatch_len != 0 {
             let groups = match workgroups {
                 Some(groups) => groups,
                 None => u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
             };
             self.record(entry, &bind_group, params, groups);
+        }
+        if indexed {
+            self.record("first_bad_index", &bind_group, params, 1);
         }
         let mut sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
         let own = validation.map(|buffer| {
@@ -714,11 +712,7 @@ impl Context {
             })])
         });
         sources.extend(&own);
-        let mut validations = merge_validations(&sources);
-        if validations.len() > MAX_PENDING_VALIDATIONS {
-            self.read(&validations, &output, 0)?;
-            validations = merge_validations(&[&validations]);
-        }
+        let validations = self.depend_on(&sources)?;
         Ok(WgpuStorage {
             buffer: output,
             dtype: output_dtype,
@@ -726,6 +720,16 @@ impl Context {
             context: Arc::clone(self),
             validations,
         })
+    }
+
+    /// [`merge_validations`], reading verdicts early if too many are pending.
+    fn depend_on(&self, sources: &[&Validations]) -> Result<Validations> {
+        let merged = merge_validations(sources);
+        if merged.len() <= MAX_PENDING_VALIDATIONS {
+            return Ok(merged);
+        }
+        self.read(&merged, &self.dummy, 0)?;
+        Ok(merge_validations(&[&merged]))
     }
 
     /// Adds one dispatch to the open batch, submitting the batch once full and
@@ -904,6 +908,7 @@ fn estimated_work(entry: &str, params: &[u32; PARAM_WORDS]) -> u64 {
             _ => product(&[0, 14, 15, 16, 17]),
         },
         "validate_indices" => product(&[1]),
+        "first_bad_index" => 1,
         _ => product(&[0]),
     }
 }
@@ -1191,7 +1196,9 @@ impl BackendOps for WgpuBackend {
 
     fn inherit_checks(&self, dst: &mut Storage, src: &Storage) -> Result<()> {
         if let (Storage::Wgpu(target), Storage::Wgpu(source)) = (dst, src) {
-            target.validations = merge_validations(&[&target.validations, &source.validations]);
+            target.validations = target
+                .context
+                .depend_on(&[&target.validations, &source.validations])?;
         }
         Ok(())
     }
@@ -1256,7 +1263,7 @@ impl BackendOps for WgpuBackend {
             None,
         )?;
         // The rest of the destination still depends on what was written before.
-        target.validations = merge_validations(&[&target.validations, &updated.validations]);
+        target.validations = context.depend_on(&[&target.validations, &updated.validations])?;
         Ok(())
     }
 
@@ -1449,14 +1456,24 @@ impl BackendOps for WgpuBackend {
         } else {
             ("where_cond", [cond, on_true, on_false])
         };
-        self.compute(
+        let mut result = self.compute(
             entry,
             &inputs,
             dtype,
             cond.layout().num_elements(),
             p,
             false,
-        )
+        )?;
+        // The F16 bindings are not in operand order, and that order decides
+        // which of several failed checks is reported.
+        if let Storage::Wgpu(value) = &mut result {
+            let checks = |view| storage(view, "where", self.ordinal).map(|v| &v.validations);
+            value.validations =
+                value
+                    .context
+                    .depend_on(&[checks(cond)?, checks(on_true)?, checks(on_false)?])?;
+        }
+        Ok(result)
     }
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f64) -> Result<Storage> {
         let dtype = self.stored_dtype("masked_fill", &[x])?;
@@ -1498,7 +1515,9 @@ impl BackendOps for WgpuBackend {
             .product();
         if count == 0 {
             let identity = f64::from(u8::from(op == ReduceOp::Prod));
-            return self.full(len, dtype, identity);
+            let mut filled = self.full(len, dtype, identity)?;
+            self.inherit_checks(&mut filled, x.storage())?;
+            return Ok(filled);
         }
         let mut p = [0; 64];
         p[2] = match op {

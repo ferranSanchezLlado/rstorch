@@ -27,8 +27,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   as the adapter lets one buffer binding be, instead of 128 MiB everywhere, and
   a larger one returns `Error::InvalidArg` instead of panicking.
 - On WGPU, `cat` and `stack` report an out-of-range index behind any of their
-  parts instead of only the last one, and a tensor carries each deferred bounds
-  check once, so reusing an indexed result no longer multiplies readbacks.
+  parts instead of only the last one, empty results report the ones behind
+  them, and a tensor carries each deferred bounds check once, so reusing an
+  indexed result no longer multiplies readbacks.
+- WGPU reports the first out-of-range index of an index tensor, as the CPU
+  does, instead of whichever one the adapter reached first.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, gradients of `cross_entropy` report an out-of-range label, as the

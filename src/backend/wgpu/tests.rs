@@ -330,6 +330,77 @@ fn every_part_of_a_concatenation_keeps_its_bounds_check() -> Result<()> {
 }
 
 #[test]
+fn an_empty_result_keeps_the_bounds_checks_behind_it() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let ids = crate::Tensor::from_vec(vec![0i64, 9], [2], &device)?;
+    let gathered = crate::Tensor::zeros([3], DType::F32, &device)?.gather(0, &ids)?;
+    for source in [selected(9), gathered] {
+        let empty = source.narrow(0, 0, 0)?;
+        assert_eq!(bad_index(empty.to_vec()), 9);
+        assert_eq!(bad_index(empty.sum(0)?.to_vec()), 9);
+        let fine = empty.zeros_like()?;
+        for parts in [[&empty, &fine], [&fine, &empty]] {
+            assert_eq!(bad_index(crate::Tensor::cat(&parts, 0)?.to_vec()), 9);
+            assert_eq!(bad_index(crate::Tensor::stack(&parts, 0)?.to_vec()), 9);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_concatenation_stays_within_the_pending_check_limit() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let parts: Vec<_> = (0..2 * MAX_PENDING_VALIDATIONS + 8)
+        .map(|i| selected(if i == 300 { 7 } else { 1 }))
+        .collect();
+    let whole = crate::Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?;
+    assert!(pending(&whole) <= MAX_PENDING_VALIDATIONS);
+    assert_eq!(bad_index(whole.to_vec()), 7);
+    Ok(())
+}
+
+/// As on the CPU: the first operand's failure, and within one index tensor the
+/// first position's, whatever order the invocations ran in.
+#[test]
+fn the_reported_index_does_not_depend_on_dtype_or_scheduling() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let read = |x: crate::Tensor| bad_index(x.to_dtype(DType::F32).and_then(|x| x.to_vec()));
+    const LEN: usize = 5000;
+    let ids: Vec<i64> = (0..LEN as i64)
+        .map(|i| if i < 255 { i % 3 } else { 1000 + i })
+        .collect();
+    let ids = crate::Tensor::from_vec(ids, [LEN], &device)?;
+    for dtype in [DType::F32, DType::F16] {
+        if dtype == DType::F16 && !supports_f16(device) {
+            continue;
+        }
+        let x = crate::Tensor::zeros([3], dtype, &device)?;
+        for _ in 0..16 {
+            assert_eq!(read(x.index_select(0, &ids)?), 1255, "{dtype}");
+            assert_eq!(read(x.gather(0, &ids)?), 1255, "{dtype}");
+            let none = crate::Tensor::zeros([3, 0], dtype, &device)?;
+            assert_eq!(read(none.index_select(0, &ids)?.sum(1)?), 1255, "{dtype}");
+        }
+
+        let [cond, on_true, on_false] = [7, 8, 9].map(selected);
+        let cond = cond.to_dtype(DType::Bool)?;
+        let (on_true, on_false) = (on_true.to_dtype(dtype)?, on_false.to_dtype(dtype)?);
+        assert_eq!(read(cond.where_cond(&on_true, &on_false)?), 7, "{dtype}");
+        let cond = crate::Tensor::zeros([2], DType::Bool, &device)?;
+        assert_eq!(read(cond.where_cond(&on_true, &on_false)?), 8, "{dtype}");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_first_operand_with_a_bad_index_is_the_one_reported() -> Result<()> {
     if !adapter_available() {
         return Ok(());
