@@ -203,6 +203,9 @@ fn pow_and_erf_match_the_cpu_over_their_domains() -> Result<()> {
         2.0,
         3.0,
         2.5,
+        13.0,
+        64.0,
+        65.0,
         1e9,
         16_777_216.0,
         f32::INFINITY,
@@ -214,6 +217,14 @@ fn pow_and_erf_match_the_cpu_over_their_domains() -> Result<()> {
                     .pow(f64::from(exponent))
             });
         }
+    }
+    // Results that are exact on the CPU, so `floor` or `eq` can depend on them.
+    let integers: Vec<f32> = (-12..=12).map(|v| v as f32).collect();
+    for exponent in 1..=6 {
+        assert_same_as_cpu(&format!("integer pow {exponent}"), |device| {
+            crate::Tensor::from_vec(integers.clone(), [integers.len()], device)?
+                .pow(f64::from(exponent))
+        });
     }
     let arguments: Vec<f32> = (-120..=20)
         .flat_map(|power| {

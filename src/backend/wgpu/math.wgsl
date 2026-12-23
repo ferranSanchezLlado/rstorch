@@ -31,6 +31,29 @@ fn erf(x: f32) -> f32 {
     return select(-1.0, 1.0, x >= 0.0) * (1.0 - poly * exp(-(z * z)));
 }
 
+// `x^y` for positive, finite `x`. WGSL's `pow` goes through a logarithm and is
+// inexact even where the answer is a small integer, so small whole exponents
+// multiply instead, and one half is the square root it is everywhere else.
+fn pow_positive(x: f32, y: f32) -> f32 {
+    if (y == 0.5) { return sqrt(x); }
+    let count = abs(y);
+    if (count > 64.0 || floor(count) != count) { return pow(x, y); }
+    var remaining = u32(count);
+    var square = x;
+    var product = 1.0;
+    loop {
+        if ((remaining & 1u) == 1u) { product *= square; }
+        remaining >>= 1u;
+        if (remaining == 0u) { break; }
+        square *= square;
+    }
+    if (y > 0.0) { return product; }
+    // The reciprocal of an overflowed or flushed product would be wrong where
+    // the quotient itself is still in range.
+    if (is_inf(product) || product < 1.17549435e-38) { return pow(x, y); }
+    return 1.0 / product;
+}
+
 // IEEE `pow`. WGSL's own is undefined for a negative base and says nothing
 // about zeros, infinities, or NaN.
 fn pow_ieee(x: f32, y: f32) -> f32 {
@@ -51,7 +74,7 @@ fn pow_ieee(x: f32, y: f32) -> f32 {
     } else if (x < 0.0 && !whole) {
         return bitcast<f32>(NAN_BITS);
     } else {
-        result = pow(magnitude, y);
+        result = pow_positive(magnitude, y);
     }
     let negative = odd && (bitcast<u32>(x) >> 31u) == 1u;
     return bitcast<f32>(bitcast<u32>(result) | select(0u, 0x80000000u, negative));
