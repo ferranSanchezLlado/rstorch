@@ -26,9 +26,20 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   infinite gradient with an `Error::NonFiniteGrad` that names the op.
 - `Grads::all_finite` reports whether a step diverged, with one device read per
   device and accumulation dtype the gradients span.
+- `DecoderTransformer::generate_with` samples text. `GenerateOptions` sets the
+  temperature, top-k, top-p, repetition penalty and stop tokens, and an optional
+  callback receives each token as it is chosen and can end the output.
+- `models::sample` and `models::generate_tokens` are the same sampler and
+  generation loop for any other model that produces logits.
+- `DecoderTransformer::prefill` runs a whole prompt through the model in one
+  pass and fills the key/value cache.
 
 ### Changed
 
+- `DecoderTransformer::generate` runs the prompt in one pass instead of one
+  token at a time.
+- Decoding with a `KvCache` writes new keys and values in place. It used to copy
+  the whole cached prefix in every layer for each token.
 - Loading a model checkpoint makes one fewer copy of every tensor.
 - Backward computes only the gradients that are used. An op with an untraced
   input (the data entering the first layer, a frozen weight) no longer runs the

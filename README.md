@@ -65,7 +65,7 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
 | `text` | `CharTokenizer` and `BpeTokenizer` |
-| `models` | `DecoderTransformer` and its generation cache |
+| `models` | `DecoderTransformer`, its key/value cache, and token sampling with streaming output for any language model |
 | `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
 
 Model checkpoints contain model state. The transformer convenience checkpoint
