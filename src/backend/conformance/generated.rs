@@ -24,11 +24,11 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::{
-    BINARY_OPS, CMP_OPS, Call, Case, Operand, REDUCE_OPS, UNARY_OPS, Verdict, coverage, evaluate,
-    evaluate_with, float_host, judge, known_bug,
+    ARG_REDUCE_OPS, BINARY_OPS, CMP_OPS, Call, Case, Operand, REDUCE_OPS, UNARY_OPS, Verdict,
+    coverage, evaluate, evaluate_with, float_host, judge, known_bug,
 };
 use crate::backend::conv_geometry::Conv2dGeometry;
-use crate::backend::{ArgReduceOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, View, dispatch};
+use crate::backend::{Conv2dParams, ConvOp, FusedOp, ReduceOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::{DType, HostConv};
 use crate::error::Result;
@@ -54,40 +54,43 @@ const DTYPES: [DType; 6] = [
 
 type Recipe = fn(&mut Gen, DType) -> (Call, Vec<Operand>);
 
-/// One function per kernel family, twice where the interesting shapes are rare.
-/// See the module docs for how to add one.
-const RECIPES: [Recipe; 28] = [
-    full,
-    cast,
-    copy_strided,
-    copy_into,
-    binary,
-    binary_scalar,
-    unary,
-    compare,
-    where_cond,
-    masked_fill,
-    reduce,
-    arg_reduce,
-    matmul,
-    index_select,
-    index_add,
-    gather,
-    gather,
-    scatter_add,
-    scatter_add,
-    arg_sort,
-    conv,
-    conv_backward,
-    pool,
-    softmax,
-    layer_norm,
-    layer_norm_backward,
-    sgd_step,
-    adam_step,
+/// One function per kernel family, and how many cases it gets per round: more
+/// where it has many ops, or the interesting shapes are rare. The docs of
+/// [`conformance`](super) say how to add one.
+const RECIPES: [(Recipe, usize); 26] = [
+    (full, 1),
+    (cast, 2),
+    (copy_strided, 1),
+    (copy_into, 1),
+    (binary, 2),
+    (binary_scalar, 2),
+    (unary, 4),
+    (compare, 2),
+    (where_cond, 1),
+    (masked_fill, 1),
+    (reduce, 2),
+    (arg_reduce, 1),
+    (matmul, 2),
+    (index_select, 1),
+    (index_add, 1),
+    (gather, 3),
+    (scatter_add, 3),
+    (arg_sort, 1),
+    (conv, 1),
+    (conv_backward, 1),
+    (pool, 1),
+    (softmax, 1),
+    (layer_norm, 1),
+    (layer_norm_backward, 1),
+    (sgd_step, 1),
+    (adam_step, 1),
 ];
-/// How often the default run visits each recipe in each dtype.
-const ROUNDS: usize = 30;
+/// How often the default run goes through all of [`RECIPES`] in each dtype.
+const ROUNDS: usize = 24;
+
+fn cases_per_round() -> usize {
+    RECIPES.iter().map(|(_, cases)| cases).sum()
+}
 
 /// The seeds to run: a fixed range, or the one in the environment.
 fn seeds() -> Range<u64> {
@@ -102,7 +105,7 @@ fn seeds() -> Range<u64> {
 }
 
 fn default_seeds() -> Range<u64> {
-    0..(RECIPES.len() * DTYPES.len() * ROUNDS) as u64
+    0..(cases_per_round() * DTYPES.len() * ROUNDS) as u64
 }
 
 /// The case `seed` stands for.
@@ -119,14 +122,28 @@ struct Shrink {
     dense: bool,
 }
 
-/// The case for `seed` and the number of lengths drawn for it.
-fn build(seed: u64, shrink: &Shrink) -> (Case, usize) {
-    let combination = seed as usize;
-    let recipe = RECIPES[combination % RECIPES.len()];
-    let dtype = DTYPES[combination / RECIPES.len() % DTYPES.len()];
-    let mut g = Gen::new(seed, shrink.clone());
+/// The recipe and dtype of `seed`, and how many earlier seeds had the same.
+fn schedule(seed: u64) -> (Recipe, DType, usize) {
+    let (pass, mut nth) = (
+        seed as usize / cases_per_round(),
+        seed as usize % cases_per_round(),
+    );
+    let (dtype, round) = (DTYPES[pass % DTYPES.len()], pass / DTYPES.len());
+    for (recipe, cases) in RECIPES {
+        if nth < cases {
+            return (recipe, dtype, round * cases + nth);
+        }
+        nth -= cases;
+    }
+    unreachable!("`nth` is below the sum of all cases")
+}
+
+/// The case for `seed`, and the draws behind it.
+fn build(seed: u64, shrink: &Shrink) -> (Case, Gen) {
+    let (recipe, dtype, turn) = schedule(seed);
+    let mut g = Gen::new(seed, turn, shrink.clone());
     let (call, operands) = recipe(&mut g, dtype);
-    (case(call, operands), g.lengths)
+    (case(call, operands), g)
 }
 
 /// A case named after everything needed to write it out by hand.
@@ -226,7 +243,8 @@ fn minimize(seed: u64, failure: impl Fn(&Case) -> Option<String>) -> String {
     // A scheduling race does not fail every time.
     let failure = |case: &Case| (0..3).find_map(|_| failure(case));
     let mut shrink = Shrink::default();
-    let (mut smallest, lengths) = build(seed, &shrink);
+    let (mut smallest, g) = build(seed, &shrink);
+    let lengths = g.lengths;
     let mut why = failure(&smallest).unwrap_or_else(|| "did not fail again".to_owned());
     shrink.halvings = vec![0; lengths];
     let mut progress = true;
@@ -264,7 +282,7 @@ pub(crate) fn run_wide_rows(device: Device, rows: usize, repeats: u64) -> Vec<St
         for dtype in [DType::F16, DType::F32] {
             for width in [64, 129, 257] {
                 failures.extend((0..repeats).find_map(|seed| {
-                    let mut g = Gen::new(seed, Shrink::default());
+                    let mut g = Gen::new(seed, seed as usize, Shrink::default());
                     g.fixed = Some([rows, width]);
                     g.strided = false;
                     let (call, operands) = recipe(&mut g, dtype);
@@ -313,6 +331,8 @@ struct Gen {
     value: Rng,
     shrink: Shrink,
     lengths: usize,
+    /// How many cases of this recipe and dtype came before.
+    turn: usize,
     /// Whether operands may be anything but dense.
     strided: bool,
     /// Replaces the shape of [`Gen::shape`], with the second axis chosen.
@@ -320,19 +340,26 @@ struct Gen {
 }
 
 impl Gen {
-    fn new(seed: u64, shrink: Shrink) -> Gen {
+    fn new(seed: u64, turn: usize, shrink: Shrink) -> Gen {
         let mut shape = Rng::seed(seed);
         let value = shape.split();
-        // The fast kernels need every operand dense, so half of the cases are.
-        let strided = shape.next_u64() >> 63 == 1 && !shrink.dense;
         Gen {
             shape,
             value,
+            // The fast kernels need every operand dense, so half of the cases are.
+            strided: turn % 2 == 1 && !shrink.dense,
             shrink,
             lengths: 0,
-            strided,
+            turn,
             fixed: None,
         }
+    }
+
+    /// The op of this case. Ops take turns, first with dense operands and then
+    /// with any, so that none depends on the draw to be tested at all.
+    fn op<T: Copy>(&mut self, ops: &[T]) -> T {
+        self.strided = self.turn / ops.len() % 2 == 1 && !self.shrink.dense;
+        ops[self.turn % ops.len()]
     }
 
     fn below(&mut self, n: usize) -> usize {
@@ -543,7 +570,7 @@ fn full(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 }
 
 fn cast(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let (to, (dims, _)) = (g.pick(&DTYPES), g.shape());
+    let (to, (dims, _)) = (g.op(&DTYPES), g.shape());
     (Call::Cast(to), vec![g.view(dtype, &dims, Values::Wild)])
 }
 
@@ -567,24 +594,24 @@ fn copy_into(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 }
 
 fn binary(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let (op, (dims, _)) = (g.pick(&BINARY_OPS), g.shape());
+    let (op, (dims, _)) = (g.op(&BINARY_OPS), g.shape());
     let operands = [(); 2].map(|()| g.view(dtype, &dims, Values::Wild));
     (Call::Binary(op), operands.into())
 }
 
 fn binary_scalar(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let (op, scalar, (dims, _)) = (g.pick(&BINARY_OPS), g.scalar(), g.shape());
+    let (op, scalar, (dims, _)) = (g.op(&BINARY_OPS), g.scalar(), g.shape());
     let x = g.view(dtype, &dims, Values::Wild);
     (Call::BinaryScalar(op, scalar), vec![x])
 }
 
 fn unary(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let (op, (dims, _)) = (g.pick(&UNARY_OPS), g.shape());
+    let (op, (dims, _)) = (g.op(&UNARY_OPS), g.shape());
     (Call::Unary(op), vec![g.view(dtype, &dims, Values::Wild)])
 }
 
 fn compare(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let (op, (dims, _)) = (g.pick(&CMP_OPS), g.shape());
+    let (op, (dims, _)) = (g.op(&CMP_OPS), g.shape());
     let operands = [(); 2].map(|()| g.view(dtype, &dims, Values::Wild));
     (Call::Compare(op), operands.into())
 }
@@ -602,7 +629,7 @@ fn masked_fill(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 }
 
 fn reduce(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let (op, (dims, axis)) = (g.pick(&REDUCE_OPS), g.shape());
+    let (op, (dims, axis)) = (g.op(&REDUCE_OPS), g.shape());
     let values = match op {
         ReduceOp::Sum | ReduceOp::Mean => g.pick(&[Values::Grid, Values::Large, Values::NonFinite]),
         ReduceOp::Max | ReduceOp::Min => g.pick(&[Values::Wild, Values::Large, Values::NonFinite]),
@@ -613,7 +640,7 @@ fn reduce(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 }
 
 fn arg_reduce(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let op = g.pick(&[ArgReduceOp::ArgMax, ArgReduceOp::ArgMin]);
+    let op = g.op(&ARG_REDUCE_OPS);
     let ((dims, axis), values) = (g.shape(), g.pick(&[Values::Wild, Values::Grid]));
     let x = g.view(dtype, &dims, values);
     (Call::ArgReduce(op, axis), vec![x])
@@ -692,7 +719,7 @@ fn scatter_add(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 }
 
 fn arg_sort(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let ((dims, axis), descending) = (g.shape(), g.one_in(2));
+    let (descending, (dims, axis)) = (g.op(&[false, true]), g.shape());
     let values = g.pick(&[Values::Wild, Values::Grid]);
     let x = g.view(dtype, &dims, values);
     (Call::ArgSort { axis, descending }, vec![x])
@@ -739,6 +766,7 @@ fn conv(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 }
 
 fn conv_backward(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
+    let op = g.op(&[ConvOp::Conv2dInputGrad, ConvOp::Conv2dWeightGrad]);
     let ((params, dims), channels) = (window(g, false), g.dim(&[1, 2, 3]));
     let weight = [channels, dims[1], params.kernel.0, params.kernel.1];
     let geometry = Conv2dGeometry::conv2d("conv2d", &dims, &weight, &params)
@@ -747,21 +775,15 @@ fn conv_backward(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
     let grad = g.view(dtype, &geometry.output_dims(), values);
     let x = g.view(dtype, &dims, Values::Small);
     let w = g.view(dtype, &weight, Values::Small);
-    if g.one_in(2) {
-        (
-            Call::Conv(ConvOp::Conv2dInputGrad, params),
-            vec![grad, w, x],
-        )
-    } else {
-        (
-            Call::Conv(ConvOp::Conv2dWeightGrad, params),
-            vec![grad, x, w],
-        )
-    }
+    let operands = match op {
+        ConvOp::Conv2dInputGrad => vec![grad, w, x],
+        _ => vec![grad, x, w],
+    };
+    (Call::Conv(op, params), operands)
 }
 
 fn pool(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let op = g.pick(&[
+    let op = g.op(&[
         ConvOp::MaxPool2d,
         ConvOp::AvgPool2d,
         ConvOp::MaxPool2dBackward,
@@ -786,6 +808,8 @@ fn softmax(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 }
 
 fn layer_norm(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
+    // Whether to return the saved statistics as well.
+    let saved = g.op(&[false, true]);
     let dims = g.rows();
     let width = [dims[dims.len() - 1]];
     let values = g.pick(&[Values::Grid, Values::Large, Values::NonFinite]);
@@ -796,8 +820,8 @@ fn layer_norm(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
     } else {
         0.1
     }];
-    if g.one_in(2) {
-        scalars.push(1.0); // Also return the saved statistics.
+    if saved {
+        scalars.push(1.0);
     }
     let x = g.view(dtype, &dims, values);
     let affine = [(); 2].map(|()| g.view(dtype, &width, Values::Small));
@@ -849,6 +873,9 @@ fn adam_step(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use super::super::{CONV_OPS, FUSED_OPS};
     use super::*;
 
     /// Every default case is well formed: the reference computes it, or
@@ -857,6 +884,86 @@ mod tests {
     fn generated_cases_run_on_the_reference() {
         check(Device::Cpu, &BTreeSet::new(), &[], |_| vec![]);
         assert_eq!(run_wide_rows(Device::Cpu, 2, 1), Vec::<String>::new());
+    }
+
+    /// The op a call selects within its kernels, which the coverage gate cannot
+    /// tell apart.
+    fn op(call: &Call) -> String {
+        match call {
+            Call::Cast(to) => format!("cast to {to}"),
+            Call::Binary(op) => format!("binary {op:?}"),
+            Call::BinaryScalar(op, _) => format!("binary_scalar {op:?}"),
+            Call::Unary(op) => format!("unary {op:?}"),
+            Call::Compare(op) => format!("compare {op:?}"),
+            Call::Reduce(op, _) => format!("reduce {op:?}"),
+            Call::ArgReduce(op, _) => format!("arg_reduce {op:?}"),
+            Call::Conv(op, _) => format!("conv {op:?}"),
+            Call::Fused(op, _) => format!("fused {op:?}"),
+            Call::ArgSort { descending, .. } => format!("arg_sort descending={descending}"),
+            Call::Full { .. } => "full".to_owned(),
+            Call::CopyStrided => "copy_strided".to_owned(),
+            Call::CopyInto { .. } => "copy_into".to_owned(),
+            Call::WhereCond => "where_cond".to_owned(),
+            Call::MaskedFill(_) => "masked_fill".to_owned(),
+            Call::Matmul => "matmul".to_owned(),
+            Call::IndexSelect(_) => "index_select".to_owned(),
+            Call::IndexAdd(_) => "index_add".to_owned(),
+            Call::Gather(_) => "gather".to_owned(),
+            Call::ScatterAdd(_) => "scatter_add".to_owned(),
+        }
+    }
+
+    /// Every op in every dtype, with dense and with other operands. Which of
+    /// them a backend may decline is for the capability tables to say.
+    #[test]
+    fn every_op_has_cases_in_every_dtype() {
+        let mut ops: Vec<String> = [
+            "arg_sort descending=false",
+            "arg_sort descending=true",
+            "copy_strided",
+            "copy_into",
+            "where_cond",
+            "masked_fill",
+            "matmul",
+            "index_select",
+            "index_add",
+            "gather",
+            "scatter_add",
+        ]
+        .map(str::to_owned)
+        .into();
+        let square = Conv2dParams {
+            kernel: (1, 1),
+            stride: (1, 1),
+            padding: (0, 0),
+            dilation: (1, 1),
+        };
+        ops.extend(DTYPES.map(|to| op(&Call::Cast(to))));
+        ops.extend(BINARY_OPS.map(|each| op(&Call::Binary(each))));
+        ops.extend(BINARY_OPS.map(|each| op(&Call::BinaryScalar(each, 0.0))));
+        ops.extend(UNARY_OPS.map(|each| op(&Call::Unary(each))));
+        ops.extend(CMP_OPS.map(|each| op(&Call::Compare(each))));
+        ops.extend(REDUCE_OPS.map(|each| op(&Call::Reduce(each, 0))));
+        ops.extend(ARG_REDUCE_OPS.map(|each| op(&Call::ArgReduce(each, 0))));
+        ops.extend(CONV_OPS.map(|each| op(&Call::Conv(each, square))));
+        ops.extend(FUSED_OPS.map(|each| op(&Call::Fused(each, vec![]))));
+
+        let mut cases: BTreeMap<_, [usize; 2]> = BTreeMap::new();
+        for seed in default_seeds() {
+            let (case, g) = build(seed, &Shrink::default());
+            let counts = cases.entry((op(&case.call), schedule(seed).1.to_string()));
+            counts.or_default()[usize::from(g.strided)] += 1;
+        }
+        for op in ops {
+            for dtype in DTYPES {
+                let counts = cases.get(&(op.clone(), dtype.to_string()));
+                let [dense, strided] = counts.copied().unwrap_or_default();
+                assert!(
+                    dense >= 2 && strided >= 2,
+                    "{op} in {dtype}: {dense} dense and {strided} other cases"
+                );
+            }
+        }
     }
 
     #[test]

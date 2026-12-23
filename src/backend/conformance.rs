@@ -45,8 +45,8 @@
 //! leave any of its kernels undispatched. So a new kernel needs a generated
 //! case that selects it:
 //!
-//! - A new variant of an op enum joins the list both suites sweep
-//!   (`BINARY_OPS`, `UNARY_OPS`, ...).
+//! - A new variant of an op enum has to join the list both suites sweep
+//!   (`UNARY_OPS` and the like) before the tests compile.
 //! - A new entry point, or a new encoding of one, gets a `Call` variant and a
 //!   function in `generated::RECIPES` that draws its arguments and operands
 //!   from `generated::Gen`. Draw each length with `Gen::dim`, or a failure
@@ -1411,58 +1411,33 @@ fn clone_operand(o: &Operand) -> Operand {
     }
 }
 
-/// Every variant of each op enum, hoisted so the edge-case sections below
-/// sweep exactly the same set the main sections do — a variant added to an
-/// enum and forgotten in one list would then be missing from both, which is a
-/// compile-time-visible omission rather than a silent hole.
-const BINARY_OPS: [BinaryOp; 7] = [
-    BinaryOp::Add,
-    BinaryOp::Sub,
-    BinaryOp::Mul,
-    BinaryOp::Div,
-    BinaryOp::Maximum,
-    BinaryOp::Minimum,
-    BinaryOp::Pow,
-];
-const UNARY_OPS: [UnaryOp; 17] = [
-    UnaryOp::Relu,
-    UnaryOp::Gelu,
-    UnaryOp::Exp,
-    UnaryOp::Ln,
-    UnaryOp::Sqrt,
-    UnaryOp::Tanh,
-    UnaryOp::Sigmoid,
-    UnaryOp::Neg,
-    UnaryOp::Abs,
-    UnaryOp::Sign,
-    UnaryOp::Recip,
-    UnaryOp::Floor,
-    UnaryOp::Ceil,
-    UnaryOp::Round,
-    UnaryOp::Erf,
-    UnaryOp::Softplus,
-    UnaryOp::Expm1,
-];
-const CMP_OPS: [CmpOp; 6] = [
-    CmpOp::Eq,
-    CmpOp::Ne,
-    CmpOp::Lt,
-    CmpOp::Le,
-    CmpOp::Gt,
-    CmpOp::Ge,
-];
-const REDUCE_OPS: [ReduceOp; 5] = [
-    ReduceOp::Sum,
-    ReduceOp::Mean,
-    ReduceOp::Max,
-    ReduceOp::Min,
-    ReduceOp::Prod,
-];
+/// A list of every variant of an op enum, for the table and the generator to
+/// sweep. The `match` makes a variant missing from the list a compile error.
+macro_rules! every_variant {
+    ($list:ident: $op:ident { $($variant:ident),+ $(,)? }) => {
+        const $list: [$op; [$(stringify!($variant)),+].len()] = [$($op::$variant),+];
+        const _: fn($op) = |op| match op {
+            $($op::$variant => (),)+
+        };
+    };
+}
+every_variant!(BINARY_OPS: BinaryOp { Add, Sub, Mul, Div, Maximum, Minimum, Pow });
+every_variant!(UNARY_OPS: UnaryOp {
+    Relu, Gelu, Exp, Ln, Sqrt, Tanh, Sigmoid, Neg, Abs, Sign, Recip, Floor, Ceil, Round, Erf,
+    Softplus, Expm1,
+});
+every_variant!(CMP_OPS: CmpOp { Eq, Ne, Lt, Le, Gt, Ge });
+every_variant!(REDUCE_OPS: ReduceOp { Sum, Mean, Max, Min, Prod });
+every_variant!(ARG_REDUCE_OPS: ArgReduceOp { ArgMax, ArgMin });
+every_variant!(CONV_OPS: ConvOp {
+    Conv2d, MaxPool2d, AvgPool2d, Conv2dInputGrad, Conv2dWeightGrad, MaxPool2dBackward,
+    AvgPool2dBackward,
+});
+every_variant!(FUSED_OPS: FusedOp { Softmax, LayerNorm, SgdStep, AdamStep });
 
 /// Binary, scalar-binary, unary, comparison, `where`, and `masked_fill`.
 fn push_elementwise(cases: &mut Vec<Case>) {
-    const BINARY: [BinaryOp; 7] = BINARY_OPS;
-    for op in BINARY {
+    for op in BINARY_OPS {
         cases.push(Case::new(
             format!("binary.{op:?}.f32"),
             Call::Binary(op),
@@ -1514,8 +1489,7 @@ fn push_elementwise(cases: &mut Vec<Case>) {
         ));
     }
 
-    const UNARY: [UnaryOp; 17] = UNARY_OPS;
-    for op in UNARY {
+    for op in UNARY_OPS {
         // Strictly positive data keeps `ln`/`sqrt` in-domain; the signed
         // sample below covers the sign-sensitive unaries.
         cases.push(Case::new(
@@ -1549,8 +1523,7 @@ fn push_elementwise(cases: &mut Vec<Case>) {
         ));
     }
 
-    const CMP: [CmpOp; 6] = CMP_OPS;
-    for op in CMP {
+    for op in CMP_OPS {
         cases.push(Case::new(
             format!("compare.{op:?}.f32"),
             Call::Compare(op),
@@ -1751,8 +1724,7 @@ fn push_strided_integers_and_selection(cases: &mut Vec<Case>) {
 /// Axis reductions and index-producing reductions, over dense and strided
 /// views, on every axis.
 fn push_reduce(cases: &mut Vec<Case>) {
-    const REDUCE: [ReduceOp; 5] = REDUCE_OPS;
-    for op in REDUCE {
+    for op in REDUCE_OPS {
         for axis in [0usize, 1] {
             cases.push(Case::new(
                 format!("reduce.{op:?}.f32.axis{axis}"),
@@ -1801,7 +1773,7 @@ fn push_reduce(cases: &mut Vec<Case>) {
             vec![bools(&[2, 3], &A_BOOL)],
         ));
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         for axis in [0usize, 1] {
             cases.push(Case::new(
                 format!("arg_reduce.{op:?}.f32.axis{axis}"),
@@ -2454,7 +2426,7 @@ fn push_known_bugs(cases: &mut Vec<Case>) {
             f32s(&[1], &[0.2]),
         ],
     );
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         push(
             &format!("arg_reduce.{op:?}.f16.nan_last"),
             Call::ArgReduce(op, 0),
@@ -2768,7 +2740,7 @@ fn push_non_finite(cases: &mut Vec<Case>) {
             ));
         }
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         // A NaN must win *both* directions, so `max`/`argmax` name the same
         // element. Both axes, because the NaN is in a different position
         // relative to the walk in each.
@@ -2910,7 +2882,7 @@ fn push_integer_extremes(cases: &mut Vec<Case>) {
             vec![i64s(&[2, 3], &EXTREME_A)],
         ));
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         cases.push(Case::new(
             format!("arg_reduce.{op:?}.i64.extremes"),
             Call::ArgReduce(op, 1),
@@ -3409,7 +3381,7 @@ fn push_f64(cases: &mut Vec<Case>) {
             ));
         }
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         cases.push(Case::new(
             format!("arg_reduce.{op:?}.f64"),
             Call::ArgReduce(op, 1),
