@@ -3,6 +3,7 @@
 
 mod cache;
 mod generate;
+mod gpt2;
 mod transformer;
 
 pub use cache::KvCache;

@@ -107,7 +107,8 @@ impl std::fmt::Debug for Probability {
 /// assert_eq!(config.feed_forward_dim(), 16); // 4 * embed_dim, the default
 /// ```
 ///
-/// The architecture of GPT-2:
+/// The architecture of GPT-2, whose weights
+/// [`load_gpt2`](DecoderTransformer::load_gpt2) reads:
 ///
 /// ```
 /// use rstorch::models::{Activation, TransformerConfig};
@@ -606,6 +607,68 @@ impl Dropouts {
     }
 }
 
+/// Where the parameters of a model under construction come from.
+enum Weights<'a> {
+    Random(&'a mut Rng),
+    /// Matrices of zeros that take no memory, for a loader that goes on to
+    /// replace every parameter.
+    Placeholder,
+}
+
+impl Weights<'_> {
+    fn placeholder(rows: usize, columns: usize, device: &Device) -> Result<Tensor> {
+        Tensor::zeros([1, 1], DType::F32, device)?.broadcast_to([rows, columns])
+    }
+
+    fn embedding(
+        &mut self,
+        rows: usize,
+        config: &TransformerConfig,
+        device: &Device,
+    ) -> Result<Embedding> {
+        let width = config.embed_dim;
+        match self {
+            Weights::Random(rng) if config.tied_output => {
+                let table = Tensor::randn([rows, width], DType::F32, device, rng)?;
+                Embedding::from_weight(table.mul_scalar(TIED_EMBEDDING_STD)?)
+            }
+            Weights::Random(rng) => Embedding::new(rows, width, device, rng),
+            Weights::Placeholder => Embedding::from_weight(Self::placeholder(rows, width, device)?),
+        }
+    }
+
+    fn linear(&mut self, inputs: usize, outputs: usize, device: &Device) -> Result<Linear> {
+        match self {
+            Weights::Random(rng) => Linear::new(inputs, outputs, device, rng),
+            Weights::Placeholder => Linear::with_init(inputs, outputs, device, |_, device| {
+                Self::placeholder(outputs, inputs, device)
+            }),
+        }
+    }
+
+    fn attention(
+        &mut self,
+        config: &TransformerConfig,
+        device: &Device,
+    ) -> Result<MultiHeadAttention> {
+        let (width, heads) = (config.embed_dim, config.num_heads);
+        match self {
+            Weights::Random(rng) if config.attention_bias => {
+                MultiHeadAttention::new(width, heads, device, rng)
+            }
+            Weights::Random(rng) => MultiHeadAttention::new_without_bias(width, heads, device, rng),
+            Weights::Placeholder => MultiHeadAttention::build(
+                "MultiHeadAttention::new",
+                width,
+                heads,
+                config.attention_bias,
+                device,
+                || Self::placeholder(width, width, device),
+            ),
+        }
+    }
+}
+
 #[derive(rstorch::Module)]
 struct Block {
     norm1: LayerNorm,
@@ -618,18 +681,14 @@ struct Block {
 }
 
 impl Block {
-    fn new(config: &TransformerConfig, device: &Device, rng: &mut Rng) -> Result<Self> {
-        let attention = if config.attention_bias {
-            MultiHeadAttention::new
-        } else {
-            MultiHeadAttention::new_without_bias
-        };
+    fn new(config: &TransformerConfig, device: &Device, weights: &mut Weights<'_>) -> Result<Self> {
+        let (width, hidden) = (config.embed_dim, config.feed_forward_dim);
         Ok(Self {
-            norm1: LayerNorm::new([config.embed_dim], device)?,
-            attention: attention(config.embed_dim, config.num_heads, device, rng)?,
-            norm2: LayerNorm::new([config.embed_dim], device)?,
-            feed_forward1: Linear::new(config.embed_dim, config.feed_forward_dim, device, rng)?,
-            feed_forward2: Linear::new(config.feed_forward_dim, config.embed_dim, device, rng)?,
+            norm1: LayerNorm::new([width], device)?,
+            attention: weights.attention(config, device)?,
+            norm2: LayerNorm::new([width], device)?,
+            feed_forward1: weights.linear(width, hidden, device)?,
+            feed_forward2: weights.linear(hidden, width, device)?,
             activation: config.activation,
         })
     }
@@ -718,31 +777,32 @@ impl DecoderTransformer {
     /// divide `embed_dim`, or a dropout probability is not in `[0, 1)`, plus
     /// allocation errors from the constituent layers.
     pub fn new(config: TransformerConfig, device: &Device, rng: &mut Rng) -> Result<Self> {
+        Self::build(config, device, Weights::Random(rng))
+    }
+
+    /// A model for a loader that replaces every parameter. Until then its
+    /// matrices are zeros that take no memory.
+    pub(super) fn placeholder(config: TransformerConfig, device: &Device) -> Result<Self> {
+        Self::build(config, device, Weights::Placeholder)
+    }
+
+    fn build(config: TransformerConfig, device: &Device, mut weights: Weights<'_>) -> Result<Self> {
         config.validate()?;
-        let mut embedding = |rows| {
-            if !config.tied_output {
-                return Embedding::new(rows, config.embed_dim, device, rng);
-            }
-            let table = Tensor::randn([rows, config.embed_dim], DType::F32, device, rng)?;
-            Embedding::from_weight(table.mul_scalar(TIED_EMBEDDING_STD)?)
-        };
-        let token_embedding = embedding(config.vocab_size)?;
-        let position_embedding = embedding(config.max_seq_len)?;
+        let token_embedding = weights.embedding(config.vocab_size, &config, device)?;
+        let position_embedding = weights.embedding(config.max_seq_len, &config, device)?;
         let blocks = (0..config.num_layers)
-            .map(|_| Block::new(&config, device, rng))
+            .map(|_| Block::new(&config, device, &mut weights))
             .collect::<Result<_>>()?;
         let final_norm = LayerNorm::new([config.embed_dim], device)?;
         let output = if config.tied_output {
             None
         } else {
-            Some(Linear::new(
-                config.embed_dim,
-                config.vocab_size,
-                device,
-                rng,
-            )?)
+            Some(weights.linear(config.embed_dim, config.vocab_size, device)?)
         };
-        let dropouts = Dropouts::new(&config, rng)?;
+        let dropouts = match weights {
+            Weights::Random(rng) => Dropouts::new(&config, rng)?,
+            Weights::Placeholder => Dropouts::new(&config, &mut Rng::seed(0))?,
+        };
         Ok(Self {
             token_embedding,
             position_embedding,
@@ -1137,7 +1197,7 @@ impl DecoderTransformer {
             .ok_or_else(|| Error::persistence("checkpoint has no config section"))?;
         let config = TransformerConfig::decode(encoded)?;
         config.check_tensors(&envelope)?;
-        let mut model = Self::new(config, device, &mut Rng::seed(0))?;
+        let mut model = Self::placeholder(config, device)?;
         // Every parameter is replaced by the stored tensor as it is, dtype
         // included. Layers are constructed in F32, and casting them first would
         // tie loading to the casts a device happens to implement.

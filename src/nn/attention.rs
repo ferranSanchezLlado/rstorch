@@ -266,25 +266,11 @@ struct Proj {
 }
 
 impl Proj {
-    /// Glorot/Xavier-uniform weights on `U(-a, a)`, `a = √(6 / (in + out))`,
-    /// and zero bias — `PyTorch`'s `MultiheadAttention` initialization.
-    fn new(
-        in_features: usize,
-        out_features: usize,
-        bias: bool,
-        device: &Device,
-        rng: &mut Rng,
-    ) -> Result<Proj> {
-        let limit = (6.0 / (in_features + out_features) as f64).sqrt();
-        let weight = Tensor::rand([out_features, in_features], DType::F32, device, rng)?
-            .mul_scalar(2.0 * limit)?
-            .sub_scalar(limit)?;
+    /// `weight`, which is `[out_features, in_features]`, and a zero bias.
+    fn new(weight: Tensor, bias: bool, device: &Device) -> Result<Proj> {
         let bias = if bias {
-            Some(Param::new(Tensor::zeros(
-                [out_features],
-                DType::F32,
-                device,
-            )?))
+            let zeros = Tensor::zeros([weight.dims()[0]], DType::F32, device)?;
+            Some(Param::new(zeros))
         } else {
             None
         };
@@ -302,6 +288,15 @@ impl Proj {
             None => Ok(out),
         }
     }
+}
+
+/// A Glorot/Xavier-uniform `[dim, dim]` weight on `U(-a, a)`, `a = √(6 / 2dim)`:
+/// `PyTorch`'s `MultiheadAttention` initialization.
+fn xavier(dim: usize, device: &Device, rng: &mut Rng) -> Result<Tensor> {
+    let limit = (6.0 / (dim + dim) as f64).sqrt();
+    Tensor::rand([dim, dim], DType::F32, device, rng)?
+        .mul_scalar(2.0 * limit)?
+        .sub_scalar(limit)
 }
 
 /// Multi-head attention over runtime dimensions, with the mask as an
@@ -383,7 +378,7 @@ impl MultiHeadAttention {
             num_heads,
             true,
             device,
-            rng,
+            || xavier(embed_dim, device, rng),
         )
     }
 
@@ -407,17 +402,19 @@ impl MultiHeadAttention {
             num_heads,
             false,
             device,
-            rng,
+            || xavier(embed_dim, device, rng),
         )
     }
 
-    fn build(
+    /// Every constructor. `weight` makes the four `[embed_dim, embed_dim]`
+    /// weights, in q/k/v/out order.
+    pub(crate) fn build(
         op: &'static str,
         embed_dim: usize,
         num_heads: usize,
         bias: bool,
         device: &Device,
-        rng: &mut Rng,
+        mut weight: impl FnMut() -> Result<Tensor>,
     ) -> Result<MultiHeadAttention> {
         if embed_dim == 0 || num_heads == 0 || !embed_dim.is_multiple_of(num_heads) {
             return Err(Error::InvalidArg {
@@ -430,10 +427,8 @@ impl MultiHeadAttention {
         }
         // Four independent draws from the one stream, in q/k/v/out order: the
         // initialization is reproducible from the seed.
-        let q_proj = Proj::new(embed_dim, embed_dim, bias, device, rng)?;
-        let k_proj = Proj::new(embed_dim, embed_dim, bias, device, rng)?;
-        let v_proj = Proj::new(embed_dim, embed_dim, bias, device, rng)?;
-        let out_proj = Proj::new(embed_dim, embed_dim, bias, device, rng)?;
+        let mut proj = || Proj::new(weight()?, bias, device);
+        let (q_proj, k_proj, v_proj, out_proj) = (proj()?, proj()?, proj()?, proj()?);
         Ok(MultiHeadAttention {
             q_proj,
             k_proj,

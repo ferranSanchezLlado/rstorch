@@ -120,6 +120,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   the model of 1.0.0, and such a model is still saved as a file 1.0.0 can load.
   A checkpoint of any other is refused by 1.0.0 with "unsupported transformer
   config version 2".
+- `DecoderTransformer::load_gpt2` loads GPT-2 as Hugging Face Transformers
+  publishes it, from a directory with its `config.json` and `model.safetensors`,
+  and `load_gpt2_from_hub` (feature `hub`) downloads the two first. Any size of
+  GPT-2, distilgpt2 and fine-tuned models load. A config that cannot be
+  represented exactly, or a tensor that is missing or left over, is an error.
 
 ### Changed
 
@@ -134,7 +139,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy
   the whole cached prefix in every layer for each token.
-- Loading a model checkpoint makes one fewer copy of every tensor.
+- Loading a model checkpoint makes one fewer copy of every tensor, and
+  `DecoderTransformer::load_checkpoint` no longer draws random weights first.
 - Backward computes only the gradients that are used. An op with an untraced
   input (the data entering the first layer, a frozen weight) no longer runs the
   kernel for that input's gradient, nor keeps alive an operand only that
