@@ -24,9 +24,16 @@ impl DecoderTransformer {
     /// them loads with
     /// [`ByteLevelBpe::load_gpt2`](crate::text::ByteLevelBpe::load_gpt2).
     ///
-    /// The model computes in `F32`, whatever float dtype the file has. It
-    /// keeps the dropout probabilities of its config, which act under a
-    /// training [`Mode`](crate::nn::Mode) only. Save it with
+    /// The model computes in `F32`, whatever float dtype the file has. Its
+    /// output layer is tied to the token embedding, unless the config says
+    /// otherwise or the file has an `lm_head.weight` that differs from the
+    /// embedding, which is what Transformers does too.
+    ///
+    /// The dropout probabilities are those of the config, 0.1 in the original
+    /// models, and act under a training [`Mode`](crate::nn::Mode) only. A loaded
+    /// model always starts the same sequence of dropout masks.
+    ///
+    /// Save the model with
     /// [`save_checkpoint`](Self::save_checkpoint) to load it with
     /// [`load_checkpoint`](Self::load_checkpoint) from then on.
     ///
@@ -34,11 +41,12 @@ impl DecoderTransformer {
     ///
     /// [`Error::Persistence`] if a file is missing or malformed, exceeds
     /// `limits`, or the config describes a model this type cannot represent
-    /// exactly, such as another `model_type` or an output layer that is not
-    /// tied. Every tensor must be accounted for: one that is missing, has
-    /// another shape than the config implies, or has no place in the model is
-    /// an error too, except for the attention mask some files include and a copy
-    /// of the tied output weight. Allocation errors on `device` propagate.
+    /// exactly, such as another `model_type`. Every tensor must be accounted
+    /// for: one that is missing, has another shape than the config implies, or
+    /// has no place in the model is an error too, except for the attention mask
+    /// some files include. All of that is checked before the model is built, so
+    /// a config cannot ask for more memory than the file backs. Allocation
+    /// errors on `device` propagate.
     ///
     /// # Examples
     ///
@@ -75,42 +83,40 @@ impl DecoderTransformer {
         let weights = file("model.safetensors")
             .or_else(|error| file("model.safetensors.index.json").map_err(|_| error))?;
 
-        let config = read_capped(&config, limits.max_metadata_bytes)
+        let mut config = read_capped(&config, limits.max_metadata_bytes)
             .and_then(|json| parse_config(&json))
-            .and_then(|parsed| check_size(&parsed, limits).map(|()| parsed))
-            .map_err(|error| match error {
-                Error::Persistence { msg, source } => Error::Persistence {
-                    msg: format!("{}: {msg}", config.display()),
-                    source,
-                },
-                error => error,
-            })?;
+            .map_err(|error| in_file(&config, error))?;
+        let importer = importer(&weights, &config);
+        // Transformers ties only what is equal: a model may have been given
+        // another output layer without its config saying so.
+        if config.tied_output()
+            && let Some(output) = importer.read("output.weight", limits)?
+            && importer.read("token_embedding.weight", limits)? != Some(output)
+        {
+            config = config.with_tied_output(false);
+        }
+        let tied = config.tied_output();
+        let importer = importer.ignore(move |path| tied && path == "output.weight");
+
+        // Only now is it known that the file backs the sizes in the config.
+        let shapes = importer.shapes(limits)?;
+        let shapes = shapes.iter().map(|(path, dims)| (path.as_str(), &dims[..]));
+        config
+            .check_shapes(&shapes.collect())
+            .map_err(|error| in_file(&weights, error))?;
         let mut model = Self::placeholder(config, device)?;
-        let width = model.config().embed_dim();
-        WeightImporter::new(weights)
-            // `GPT2LMHeadModel` saves its tensors under this prefix; the
-            // original files are of the `GPT2Model` inside it.
-            .strip_prefix("transformer.")
-            .ignore(|name| {
-                name.ends_with(".attn.bias")
-                    || name.ends_with(".attn.masked_bias")
-                    || name == "lm_head.weight"
-            })
-            .transpose(|name| name.contains(".c_") && name.ends_with(".weight"))
-            .split(0, |name| {
-                let (block, leaf) = name.split_once("c_attn.")?;
-                let pieces = ["q_proj", "k_proj", "v_proj"];
-                Some(pieces.map(|q| (format!("{block}{q}.{leaf}"), width)).into())
-            })
-            .rename(parameter_path)
-            .cast_floats()
-            .load_into(&mut model, &LoadOptions::strict().with_limits(*limits))?;
+        importer.load_into(&mut model, &LoadOptions::strict().with_limits(*limits))?;
         Ok(model)
     }
 
     /// Download `config.json` and `model.safetensors` from `repo` into its
     /// cache, unless they are there already, and load them with
     /// [`load_gpt2`](Self::load_gpt2).
+    ///
+    /// The original GPT-2 is a 548 MB download, and nothing reports its
+    /// progress. For that, fetch the files with
+    /// [`HfRepo::get_with_progress`] and call `load_gpt2` on their directory,
+    /// as `examples/gpt2.rs` does.
     ///
     /// # Errors
     ///
@@ -138,6 +144,36 @@ impl DecoderTransformer {
     }
 }
 
+/// Say which file `error` is about.
+fn in_file(path: &Path, error: Error) -> Error {
+    match error {
+        Error::Persistence { msg, source } => Error::Persistence {
+            msg: format!("{}: {msg}", path.display()),
+            source,
+        },
+        error => error,
+    }
+}
+
+/// The rules that turn the tensors of a GPT-2 file into this crate's.
+fn importer(weights: &Path, config: &TransformerConfig) -> WeightImporter<'static> {
+    let width = config.embed_dim();
+    WeightImporter::new(weights)
+        // `GPT2LMHeadModel` saves its tensors under this prefix; the original
+        // files are of the `GPT2Model` inside it.
+        .strip_prefix("transformer.")
+        // The causal mask.
+        .ignore(|name| name.ends_with(".attn.bias") || name.ends_with(".attn.masked_bias"))
+        .transpose(|name| name.contains(".c_") && name.ends_with(".weight"))
+        .split(0, move |name| {
+            let (block, leaf) = name.split_once("c_attn.")?;
+            let pieces = ["q_proj", "k_proj", "v_proj"];
+            Some(pieces.map(|q| (format!("{block}{q}.{leaf}"), width)).into())
+        })
+        .rename(parameter_path)
+        .cast_floats()
+}
+
 /// This crate's path for the GPT-2 parameter `name`, whose `c_attn` is already
 /// split.
 fn parameter_path(name: &str) -> String {
@@ -145,6 +181,7 @@ fn parameter_path(name: &str) -> String {
         ("wte.", "token_embedding."),
         ("wpe.", "position_embedding."),
         ("ln_f.", "final_norm."),
+        ("lm_head.", "output."),
         ("h.", "blocks."),
     ]
     .iter()
@@ -165,21 +202,31 @@ fn parameter_path(name: &str) -> String {
 fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
     let json: Value =
         serde_json::from_slice(json).map_err(|e| Error::persistence_with("not JSON", e))?;
-    let required = |name: &str, value: Option<usize>| {
-        value.ok_or_else(|| Error::persistence(format!("no `{name}`")))
-    };
     let unsupported = |name: &str| {
         let value = &json[name];
         Error::persistence(format!(
             "`{name}` is {value}, which DecoderTransformer cannot represent"
         ))
     };
+    let size = |name: &str| match field::<usize>(&json, name)? {
+        Some(0) => Err(unsupported(name)),
+        size => Ok(size),
+    };
+    let required =
+        |name: &str| size(name)?.ok_or_else(|| Error::persistence(format!("no `{name}`")));
+    let dropout = |name: &str| {
+        let p = field(&json, name)?.unwrap_or(0.1);
+        if (0.0..1.0).contains(&p) {
+            Ok(p)
+        } else {
+            Err(unsupported(name))
+        }
+    };
 
     if field::<String>(&json, "model_type")?.is_some_and(|name| name != "gpt2") {
         return Err(unsupported("model_type"));
     }
     for (name, supported) in [
-        ("tie_word_embeddings", true),
         ("scale_attn_weights", true),
         ("scale_attn_by_inverse_layer_idx", false),
         ("add_cross_attention", false),
@@ -199,24 +246,31 @@ fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
         Some(_) => return Err(unsupported(ACTIVATION)),
     };
 
-    let positions = match field(&json, "n_positions")? {
-        Some(positions) => Some(positions),
-        None => field(&json, "n_ctx")?,
+    let (width, heads) = (required("n_embd")?, required("n_head")?);
+    if !width.is_multiple_of(heads) {
+        return Err(Error::persistence(format!(
+            "`n_head` is {heads}, which does not divide `n_embd`, {width}"
+        )));
+    }
+    let positions = match size("n_ctx")? {
+        Some(positions) if json["n_positions"].is_null() => positions,
+        _ => required("n_positions")?,
     };
     let config = TransformerConfig::new(
-        required("vocab_size", field(&json, "vocab_size")?)?,
-        required("n_positions", positions)?,
-        required("n_embd", field(&json, "n_embd")?)?,
-        required("n_head", field(&json, "n_head")?)?,
-        required("n_layer", field(&json, "n_layer")?)?,
+        required("vocab_size")?,
+        positions,
+        width,
+        heads,
+        required("n_layer")?,
     )
     .with_attention_bias(true)
-    .with_tied_output(true)
+    .with_tied_output(field(&json, "tie_word_embeddings")?.unwrap_or(true))
+    .with_output_bias(false)
     .with_activation(activation)
-    .with_embedding_dropout(field(&json, "embd_pdrop")?.unwrap_or(0.1))
-    .with_attention_dropout(field(&json, "attn_pdrop")?.unwrap_or(0.1))
-    .with_residual_dropout(field(&json, "resid_pdrop")?.unwrap_or(0.1));
-    Ok(match field(&json, "n_inner")? {
+    .with_embedding_dropout(dropout("embd_pdrop")?)
+    .with_attention_dropout(dropout("attn_pdrop")?)
+    .with_residual_dropout(dropout("resid_pdrop")?);
+    Ok(match size("n_inner")? {
         Some(hidden) => config.with_feed_forward_dim(hidden),
         None => config,
     })
@@ -226,34 +280,6 @@ fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
 fn field<T: DeserializeOwned>(json: &Value, name: &str) -> Result<Option<T>> {
     serde_json::from_value(json[name].clone())
         .map_err(|e| Error::persistence_with(format!("`{name}` is {}", json[name]), e))
-}
-
-/// Refuse a config that no file within `limits` can hold the weights of.
-///
-/// The importer compares every shape with the file, but it needs a model to
-/// compare with, and this is what bounds the size of that one.
-fn check_size(config: &TransformerConfig, limits: &Limits) -> Result<()> {
-    let [width, hidden, layers, rows] = [
-        config.embed_dim(),
-        config.feed_forward_dim(),
-        config.num_layers(),
-        config.vocab_size().saturating_add(config.max_seq_len()),
-    ]
-    .map(|n| n as u64);
-    let per_layer = width
-        .saturating_mul(4)
-        .saturating_add(hidden.saturating_mul(2))
-        .saturating_mul(width);
-    let elements = layers
-        .saturating_mul(per_layer)
-        .saturating_add(rows.saturating_mul(width));
-    // Two bytes is the smallest float.
-    if layers > limits.max_records || elements > limits.max_total_bytes / 2 {
-        return Err(Error::persistence(format!(
-            "a model of {layers} layers and {elements} weights does not fit in the reader limits"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -279,21 +305,23 @@ mod tests {
         let expected = TransformerConfig::new(50257, 1024, 768, 12, 12)
             .with_attention_bias(true)
             .with_tied_output(true)
+            .with_output_bias(false)
             .with_activation(Activation::GeluTanh)
             .with_embedding_dropout(0.1)
             .with_attention_dropout(0.1)
             .with_residual_dropout(0.1);
         assert_eq!(parse(GPT2).unwrap(), expected);
-        check_size(&expected, &Limits::default()).unwrap();
 
         // Fields a variant may leave out or change.
         let variant = GPT2
             .replace(r#""n_positions": 1024,"#, r#""n_inner": 100,"#)
             .replace("gelu_new", "gelu")
+            .replace(r#""n_ctx""#, r#""tie_word_embeddings": false, "n_ctx""#)
             .replace(r#""attn_pdrop": 0.1"#, r#""attn_pdrop": 0"#);
         let variant = parse(&variant).unwrap();
         let expected = expected
             .with_feed_forward_dim(100)
+            .with_tied_output(false)
             .with_activation(Activation::Gelu)
             .with_attention_dropout(0.0);
         assert_eq!(variant, expected);
@@ -309,10 +337,18 @@ mod tests {
             ("1e-05", "1e-06", "layer_norm_epsilon"),
             (r#""n_layer": 12,"#, "", "n_layer"),
             (r#""n_layer": 12"#, r#""n_layer": -1"#, "n_layer"),
+            (r#""n_embd": 768"#, r#""n_embd": 0"#, "`n_embd` is 0"),
+            (r#""n_head": 12"#, r#""n_head": 5"#, "`n_head` is 5"),
+            (r#""n_ctx""#, r#""n_inner": 0, "n_ctx""#, "`n_inner` is 0"),
             (
-                r#""n_ctx""#,
-                r#""tie_word_embeddings": false, "n_ctx""#,
-                "tie_word",
+                r#""resid_pdrop": 0.1"#,
+                r#""resid_pdrop": 1.0"#,
+                "`resid_pdrop` is 1.0",
+            ),
+            (
+                r#""attn_pdrop": 0.1"#,
+                r#""attn_pdrop": -1"#,
+                "`attn_pdrop` is -1",
             ),
             (
                 r#""n_ctx""#,
@@ -336,25 +372,6 @@ mod tests {
             let error = parse(&json).unwrap_err();
             assert!(matches!(error, Error::Persistence { .. }), "{error}");
             assert!(error.to_string().contains(mention), "{mention}: {error}");
-        }
-    }
-
-    #[test]
-    fn a_config_no_file_could_back_is_refused_before_construction() {
-        const HUGE: usize = usize::MAX;
-        let config = parse(GPT2).unwrap();
-        for config in [
-            config.clone().with_vocab_size(HUGE),
-            config.clone().with_max_seq_len(HUGE),
-            config.clone().with_feed_forward_dim(1 << 40),
-            config.clone().with_embed_dim(HUGE),
-            config.clone().with_num_layers(HUGE),
-            TransformerConfig::new(1, 1, 1, 1, 2_000_000),
-        ] {
-            assert!(
-                check_size(&config, &Limits::default()).is_err(),
-                "{config:?}"
-            );
         }
     }
 }

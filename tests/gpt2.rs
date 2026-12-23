@@ -160,7 +160,7 @@ fn every_tensor_must_be_accounted_for() {
     let bias = tensors.remove("h.1.attn.c_attn.bias").unwrap();
     scratch.write("model.safetensors", &tensors);
     assert!(
-        error().contains("missing `blocks.1.attention.k_proj.bias`"),
+        error().contains("missing tensor `blocks.1.attention.q_proj.bias`"),
         "{}",
         error()
     );
@@ -169,15 +169,12 @@ fn every_tensor_must_be_accounted_for() {
     tensors.insert("h.1.attn.extra".to_string(), bias);
     scratch.write("model.safetensors", &tensors);
     assert!(
-        error().contains("unexpected `blocks.1.attention.extra`"),
+        error().contains("unexpected tensor `blocks.1.attention.extra`"),
         "{}",
         error()
     );
 
-    // A copy of the tied weight is not an extra.
-    tensors = complete.clone();
-    tensors.insert("lm_head.weight".to_string(), complete["wte.weight"].clone());
-    scratch.write("model.safetensors", &tensors);
+    scratch.write("model.safetensors", &complete);
     load().unwrap();
 
     // The config disagrees with the file.
@@ -186,22 +183,83 @@ fn every_tensor_must_be_accounted_for() {
         (
             r#""n_layer": 2"#,
             r#""n_layer": 1"#,
-            "unexpected `blocks.1.",
+            "unexpected tensor `blocks.1.",
         ),
-        (r#""n_layer": 2"#, r#""n_layer": 3"#, "missing `blocks.2."),
+        (
+            r#""n_layer": 2"#,
+            r#""n_layer": 3"#,
+            "missing tensor `blocks.2.",
+        ),
         (
             r#""n_positions": 32"#,
             r#""n_positions": 64"#,
-            "`wpe.weight`",
+            "`position_embedding.weight` shape mismatch",
         ),
         (r#""n_embd": 16"#, r#""n_embd": 8"#, "cannot import tensor"),
         ("gelu_new", "relu", "config.json: `activation_function`"),
+        (
+            r#""n_head": 2"#,
+            r#""n_head": 3"#,
+            "config.json: `n_head` is 3",
+        ),
     ] {
         let changed = config.replace(field, other);
         assert_ne!(changed, config);
         std::fs::write(scratch.0.join("config.json"), changed).unwrap();
         assert!(error().contains(mention), "{other}: {}", error());
     }
+}
+
+/// Transformers ties the output to the embedding only if the file has no output
+/// weight or an equal one, whatever the config says.
+#[test]
+fn an_output_weight_of_its_own_is_not_tied() {
+    let scratch = Scratch::new("untied");
+    let complete = read(format!("{FIXTURES}/lm_head/model.safetensors"));
+    let expected = read(format!("{FIXTURES}/expected.safetensors"));
+    let expected = |name: &str| expected[name].to_tensor(&CPU).unwrap();
+    let (tokens, logits) = (expected("tokens"), expected("logits"));
+    let table = &complete["transformer.wte.weight"];
+    let doubled = table.to_tensor(&CPU).unwrap().mul_scalar(2.0).unwrap();
+    let doubled = HostTensor::from_tensor(&doubled).unwrap();
+    let config = std::fs::read_to_string(scratch.0.join("config.json")).unwrap();
+    let load = || load(&scratch.0, &CPU);
+
+    for (says_tied, output, tied, scale) in [
+        (true, table, true, 1.0),
+        (true, &doubled, false, 2.0),
+        (false, table, false, 1.0),
+        (false, &doubled, false, 2.0),
+    ] {
+        let context = format!("config says {says_tied}, scale {scale}");
+        let field = format!(r#""tie_word_embeddings": {says_tied}"#);
+        let config = config.replace(r#""tie_word_embeddings": true"#, &field);
+        assert!(config.contains(&field));
+        std::fs::write(scratch.0.join("config.json"), config).unwrap();
+        let mut tensors = complete.clone();
+        tensors.insert("lm_head.weight".to_string(), output.clone());
+        scratch.write("model.safetensors", &tensors);
+
+        let model = load().unwrap();
+        assert_eq!(model.config().tied_output(), tied, "{context}");
+        let state = model.state_dict().unwrap();
+        assert_eq!(state.contains_key("output.weight"), !tied, "{context}");
+        assert!(!state.contains_key("output.bias"), "{context}");
+        // The checkpoint keeps the output layer too.
+        let path = scratch.0.join("checkpoint.safetensors");
+        model.save_checkpoint(&path, &Limits::default()).unwrap();
+        let restored = DecoderTransformer::load_checkpoint(&path, &CPU, &Limits::default());
+        let want = logits.mul_scalar(scale).unwrap();
+        for mut model in [model, restored.unwrap()] {
+            let got = model.logits(&tokens, Mode::EVAL).unwrap();
+            assert_close(&got, &want, 2e-5, &context);
+        }
+    }
+
+    // A config that says untied needs the weight.
+    scratch.write("model.safetensors", &complete);
+    let error = load().err().unwrap().to_string();
+    assert!(error.contains("missing tensor `output.weight`"), "{error}");
 }
 
 #[test]

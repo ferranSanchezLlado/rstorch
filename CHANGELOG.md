@@ -114,17 +114,18 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   outside the crate.
 - `Tensor::gelu_tanh` and the `nn::GeluTanh` layer: the `tanh` approximation of
   GELU that GPT-2 uses, PyTorch's `gelu(approximate="tanh")`.
-- `TransformerConfig` options for attention biases, an output layer tied to the
-  token embedding, the activation (`models::Activation`), and dropout on the
-  embeddings, the attention weights and the residual branches. The defaults are
-  the model of 1.0.0, and such a model is still saved as a file 1.0.0 can load.
-  A checkpoint of any other is refused by 1.0.0 with "unsupported transformer
-  config version 2".
+- `TransformerConfig` options for attention biases, an output layer that is tied
+  to the token embedding or has no bias, the activation (`models::Activation`),
+  and dropout on the embeddings, the attention weights and the residual
+  branches. The defaults are the model of 1.0.0, and such a model is still saved
+  as a file 1.0.0 can load. A checkpoint of any other is refused by 1.0.0 with
+  "unsupported transformer config version 2".
 - `DecoderTransformer::load_gpt2` loads GPT-2 as Hugging Face Transformers
   publishes it, from a directory with its `config.json` and `model.safetensors`,
   and `load_gpt2_from_hub` (feature `hub`) downloads the two first. Any size of
   GPT-2, distilgpt2 and fine-tuned models load. A config that cannot be
   represented exactly, or a tensor that is missing or left over, is an error.
+  An output layer that differs from the embedding is kept, as Transformers does.
   See `examples/gpt2.rs`.
 
 ### Changed

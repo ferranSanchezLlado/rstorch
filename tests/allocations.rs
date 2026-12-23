@@ -225,6 +225,66 @@ fn an_import_holds_little_more_than_the_file() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// The sizes in a GPT-2 config are only believed once the file backs them, so
+/// a small file cannot make the loader allocate for a large model.
+#[test]
+fn an_oversized_gpt2_config_is_refused_without_building_the_model() {
+    let _serial = serial();
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gpt2/base");
+    let name = format!("rstorch-gpt2-oversized-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        format!("{fixture}/model.safetensors"),
+        dir.join("model.safetensors"),
+    )
+    .unwrap();
+    let honest = std::fs::read_to_string(format!("{fixture}/config.json")).unwrap();
+    const MAX: usize = usize::MAX;
+    for (name, changes) in [
+        ("layers", vec![("n_layer", "2", 20_000)]),
+        ("thin", vec![("n_layer", "2", 20_000), ("n_embd", "16", 2)]),
+        ("all layers", vec![("n_layer", "2", MAX)]),
+        ("feed-forward", vec![("n_inner", "null", 100_000_000)]),
+        ("all feed-forward", vec![("n_inner", "null", MAX)]),
+        ("vocabulary", vec![("vocab_size", "64", MAX)]),
+        ("positions", vec![("n_positions", "32", MAX)]),
+        ("width", vec![("n_embd", "16", MAX - 1)]),
+        (
+            "everything",
+            vec![
+                ("n_layer", "2", MAX),
+                ("n_embd", "16", MAX - 1),
+                ("n_inner", "null", MAX),
+                ("vocab_size", "64", MAX),
+                ("n_positions", "32", MAX),
+            ],
+        ),
+    ] {
+        let mut config = honest.clone();
+        for (field, from, to) in changes {
+            let line = format!("\"{field}\": {from},");
+            // The last field has no comma.
+            let line = if config.contains(&line) {
+                line
+            } else {
+                line.replace(',', "")
+            };
+            assert!(config.contains(&line), "{field}");
+            config = config.replace(&line, &line.replace(from, &to.to_string()));
+        }
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let mut refused = false;
+        let peak = peak_of(|| {
+            let limits = Limits::default();
+            refused = DecoderTransformer::load_gpt2(&dir, &Device::Cpu, &limits).is_err();
+        });
+        assert!(refused, "{name}");
+        assert!(peak < 1 << 20, "{name}: {peak} bytes for a 43 KB file");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Ceilings: what an op may allocate, and what a training step may hold
 // ---------------------------------------------------------------------------

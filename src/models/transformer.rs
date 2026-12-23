@@ -140,6 +140,8 @@ pub struct TransformerConfig {
     attention_bias: bool,
     /// Whether the token embedding doubles as the output projection.
     tied_output: bool,
+    /// Whether a separate output projection has a bias.
+    output_bias: bool,
     /// The feed-forward activation.
     activation: Activation,
     /// Dropout on the sum of the token and position embeddings.
@@ -192,6 +194,7 @@ impl TransformerConfig {
             feed_forward_dim: embed_dim.saturating_mul(4),
             attention_bias: false,
             tied_output: false,
+            output_bias: true,
             activation: Activation::default(),
             embedding_dropout: Probability::default(),
             attention_dropout: Probability::default(),
@@ -239,6 +242,11 @@ impl TransformerConfig {
     /// `false` by default. See [`with_tied_output`](Self::with_tied_output).
     pub fn tied_output(&self) -> bool {
         self.tied_output
+    }
+
+    /// Whether an output layer that is not tied has a bias. `true` by default.
+    pub fn output_bias(&self) -> bool {
+        self.output_bias
     }
 
     /// The feed-forward activation. [`Activation::Gelu`] by default.
@@ -326,6 +334,14 @@ impl TransformerConfig {
         self
     }
 
+    /// Give the output layer a bias, or not. A
+    /// [tied](Self::with_tied_output) output has none in either case.
+    #[must_use]
+    pub fn with_output_bias(mut self, output_bias: bool) -> Self {
+        self.output_bias = output_bias;
+        self
+    }
+
     /// Replace the feed-forward activation.
     #[must_use]
     pub fn with_activation(mut self, activation: Activation) -> Self {
@@ -409,6 +425,9 @@ impl TransformerConfig {
         if self.tied_output {
             options.push_str(";tied_output=true");
         }
+        if !self.output_bias {
+            options.push_str(";output_bias=false");
+        }
         if self.activation != Activation::default() {
             options.push_str(&format!(";activation={}", self.activation.name()));
         }
@@ -463,6 +482,7 @@ impl TransformerConfig {
         if version >= 2 {
             config.attention_bias = take_field(&mut fields, "attention_bias")?.unwrap_or_default();
             config.tied_output = take_field(&mut fields, "tied_output")?.unwrap_or_default();
+            config.output_bias = take_field(&mut fields, "output_bias")?.unwrap_or(true);
             if let Some(name) = fields.remove("activation") {
                 config.activation = Activation::from_name(name).ok_or_else(|| {
                     Error::persistence(format!("unknown transformer config activation {name:?}"))
@@ -492,34 +512,46 @@ impl TransformerConfig {
 
     /// Check that `envelope` holds exactly the tensors this architecture owns, in
     /// the shapes the config implies and in one shared float dtype.
-    ///
-    /// The config is untrusted text, while the tensors have already passed the
-    /// reader's [`Limits`]. Matching each dimension against a tensor that is
-    /// actually present means a model built from this config needs no more
-    /// elements than the file contained. The walk stops at the first absent
-    /// tensor, so `num_layers` cannot drive it past the file's contents either.
     fn check_tensors(&self, envelope: &Envelope) -> Result<()> {
-        let (width, hidden) = (self.embed_dim, self.feed_forward_dim);
+        let tensors = envelope.tensors().iter();
+        // Optimizer tensors share the envelope without belonging to the model.
+        let tensors = tensors.filter(|(path, _)| !reserved_optimizer_path(path));
+        let shapes = tensors.clone().map(|(path, t)| (path.as_str(), t.dims()));
+        self.check_shapes(&shapes.collect())?;
+
         let mut shared = None;
-        let mut expected = HashSet::new();
-        let mut check = |path: &str, dims: &[usize]| -> Result<()> {
-            let tensor = envelope.tensor(path).ok_or_else(|| {
-                Error::persistence(format!(
-                    "missing tensor `{path}` (required by the checkpoint's config)"
-                ))
-            })?;
-            if tensor.dims() != dims {
-                return Err(Error::persistence(format!(
-                    "tensor `{path}` shape mismatch: file has {:?}, its config implies {dims:?}",
-                    tensor.dims()
-                )));
-            }
+        for (path, tensor) in tensors {
             let dtype = tensor.dtype();
             let first = *shared.get_or_insert(dtype);
             if !dtype.is_float() || dtype != first {
                 return Err(Error::persistence(format!(
                     "tensor `{path}` has dtype {dtype}: model tensors must share one float \
                      dtype (the first is {first})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that `tensors`, the shapes in a file by path, are exactly those of
+    /// this architecture.
+    ///
+    /// The config is untrusted text, while the tensors have already passed the
+    /// reader's [`Limits`]. Matching each dimension against a tensor that is
+    /// actually present means a model built from this config needs no more
+    /// elements than the file contained. The walk stops at the first absent
+    /// tensor, so `num_layers` cannot drive it past the file's contents either.
+    pub(super) fn check_shapes(&self, tensors: &BTreeMap<&str, &[usize]>) -> Result<()> {
+        let (width, hidden) = (self.embed_dim, self.feed_forward_dim);
+        let mut expected = HashSet::new();
+        let mut check = |path: &str, dims: &[usize]| -> Result<()> {
+            let found = tensors.get(path).ok_or_else(|| {
+                Error::persistence(format!("missing tensor `{path}` (required by the config)"))
+            })?;
+            if *found != dims {
+                return Err(Error::persistence(format!(
+                    "tensor `{path}` shape mismatch: file has {found:?}, its config implies \
+                     {dims:?}"
                 )));
             }
             expected.insert(path.to_string());
@@ -550,17 +582,14 @@ impl TransformerConfig {
         check("final_norm.bias", &[width])?;
         if !self.tied_output {
             check("output.weight", &[self.vocab_size, width])?;
-            check("output.bias", &[self.vocab_size])?;
+            if self.output_bias {
+                check("output.bias", &[self.vocab_size])?;
+            }
         }
 
-        let extra = envelope
-            .tensors()
-            .keys()
-            .find(|path| !reserved_optimizer_path(path) && !expected.contains(*path));
-        match extra {
+        match tensors.keys().find(|path| !expected.contains(**path)) {
             Some(path) => Err(Error::persistence(format!(
-                "unexpected tensor `{path}` (not part of the architecture in the \
-                 checkpoint's config)"
+                "unexpected tensor `{path}` (not part of the architecture in the config)"
             ))),
             None => Ok(()),
         }
@@ -591,19 +620,26 @@ struct Dropouts {
 }
 
 impl Dropouts {
-    fn new(config: &TransformerConfig, rng: &mut Rng) -> Result<Self> {
-        // Without dropout `rng` must be left alone: what the caller draws from
-        // it next is part of a seeded result.
-        let mut stream = if config.dropouts().iter().any(|&(_, p)| p > 0.0) {
-            rng.split()
-        } else {
-            Rng::seed(0)
-        };
+    fn new(config: &TransformerConfig) -> Result<Self> {
+        let mut stream = Rng::seed(0);
         Ok(Self {
             embedding: Dropout::new(config.embedding_dropout(), &mut stream)?,
             attention: Dropout::new(config.attention_dropout(), &mut stream)?,
             residual: Dropout::new(config.residual_dropout(), &mut stream)?,
         })
+    }
+
+    /// Start new random streams, split off `rng`.
+    fn reseed(&mut self, rng: &mut Rng) {
+        let layers = [&mut self.embedding, &mut self.attention, &mut self.residual];
+        // Without dropout `rng` must be left alone: what the caller draws from
+        // it next is part of a seeded result.
+        if layers.iter().any(|layer| layer.p() > 0.0) {
+            let mut stream = rng.split();
+            for layer in layers {
+                layer.reseed(&mut stream);
+            }
+        }
     }
 }
 
@@ -797,12 +833,17 @@ impl DecoderTransformer {
         let output = if config.tied_output {
             None
         } else {
-            Some(weights.linear(config.embed_dim, config.vocab_size, device)?)
+            let output = weights.linear(config.embed_dim, config.vocab_size, device)?;
+            Some(if config.output_bias {
+                output
+            } else {
+                output.without_bias()
+            })
         };
-        let dropouts = match weights {
-            Weights::Random(rng) => Dropouts::new(&config, rng)?,
-            Weights::Placeholder => Dropouts::new(&config, &mut Rng::seed(0))?,
-        };
+        let mut dropouts = Dropouts::new(&config)?;
+        if let Weights::Random(rng) = weights {
+            dropouts.reseed(rng);
+        }
         Ok(Self {
             token_embedding,
             position_embedding,
@@ -819,6 +860,7 @@ impl DecoderTransformer {
     pub fn config(&self) -> &TransformerConfig {
         &self.config
     }
+
     /// Create an empty key/value cache owned by this model.
     ///
     /// The returned cache is accepted by [`prefill`](Self::prefill) and
@@ -1267,6 +1309,7 @@ mod tests {
         config()
             .with_attention_bias(true)
             .with_tied_output(true)
+            .with_output_bias(false)
             .with_activation(Activation::GeluTanh)
             .with_embedding_dropout(0.1)
             .with_attention_dropout(0.25)
@@ -1296,14 +1339,16 @@ mod tests {
         assert_eq!(
             encoded,
             "version=2;vocab_size=11;max_seq_len=8;embed_dim=8;num_heads=2;num_layers=2;\
-             feed_forward_dim=16;attention_bias=true;tied_output=true;activation=gelu_tanh;\
-             embedding_dropout=0.1;attention_dropout=0.25;residual_dropout=0.001"
+             feed_forward_dim=16;attention_bias=true;tied_output=true;output_bias=false;\
+             activation=gelu_tanh;embedding_dropout=0.1;attention_dropout=0.25;\
+             residual_dropout=0.001"
         );
         assert_eq!(TransformerConfig::decode(&encoded).unwrap(), gpt2_config());
 
         for one in [
             config().with_attention_bias(true),
             config().with_tied_output(true),
+            config().with_output_bias(false),
             config().with_activation(Activation::GeluTanh),
             config().with_embedding_dropout(0.5),
             config().with_attention_dropout(0.5),
@@ -1354,12 +1399,13 @@ mod tests {
             crate::persist::save_model_state(&model, &mut envelope).unwrap();
             envelope
         };
-        let (plain, biased, tied) = (
+        let (plain, biased, tied, unbiased) = (
             config(),
             config().with_attention_bias(true),
             config().with_tied_output(true),
+            config().with_output_bias(false),
         );
-        for config in [&plain, &biased, &tied, &gpt2_config()] {
+        for config in [&plain, &biased, &tied, &unbiased, &gpt2_config()] {
             config.check_tensors(&state(config)).unwrap();
         }
         for (config, envelope, path) in [
@@ -1367,6 +1413,8 @@ mod tests {
             (&biased, state(&plain), "blocks.0.attention.q_proj.bias"),
             (&plain, state(&tied), "output.weight"),
             (&tied, state(&plain), "output.bias"),
+            (&unbiased, state(&plain), "output.bias"),
+            (&plain, state(&unbiased), "output.bias"),
         ] {
             let error = config.check_tensors(&envelope).unwrap_err().to_string();
             assert!(error.contains(path), "{path}: {error}");

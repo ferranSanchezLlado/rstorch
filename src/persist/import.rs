@@ -305,6 +305,46 @@ impl<'a> WeightImporter<'a> {
         Ok(report)
     }
 
+    /// The shapes of the tensors the rules make, by name, from the headers
+    /// alone. For a caller that has to know them before it builds a model.
+    pub(crate) fn shapes(&self, limits: &Limits) -> Result<BTreeMap<String, Vec<usize>>> {
+        let plan = self.resolve(limits)?;
+        let shape = |(name, &id): (&String, &usize)| {
+            let dims = plan.dims(id).ok_or_else(|| {
+                let source = &plan.sources[root(&plan.nodes, id)];
+                let shape = &source.info.shape;
+                source.blame(Error::persistence(format!(
+                    "`{name}` cannot be made from its shape, {shape:?}"
+                )))
+            })?;
+            Ok((name.clone(), dims))
+        };
+        plan.names.iter().map(shape).collect()
+    }
+
+    /// The tensor that ends up as `name`, or `None` if there is none or a rule
+    /// does more to it than rename it.
+    pub(crate) fn read(&self, name: &str, limits: &Limits) -> Result<Option<HostTensor>> {
+        let plan = self.resolve(limits)?;
+        let Some((&id, source)) = plan
+            .names
+            .get(name)
+            .and_then(|id| Some((id, plan.sources.get(*id)?)))
+        else {
+            return Ok(None);
+        };
+        let holds_it = |(_, ids): &&(PathBuf, Range<usize>)| ids.contains(&id);
+        let (path, _) = plan
+            .files
+            .iter()
+            .find(holds_it)
+            .expect("every source has a file");
+        let host = TensorFile::open(path, limits)
+            .and_then(|mut file| file.read(&source.name))
+            .map_err(|e| source.blame(e))?;
+        Ok(Some(host))
+    }
+
     /// Run the rules over the names in the headers.
     fn resolve(&self, limits: &Limits) -> Result<Plan<'_>> {
         let (files, sources) = self.sources(limits)?;
