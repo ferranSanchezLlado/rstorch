@@ -171,6 +171,60 @@ fn an_imported_cast_holds_one_copy_of_each_side() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Weights are moved from the file into place: at the peak there is one copy of
+/// the file's data, and one more of the largest tensor, or two if a rule had to
+/// work on it.
+#[test]
+fn an_import_holds_little_more_than_the_file() {
+    #[derive(Module)]
+    struct Weights {
+        table: Param,
+        turned: Param,
+        left: Param,
+        right: Param,
+    }
+
+    let _serial = serial();
+    const SIDE: usize = 512;
+    const UNIT: usize = SIDE * SIDE * 4;
+    let shape = |rows: usize, columns: usize| {
+        // One element that is broadcast, so that the model takes no memory.
+        let one = Tensor::zeros([1, 1], DType::F32, &Device::Cpu).unwrap();
+        one.broadcast_to([rows, columns]).unwrap()
+    };
+    let name = format!("rstorch-import-file-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    // How many units the untouched, the transposed and the split tensor have.
+    for (table, turned, split, extra) in [(4, 1, 1, 4), (1, 4, 1, 8), (1, 1, 4, 8)] {
+        let tensors = [
+            ("table", shape(table * SIDE, SIDE)),
+            ("turned", shape(turned * SIDE, SIDE)),
+            ("fused", shape(split * SIDE, SIDE)),
+        ]
+        .map(|(name, t)| (name.to_string(), HostTensor::from_tensor(&t).unwrap()));
+        save_safetensors(&path, &tensors.into(), &Limits::default()).unwrap();
+        let half = split * SIDE / 2;
+        let mut model = Weights {
+            table: Param::new(shape(table * SIDE, SIDE)),
+            turned: Param::new(shape(SIDE, turned * SIDE)),
+            left: Param::new(shape(half, SIDE)),
+            right: Param::new(shape(half, SIDE)),
+        };
+        let importer = WeightImporter::new(&path)
+            .transpose(|name| name == "turned")
+            .split(0, |name| {
+                let halves = ["left", "right"].map(|part| (part.to_string(), half));
+                (name == "fused").then(|| halves.to_vec())
+            });
+        let options = LoadOptions::strict();
+        let peak = peak_of(|| importer.load_into(&mut model, &options).unwrap());
+        let bound = (table + turned + split + extra) * UNIT;
+        eprintln!("{peak} bytes at peak for a bound of {bound}");
+        assert!(peak < bound + HARNESS_NOISE, "{peak} bytes at peak");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Ceilings: what an op may allocate, and what a training step may hold
 // ---------------------------------------------------------------------------

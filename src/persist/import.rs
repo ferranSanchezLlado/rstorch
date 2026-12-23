@@ -1,6 +1,7 @@
 //! Loading weights another library wrote into a crate [`Module`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::repeat_n;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,6 +15,7 @@ use crate::persist::host_tensor::{HostTensor, from_st_dtype};
 use crate::persist::options::{Limits, LoadOptions, MissingPolicy, UnexpectedPolicy};
 use crate::persist::replace_model_state;
 use crate::persist::safetensors_io::{TensorFile, read_capped, reject_duplicate_json_keys};
+use crate::shape::Shape;
 use crate::tensor::Tensor;
 
 /// What [`WeightImporter::load_into`] did, by path.
@@ -43,6 +45,7 @@ enum Rule<'a> {
         to: String,
     },
     Map(Box<MapFn<'a>>),
+    Transpose(Box<dyn Fn(&str) -> bool + Send + Sync + 'a>),
     Split {
         axis: isize,
         pieces: Box<SplitFn<'a>>,
@@ -74,6 +77,10 @@ enum Rule<'a> {
 /// so it may have a dtype this crate has no [`DType`] for, such as `U8` or
 /// `I32`. The dtype must still be one that the `safetensors` library knows,
 /// because a header with any other does not parse.
+///
+/// Until they are moved to the model's device all together, the loaded values
+/// are held in memory. The most that is needed on top is one more copy of the
+/// largest tensor, or two if a rule transposes, splits or maps it.
 ///
 /// # Layouts
 ///
@@ -199,19 +206,7 @@ impl<'a> WeightImporter<'a> {
     /// Swap the two axes of every tensor whose name matches. A matching tensor
     /// that is not rank 2 is an error.
     pub fn transpose(self, matches: impl Fn(&str) -> bool + Send + Sync + 'a) -> Self {
-        self.map(move |name, tensor| {
-            if !matches(name) {
-                return Ok(tensor);
-            }
-            if tensor.rank() != 2 {
-                return Err(Error::rank_mismatch(
-                    "WeightImporter::transpose",
-                    2,
-                    tensor.rank(),
-                ));
-            }
-            tensor.transpose(0, 1)
-        })
+        self.rule(Rule::Transpose(Box::new(matches)))
     }
 
     /// Cut tensors into consecutive named pieces along `axis`, which may be
@@ -246,8 +241,7 @@ impl<'a> WeightImporter<'a> {
     /// Names are resolved for the whole file or shard set first, so a missing
     /// or unexpected tensor is reported before any tensor data is read, and so
     /// is a shape or dtype that does not match the model. Tensors made by
-    /// [`map`](WeightImporter::map), [`transpose`](WeightImporter::transpose)
-    /// or [`split`](WeightImporter::split) are checked as each one is made.
+    /// [`map`](WeightImporter::map) are checked as each one is made.
     ///
     /// `options.limits` bounds each file, and its record and total-byte limits
     /// also bound a sharded set as a whole.
@@ -277,12 +271,18 @@ impl<'a> WeightImporter<'a> {
             tensors: BTreeMap::new(),
         };
         // Everything the headers can rule out, before any data is read.
-        for (id, source) in plan.sources.iter().enumerate() {
-            if plan.nodes[id].is_needed() {
-                loader
-                    .check_header(id, source)
-                    .map_err(|e| source.blame(e))?;
+        for (id, node) in plan.nodes.iter().enumerate() {
+            if !node.is_needed() {
+                continue;
             }
+            let source = &plan.sources[root(&plan.nodes, id)];
+            let dims = plan.dims(id);
+            from_st_dtype(source.info.dtype)
+                .and_then(|dtype| match dims {
+                    Some(dims) => loader.check_all(&node.outputs, dtype, &dims),
+                    None => Ok(()),
+                })
+                .map_err(|e| source.blame(e))?;
         }
         for (path, ids) in &plan.files {
             let mut needed = ids
@@ -296,7 +296,7 @@ impl<'a> WeightImporter<'a> {
             for id in needed {
                 let source = &plan.sources[id];
                 file.read(&source.name)
-                    .and_then(|host| loader.load(id, &host))
+                    .and_then(|host| loader.load(id, host))
                     .map_err(|e| source.blame(e))?;
             }
         }
@@ -305,10 +305,9 @@ impl<'a> WeightImporter<'a> {
         Ok(report)
     }
 
-    /// Run the rules over names alone to decide which tensors to read and what
-    /// to do to them, enforcing the path policies.
-    fn plan(&self, current: &StateDict, options: &LoadOptions) -> Result<(Plan<'_>, ImportReport)> {
-        let (files, sources) = self.sources(&options.limits)?;
+    /// Run the rules over the names in the headers.
+    fn resolve(&self, limits: &Limits) -> Result<Plan<'_>> {
+        let (files, sources) = self.sources(limits)?;
         let mut nodes: Vec<Node<'_>> = sources
             .iter()
             .map(|_| Node::new(None, Step::Source))
@@ -322,30 +321,41 @@ impl<'a> WeightImporter<'a> {
             live = rule.apply(live, &mut nodes)?;
         }
 
-        let mut by_name = BTreeMap::<String, usize>::new();
+        let mut names = BTreeMap::<String, usize>::new();
         for (name, id) in live {
-            if let Some(&other) = by_name.get(&name) {
+            if let Some(&other) = names.get(&name) {
                 return Err(Error::persistence(format!(
                     "tensors `{}` and `{}` both import as `{name}`",
                     sources[root(&nodes, other)].name,
                     sources[root(&nodes, id)].name,
                 )));
             }
-            by_name.insert(name, id);
+            names.insert(name, id);
         }
+        Ok(Plan {
+            files,
+            sources,
+            nodes,
+            names,
+        })
+    }
 
+    /// Decide which tensors to read and what to do to them, enforcing the path
+    /// policies.
+    fn plan(&self, current: &StateDict, options: &LoadOptions) -> Result<(Plan<'_>, ImportReport)> {
+        let mut plan = self.resolve(&options.limits)?;
         let missing: Vec<String> = current
             .paths()
-            .filter(|path| !by_name.contains_key(*path))
+            .filter(|path| !plan.names.contains_key(*path))
             .map(str::to_owned)
             .collect();
         let (mut loaded, mut unexpected) = (Vec::new(), Vec::new());
-        for (name, id) in by_name {
-            if current.contains_key(&name) {
-                need(&mut nodes, id, &name);
-                loaded.push(name);
+        for (name, &id) in &plan.names {
+            if current.contains_key(name) {
+                need(&mut plan.nodes, id, name);
+                loaded.push(name.clone());
             } else {
-                unexpected.push(name);
+                unexpected.push(name.clone());
             }
         }
 
@@ -372,11 +382,7 @@ impl<'a> WeightImporter<'a> {
             )));
         }
         Ok((
-            Plan {
-                files,
-                sources,
-                nodes,
-            },
+            plan,
             ImportReport {
                 loaded,
                 missing,
@@ -442,6 +448,38 @@ struct Plan<'r> {
     sources: Vec<Source>,
     /// The first `sources.len()` nodes are the sources, in the same order.
     nodes: Vec<Node<'r>>,
+    /// The nodes that the rules leave, by the names they end up with.
+    names: BTreeMap<String, usize>,
+}
+
+impl Plan<'_> {
+    /// The shape of node `id`, unless it takes a [`Step::Map`] to know it or
+    /// the shape it is made from does not allow the step, which running it then
+    /// reports.
+    fn dims(&self, id: usize) -> Option<Vec<usize>> {
+        let node = &self.nodes[id];
+        let Some(parent) = node.parent else {
+            return Some(self.sources[id].info.shape.clone());
+        };
+        let mut dims = self.dims(parent)?;
+        match &node.step {
+            Step::Source => {}
+            Step::Map { .. } => return None,
+            Step::Transpose if dims.len() == 2 => dims.swap(0, 1),
+            Step::Transpose => return None,
+            Step::Piece { axis, sizes, index } => {
+                let axis = Shape::from(dims.clone())
+                    .resolve_axis(*axis, "split")
+                    .ok()?;
+                let total = sizes.iter().try_fold(0usize, |sum, &n| sum.checked_add(n));
+                if total != Some(dims[axis]) {
+                    return None;
+                }
+                dims[axis] = sizes[*index];
+            }
+        }
+        Some(dims)
+    }
 }
 
 /// A tensor as a file's header describes it.
@@ -473,6 +511,7 @@ enum Step<'r> {
         /// The name at the point in the rule order where the map was added.
         name: String,
     },
+    Transpose,
     Piece {
         axis: isize,
         sizes: Vec<usize>,
@@ -550,6 +589,13 @@ impl Rule<'_> {
                     *id = derive(*id, step);
                 }
             }
+            Rule::Transpose(matches) => {
+                for (name, id) in &mut live {
+                    if matches(name) {
+                        *id = derive(*id, Step::Transpose);
+                    }
+                }
+            }
             Rule::Split { axis, pieces } => {
                 let mut split = Vec::with_capacity(live.len());
                 for (name, id) in live {
@@ -589,13 +635,11 @@ struct Loader<'p, 'r> {
 }
 
 impl Loader<'_, '_> {
-    /// Check a source against the model paths that take it unchanged.
-    fn check_header(&self, id: usize, source: &Source) -> Result<()> {
-        let dtype = from_st_dtype(source.info.dtype)?;
-        for output in &self.nodes[id].outputs {
-            self.check(output, dtype, &source.info.shape)?;
-        }
-        Ok(())
+    /// Check a value against all the model paths that take it.
+    fn check_all(&self, outputs: &[String], dtype: DType, dims: &[usize]) -> Result<()> {
+        outputs
+            .iter()
+            .try_for_each(|output| self.check(output, dtype, dims))
     }
 
     fn check(&self, output: &str, dtype: DType, dims: &[usize]) -> Result<()> {
@@ -622,14 +666,16 @@ impl Loader<'_, '_> {
     }
 
     /// Store every value made from source `id`, whose data is `host`.
-    fn load(&mut self, id: usize, host: &HostTensor) -> Result<()> {
-        let nodes = self.nodes;
-        self.store(id, host)?;
-        if !nodes[id].children.is_empty() {
-            let tensor = host.to_tensor(&Device::Cpu)?;
-            self.derive_children(id, &tensor)?;
+    ///
+    /// What is held at once matters here, because one weight can be most of a
+    /// model: a tensor no rule touches is moved into place without a copy.
+    fn load(&mut self, id: usize, host: HostTensor) -> Result<()> {
+        if self.nodes[id].children.is_empty() {
+            return self.store(id, host);
         }
-        Ok(())
+        let tensor = host.to_tensor(&Device::Cpu)?;
+        self.store(id, host)?;
+        self.derive_children(id, &tensor)
     }
 
     fn derive_children(&mut self, id: usize, tensor: &Tensor) -> Result<()> {
@@ -639,24 +685,36 @@ impl Loader<'_, '_> {
             let tensor = match &node.step {
                 Step::Source => tensor.clone(),
                 Step::Map { map, name } => map(name, tensor.clone())?,
+                Step::Transpose if tensor.rank() == 2 => tensor.transpose(0, 1)?,
+                Step::Transpose => {
+                    let op = "WeightImporter::transpose";
+                    return Err(Error::rank_mismatch(op, 2, tensor.rank()));
+                }
                 Step::Piece { axis, sizes, index } => {
                     tensor.split(sizes, *axis)?.swap_remove(*index)
                 }
             };
             if !node.outputs.is_empty() {
-                self.store(child, &HostTensor::from_tensor(&tensor)?)?;
+                self.store(child, HostTensor::from_tensor(&tensor)?)?;
             }
             self.derive_children(child, &tensor)?;
         }
         Ok(())
     }
 
-    fn store(&mut self, id: usize, value: &HostTensor) -> Result<()> {
-        let nodes = self.nodes;
-        for output in &nodes[id].outputs {
-            self.check(output, value.dtype(), value.dims())?;
+    /// Store `value` for every model path that takes node `id` as it is.
+    fn store(&mut self, id: usize, value: HostTensor) -> Result<()> {
+        let outputs = &self.nodes[id].outputs;
+        self.check_all(outputs, value.dtype(), value.dims())?;
+        // The last repetition is `value` itself, not a clone.
+        for (output, value) in outputs.iter().zip(repeat_n(value, outputs.len())) {
             // The dtypes can only differ here if `cast_floats` allowed it.
-            let value = value.cast_float(self.current[output.as_str()].dtype())?;
+            let dtype = self.current[output.as_str()].dtype();
+            let value = if value.dtype() == dtype {
+                value
+            } else {
+                value.cast_float(dtype)?
+            };
             self.tensors.insert(output.clone(), value);
         }
         Ok(())

@@ -655,6 +655,29 @@ fn a_mismatch_stops_the_load_early() {
     fails(&importer, &strict, "convert it with `cast_floats`");
     fails(&importer.cast_floats(), &strict, "cannot import tensor `a`");
 
+    // So are the shapes that a transpose or a split will give.
+    let row = tensor(&[1.0; 2], &[1, 2]);
+    let stat = tensor(&[1.0], &[1]);
+    let bad = dir.save(
+        "derived.safetensors",
+        &[("a", &tensor(&A, &[2, 3])), ("b", &row), ("stat", &stat)],
+    );
+    let split = |name: &str| (name == "a").then(|| vec![("a".to_owned(), 1)]);
+    let importer = WeightImporter::new(&bad).split(0, split);
+    fails(
+        &importer.transpose(|name| name == "b"),
+        &strict,
+        "cannot import tensor `b`: persistence: shape mismatch: it is [2, 1]",
+    );
+    let importer = WeightImporter::new(&bad).split(0, split);
+    fails(
+        &importer.split(-1, |name| {
+            (name == "b").then(|| vec![("b".to_owned(), 1), ("stat2".to_owned(), 1)])
+        }),
+        &LoadOptions::strict().allow_unexpected(),
+        "cannot import tensor `b`: persistence: shape mismatch: it is [1, 1]",
+    );
+
     // With a map the shape is only known once a tensor is made, and the first
     // bad one ends the load.
     let calls = std::sync::atomic::AtomicUsize::new(0);
