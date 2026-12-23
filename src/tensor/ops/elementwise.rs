@@ -203,6 +203,11 @@ fn compare_forward(op: &'static str, kind: CmpOp, lhs: &Tensor, rhs: &Tensor) ->
     Ok(Tensor::from_parts(storage, Layout::contiguous(out_shape)?))
 }
 
+/// The density of the standard normal distribution at `x`.
+fn normal_pdf(x: &Tensor) -> Result<Tensor> {
+    x.mul(x)?.mul_scalar(-0.5)?.exp()?.mul_scalar(INV_SQRT_2PI)
+}
+
 /// One side of the `maximum`/`minimum` backward: the cotangent where this
 /// operand strictly wins, plus half of it where the two tie (`PyTorch`'s
 /// tie-splitting rule), reduced back to `dims`.
@@ -529,32 +534,23 @@ impl Tensor {
         let out = unary_forward(UnaryOp::Gelu, self)?;
         let out_d = out.clone();
         Ok(autograd::record("gelu", out, &[self], |_| {
-            let (x, out) = (Saved::input(0, self), Saved::output(&out_d));
+            let (x, out) = (Saved::input(0, self), out_d);
             move |ctx, g| {
                 let x = x.get(ctx);
                 // d/dx [x·Φ(x)] = Φ(x) + x·φ(x). The forward already computed
                 // x·Φ(x), so Φ(x) is a division — with the removable
                 // singularity at x == 0 (where Φ(0) = 1/2) filled in
                 // explicitly. `where_cond` evaluates both branches, so the
-                // NaN produced by 0/0 is computed and then discarded. That
-                // quotient has no usable derivative, so a second one starts
-                // from the definition of Φ.
-                let cdf = if ctx.creates_graph() {
-                    x.mul_scalar(std::f64::consts::FRAC_1_SQRT_2)?
-                        .erf()?
-                        .add_scalar(1.0)?
-                        .mul_scalar(0.5)?
-                } else {
-                    let zero = x.zeros_like()?;
-                    let half = x.full_like(0.5)?;
-                    x.eq(&zero)?.where_cond(&half, &out.get(ctx).div(&x)?)?
-                };
-                let pdf = x
-                    .mul(&x)?
-                    .mul_scalar(-0.5)?
-                    .exp()?
-                    .mul_scalar(INV_SQRT_2PI)?;
-                Ok(vec![Some(cdf.add(&x.mul(&pdf)?)?.mul(g)?)])
+                // NaN produced by 0/0 is computed and then discarded.
+                let (xd, zero) = (x.untraced(), x.zeros_like()?);
+                let half = xd.full_like(0.5)?;
+                let cdf = xd.eq(&zero)?.where_cond(&half, &out.div(&xd)?)?;
+                // That quotient has no usable derivative, but Φ′ is φ.
+                let cdf = ctx.attach("gelu", &cdf, &[0], {
+                    let x = Saved::input(0, &xd);
+                    move |ctx, c| Ok(vec![Some(normal_pdf(&x.get(ctx))?.mul(c)?)])
+                });
+                Ok(vec![Some(cdf.add(&x.mul(&normal_pdf(&x)?)?)?.mul(g)?)])
             }
         }))
     }

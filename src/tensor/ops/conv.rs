@@ -17,7 +17,6 @@ use super::{same_device, same_dtype};
 use crate::autograd::{self, Saved};
 use crate::backend::conv_geometry::Conv2dGeometry;
 use crate::backend::{Conv2dParams, ConvOp, dispatch};
-use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
@@ -126,13 +125,6 @@ impl Tensor {
     /// A window containing a NaN pools to NaN (as in `PyTorch`), and the
     /// gradient of a tie goes to the first winning position — the same
     /// first-wins rule `argmax` uses.
-    ///
-    /// Differentiating that gradient (see
-    /// [`with_create_graph`](crate::BackwardOptions::with_create_graph)) lays
-    /// all windows out side by side to find the winners again, which takes
-    /// `kernel.0 · kernel.1` times the memory of the output. In a window that
-    /// holds both a real `-inf` and the lowest finite value of the dtype, and
-    /// nothing larger, it may settle on a different one of the two.
     ///
     /// # Errors
     ///
@@ -364,62 +356,45 @@ fn max_pool_grad(
 }
 
 /// For every pooling window, the element of `values` at the position where
-/// `input` has its maximum: the adjoint of [`max_pool_grad`].
+/// `input` has its maximum: the adjoint of [`max_pool_grad`], by the same kernel
+/// and so with the same winners.
 ///
-/// No kernel reports the winners, so the windows are laid out side by side and
-/// searched, which takes a kernel's area times the memory of the output.
+/// The kernel says which positions win, not whose windows they win. So the
+/// windows are taken in groups that do not overlap, where the winner inside a
+/// window is its own: blank out everything else, and add up each window. One
+/// group is enough when the stride is no smaller than the kernel.
 fn take_winners(
     values: &Tensor,
     input: &Tensor,
     params: &Conv2dParams,
     geo: &Conv2dGeometry,
 ) -> Result<Tensor> {
-    let device = input.device();
+    let (dtype, device) = (values.dtype(), values.device());
     let ([n, c, ih, iw], [_, _, oh, ow]) = (geo.input_dims(), geo.output_dims());
-    let (kh, kw) = params.kernel;
-    // Source row (or column) of every window position, and whether it exists.
-    let positions = |out: usize, size: usize, kernel: usize, stride: usize, pad: usize| {
-        let at = |i: usize| (i / kernel * stride + i % kernel).checked_sub(pad);
-        let inside: Vec<bool> = (0..out * kernel)
-            .map(|i| at(i).is_some_and(|at| at < size))
+    let ((kh, kw), (sh, sw)) = (params.kernel, params.stride);
+    let (group_rows, group_cols) = (kh.div_ceil(sh), kw.div_ceil(sw));
+    let one = Tensor::ones((), dtype, &device)?;
+    let zero = Tensor::zeros((), dtype, &device)?;
+    let window = Tensor::ones([1, 1, kh, kw], dtype, &device)?;
+    let mut taken = Tensor::zeros([n, c, oh, ow], dtype, &device)?;
+    for group in 0..group_rows * group_cols {
+        let (row, col) = (group / group_cols, group % group_cols);
+        let members: Vec<bool> = (0..oh * ow)
+            .map(|i| i / ow % group_rows == row && i % ow % group_cols == col)
             .collect();
-        let index: Vec<usize> = (0..out * kernel)
-            .map(|i| at(i).filter(|&at| at < size).unwrap_or(0))
-            .collect();
-        (index, inside)
-    };
-    let (rows, row_inside) = positions(oh, ih, kh, params.stride.0, params.padding.0);
-    let (cols, col_inside) = positions(ow, iw, kw, params.stride.1, params.padding.1);
-    let rows = Tensor::index_vec(&rows, &device)?;
-    let cols = Tensor::index_vec(&cols, &device)?;
-    let windows = |x: &Tensor| {
-        x.index_select(2, &rows)?
-            .index_select(3, &cols)?
-            .reshape([n, c, oh, kh, ow, kw])?
-            .permute(&[0, 1, 2, 4, 3, 5])?
-            .reshape([n, c, oh, ow, kh * kw])
-    };
-    let outside: Vec<bool> = row_inside
-        .iter()
-        .flat_map(|&row| col_inside.iter().map(move |&col| !(row && col)))
-        .collect();
-    let outside = Tensor::from_vec(outside, [1, 1, oh * kh, ow * kw], &device)?
-        .reshape([1, 1, oh, kh, ow, kw])?
-        .permute(&[0, 1, 2, 4, 3, 5])?
-        .contiguous()?
-        .reshape([1, 1, oh, ow, kh * kw])?;
-    // Padding is never a candidate, not even against a real `-inf`.
-    let lowest = match input.dtype() {
-        DType::F16 => half::f16::MIN.to_f64(),
-        DType::BF16 => half::bf16::MIN.to_f64(),
-        DType::F32 => f64::from(f32::MIN),
-        _ => f64::MIN,
-    };
-    let candidates = windows(input)?
-        .maximum(&Tensor::full((), lowest, input.dtype(), &device)?)?
-        .masked_fill(&outside, f64::NEG_INFINITY)?;
-    let winners = candidates.argmax_keepdim(-1)?;
-    windows(values)?.gather(-1, &winners)?.squeeze(-1)
+        let members = Tensor::from_vec(members, [1, 1, oh, ow], &device)?;
+        let ones = members.where_cond(&one, &zero)?;
+        let ones = ones.broadcast_to([n, c, oh, ow])?.contiguous()?;
+        let wins = max_pool_grad(&ones, input, params, geo)?.ne(&zero)?;
+        // Pooling treats channels as separate images.
+        let sums = wins
+            .where_cond(values, &zero)?
+            .reshape([n * c, 1, ih, iw])?
+            .conv2d(&window, params.stride, params.padding, (1, 1))?
+            .reshape([n, c, oh, ow])?;
+        taken = members.where_cond(&sums, &taken)?;
+    }
+    Ok(taken)
 }
 
 /// A stand-in for a forward operand whose **shape** a gradient kernel needs but
@@ -438,6 +413,7 @@ fn from_kernel(storage: Result<crate::storage::Storage>, dims: [usize; 4]) -> Re
 mod tests {
     use super::*;
     use crate::device::Device;
+    use crate::dtype::DType;
 
     const CPU: Device = Device::Cpu;
 

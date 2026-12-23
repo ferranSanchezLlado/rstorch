@@ -67,6 +67,7 @@
 use crate::autograd::{BackwardFn, Saved, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
 use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
@@ -313,7 +314,10 @@ fn axis_reduce(
                     let g_kd = with_axis(g, axis, keepdim)?;
                     let xd = saved.get(ctx);
                     if ctx.creates_graph() {
-                        return Ok(vec![Some(g_kd.mul(&leave_one_out(&xd, axis)?)?)]);
+                        let wide = xd.dtype().accumulation_dtype();
+                        let others = leave_one_out(&xd.to_dtype(wide)?, axis)?;
+                        let dx = g_kd.to_dtype(wide)?.mul(&others)?;
+                        return Ok(vec![Some(dx.to_dtype(xd.dtype())?)]);
                     }
                     let ones = xd.ones_like()?;
                     let zeros = xd.zeros_like()?;
@@ -342,22 +346,89 @@ fn axis_reduce(
 }
 
 /// `∏_{j≠k} xⱼ` for every element `k` of each line along `axis`, as recorded
-/// ops.
+/// ops, for an `x` in its accumulation dtype.
 ///
 /// The zero-counting formula of the `prod` backward gives the right values, but
 /// not the right derivative at a zero: the entries it masks to zero there are
 /// not constant. The product of everything before an element and everything
 /// after it divides nothing and masks nothing, so its derivatives of every
 /// order are right.
+///
+/// Those partial products can leave the dtype's range where the answer does
+/// not, so they are taken of `y = x / 2ᵉ`, and the powers are put back at the
+/// end. The exponents come from [`balancing_exponents`], which keeps the product
+/// of any run of `y` within a factor of 2 of one. They are constants, and cancel
+/// exactly, so they do not show in any derivative.
 fn leave_one_out(x: &Tensor, axis: usize) -> Result<Tensor> {
     let ax = axis as isize;
     let rest = x.dims()[axis] - 1;
+    let (down, up) = balancing_exponents(x, axis)?;
+    let y = scale_by_powers(x, &down)?;
     let mut edge = x.dims().to_vec();
     edge[axis] = 1;
     let edge = Tensor::ones(edge, x.dtype(), &x.device())?;
-    let before = running(&x.narrow(ax, 0, rest)?, axis, false, Tensor::mul)?;
-    let after = running(&x.narrow(ax, 1, rest)?, axis, true, Tensor::mul)?;
-    Tensor::cat(&[&edge, &before], ax)?.mul(&Tensor::cat(&[&after, &edge], ax)?)
+    let before = running(&y.narrow(ax, 0, rest)?, axis, false, Tensor::mul)?;
+    let after = running(&y.narrow(ax, 1, rest)?, axis, true, Tensor::mul)?;
+    let product = Tensor::cat(&[&edge, &before], ax)?.mul(&Tensor::cat(&[&after, &edge], ax)?)?;
+    scale_by_powers(&product, &up)
+}
+
+/// For every element of `x` in row-major order, the `−e` that takes it to the
+/// `y` of [`leave_one_out`], and the sum of the `e` of all *other* elements of
+/// its line, which takes their product back.
+///
+/// Each `e` rounds `log₂|x|` in the direction that makes up for the rounding of
+/// the ones before it, so the running total of `log₂|y|` never leaves ±½, and
+/// no run of elements adds up to more than ±1. Zeros and non-finite elements
+/// are left as they are.
+fn balancing_exponents(x: &Tensor, axis: usize) -> Result<(Vec<i64>, Vec<i64>)> {
+    let host = x.detach().to_device(&Device::Cpu)?;
+    let magnitudes: Vec<f64> = match x.dtype() {
+        DType::F64 => host.to_vec::<f64>()?,
+        _ => host.to_vec::<f32>()?.into_iter().map(f64::from).collect(),
+    };
+    let n = x.dims()[axis];
+    let stride: usize = x.dims()[axis + 1..].iter().product();
+    let mut down = vec![0i64; magnitudes.len()];
+    let mut up = down.clone();
+    for first in (0..magnitudes.len()).filter(|i| (i / stride).is_multiple_of(n)) {
+        let line = || (first..).step_by(stride).take(n);
+        let (mut exact, mut rounded) = (0.0f64, 0i64);
+        for i in line() {
+            let log = magnitudes[i].abs().log2();
+            if log.is_finite() {
+                exact += log;
+                let e = exact.round() as i64 - rounded;
+                rounded += e;
+                down[i] = -e;
+            }
+        }
+        for i in line() {
+            up[i] = rounded + down[i];
+        }
+    }
+    Ok((down, up))
+}
+
+/// `x · 2ᵉ` for one exponent per element, as recorded ops.
+///
+/// In two factors, because `2ᵉ` can be out of range where the product is not.
+/// Together they span twice the dtype's exponent range, past which a product
+/// with anything in range is zero or infinite anyway.
+fn scale_by_powers(x: &Tensor, exponents: &[i64]) -> Result<Tensor> {
+    let limit = match x.dtype() {
+        DType::F64 => 1022,
+        _ => 126,
+    };
+    let factor = |part: fn(i64) -> i64| {
+        let powers = exponents.iter().map(|&e| part(e).clamp(-limit, limit));
+        let powers = powers.map(|e| 2f64.powi(e as i32));
+        match x.dtype() {
+            DType::F64 => Tensor::from_vec(powers.collect(), x.dims(), &x.device()),
+            _ => Tensor::from_vec(powers.map(|p| p as f32).collect(), x.dims(), &x.device()),
+        }
+    };
+    x.mul(&factor(|e| e / 2)?)?.mul(&factor(|e| e - e / 2)?)
 }
 
 /// Reduce every axis to a rank-0 scalar, one axis at a time from the last to
@@ -752,7 +823,8 @@ impl Tensor {
     /// Under [`with_create_graph`](crate::BackwardOptions::with_create_graph)
     /// it is built from the products of the elements before and after each one
     /// instead. That saves about `2·log₂ n` copies of the tensor for an axis of
-    /// length `n`, where the ordinary gradient saves none.
+    /// length `n`, where the ordinary gradient saves none, and reads the tensor
+    /// back to the host once.
     ///
     /// ```
     /// use rstorch::{Device, Tensor};

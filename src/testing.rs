@@ -432,16 +432,24 @@ where
         let y = f(&traced)?;
         let options = create_graph.clone().with_cotangent(weights(&y, 0.2)?);
         let grads = y.backward_with(&options)?;
-        let mut total = Tensor::zeros((), y.dtype(), &y.device())?;
+        // `f` may change the dtype on the way, so the terms need not share one.
+        let is_f64 = |t: &Tensor| t.dtype() == DType::F64;
+        let wide = if is_f64(&y) || traced.iter().any(is_f64) {
+            DType::F64
+        } else {
+            DType::F32
+        };
+        let term = |values: Tensor| values.sum_all()?.to_dtype(wide);
+        let mut total = Tensor::zeros((), wide, &y.device())?;
         for (i, input) in traced.iter().enumerate() {
             if !input.dtype().is_float() {
                 continue;
             }
             // Keeps the total traced when `f` is linear.
-            total = total.add(&input.mul_scalar(0.0)?.sum_all()?)?;
+            total = total.add(&term(input.mul_scalar(0.0)?)?)?;
             if let Ok(gradient) = grads.wrt_input(input) {
-                let term = gradient.mul(&weights(&gradient, 1.0 + i as f64)?)?;
-                total = total.add(&term.sum_all()?)?;
+                let weights = weights(&gradient, 1.0 + i as f64)?;
+                total = total.add(&term(gradient.mul(&weights)?)?)?;
             }
         }
         Ok(total)

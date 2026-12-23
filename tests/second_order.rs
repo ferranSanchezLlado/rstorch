@@ -596,3 +596,135 @@ fn reduced_precision_agrees_with_the_wide_dtype() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The traced formula is as good as the ordinary one
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_traced_prod_gradient_is_finite_wherever_the_ordinary_one_is() {
+    let create_graph = BackwardOptions::new().with_create_graph(true);
+    let check = |x: &Tensor, tol: f64| {
+        let x = x.traced().unwrap();
+        let y = x.prod(0).unwrap();
+        let f64s = |grads: Grads| v(&grads.wrt_input(&x).unwrap().to_dtype(DType::F64).unwrap());
+        let plain = f64s(y.backward().unwrap());
+        assert!(plain.iter().all(|g| g.is_finite()), "{plain:?}");
+        assert_close(&f64s(y.backward_with(&create_graph).unwrap()), &plain, tol);
+    };
+    let hessian = |x: &Tensor| {
+        let hessian = func::hessian(|x| x.prod(0), x).unwrap();
+        v(&hessian.to_dtype(DType::F64).unwrap())
+    };
+    // The powers of two in between leave the range that the answers are in.
+    let powers =
+        |exponents: &[i32]| -> Vec<f64> { exponents.iter().map(|&e| 2f64.powi(e)).collect() };
+    for (dtype, exponents) in [
+        (DType::F16, [-4, -4, -4, 8, 8]),
+        (DType::F16, [8, 8, -4, -4, -4]),
+        (DType::F32, [-42, -42, -42, 65, 65]),
+        (DType::F32, [-50, -45, -45, 70, 70]),
+        (DType::F64, [-340, -340, -340, 515, 515]),
+    ] {
+        let x = t(&powers(&exponents), [5]).to_dtype(dtype).unwrap();
+        check(&x, 1e-6);
+        let total: i32 = exponents.iter().sum();
+        for (k, got) in hessian(&x).iter().enumerate() {
+            let (i, j) = (k / 5, k % 5);
+            let expected = match i == j {
+                true => 0.0,
+                false => 2f64.powi(total - exponents[i] - exponents[j]),
+            };
+            assert!(
+                (got - expected).abs() <= 1e-6 * expected,
+                "{dtype} {i} {j}: {got}"
+            );
+        }
+    }
+    // Lines long enough that factors of a constant size would overflow if they
+    // were not balanced against each other.
+    let signs = randn([4096], 91).sign().unwrap();
+    check(&signs.mul_scalar(1.0002).unwrap(), 1e-9);
+    let long = randn([600], 92).tanh().unwrap().exp().unwrap();
+    check(&long.to_dtype(DType::F32).unwrap(), 1e-4);
+    // A zero whose own entry is the only one that is not zero, and underflow.
+    let holed = t(&[1e30, 0.0, 1e-20, 1e5], [4])
+        .to_dtype(DType::F32)
+        .unwrap();
+    check(&holed, 1e-6);
+    let entries = hessian(&holed);
+    assert!(entries.iter().all(|h| h.is_finite()), "{entries:?}");
+    let tiny = t(&[1e-20, 1e-20, 1e-20, 1e10], [4]);
+    check(&tiny.to_dtype(DType::F32).unwrap(), 1e-6);
+}
+
+#[test]
+fn max_pool_picks_the_winners_of_its_kernel() {
+    // ⟨J·v, u⟩ = ⟨v, Jᵀ·u⟩ for inputs where the choice is delicate: ties,
+    // infinities, NaN, the lowest finite value, and padding around them.
+    let low = f64::from(half_min());
+    let inf = f64::INFINITY;
+    let values = [
+        -inf,
+        low,
+        1.0,
+        1.0,
+        low,
+        -inf,
+        -inf,
+        -inf,
+        inf,
+        inf,
+        f64::NAN,
+        2.0,
+        0.0,
+        -0.0,
+        -inf,
+        low,
+        3.0,
+        f64::NAN,
+        -inf,
+        low,
+    ];
+    let x = t(&values, [1, 1, 4, 5]).to_dtype(DType::F16).unwrap();
+    let v_in = randn([1, 1, 4, 5], 95).to_dtype(DType::F16).unwrap();
+    for (kernel, stride, padding) in [
+        ((1, 2), (1, 2), (0, 0)),
+        ((2, 2), (2, 2), (0, 0)),
+        ((2, 2), (1, 1), (1, 1)),
+        ((3, 3), (2, 1), (1, 1)),
+        ((3, 2), (1, 2), (1, 0)),
+        ((2, 3), (3, 2), (1, 1)),
+    ] {
+        let pool = |x: &Tensor| x.max_pool2d(kernel, stride, padding);
+        let jacobian = func::jacobian(pool, &x).unwrap();
+        let product = func::jvp(pool, &x, &v_in).unwrap().1;
+        let outputs = product.num_elements();
+        let expected = jacobian.reshape([outputs, 20]).unwrap();
+        let expected = expected.matmul(&v_in.reshape([20, 1]).unwrap()).unwrap();
+        assert_eq!(
+            product
+                .reshape([outputs, 1])
+                .unwrap()
+                .to_vec::<half::f16>()
+                .unwrap(),
+            expected.to_vec::<half::f16>().unwrap(),
+            "kernel {kernel:?}, stride {stride:?}, padding {padding:?}"
+        );
+    }
+}
+
+fn half_min() -> f32 {
+    half::f16::MIN.to_f32()
+}
+
+#[test]
+fn the_checker_accepts_a_function_that_changes_dtype() {
+    check_second_grad(
+        |x| x[0].pow(2.0)?.to_dtype(DType::F32),
+        &[smooth()],
+        1e-4,
+        1e-5,
+    )
+    .unwrap();
+}
