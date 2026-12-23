@@ -704,8 +704,11 @@ impl BackwardOptions {
     /// # Cost and accuracy
     ///
     /// Every gradient computation saves what differentiating it takes, like a
-    /// second forward pass. [`prod`](crate::Tensor::prod) needs noticeably more
-    /// than its ordinary gradient.
+    /// second forward pass. Two operations stand out: the gradient of
+    /// [`prod`](crate::Tensor::prod) is computed on the host, and
+    /// differentiating the gradient of
+    /// [`max_pool2d`](crate::Tensor::max_pool2d) takes a kernel's area times
+    /// the memory of its output.
     ///
     /// The gradients agree with the ordinary ones up to rounding, not always
     /// bit for bit: [`prod`](crate::Tensor::prod) and

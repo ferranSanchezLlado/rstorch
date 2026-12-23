@@ -186,7 +186,6 @@ fn a_traced_prod_gradient_is_not_quadratic() -> Result<()> {
     let grads = y.backward_with(&BackwardOptions::new().with_create_graph(true))?;
     let copies = (allocation_stats().peak_bytes - before) / (N * size_of::<f32>());
     assert_eq!(grads.wrt_input(&x)?.to_vec::<f32>()?, vec![1.0; N]);
-    // log₂ n is 12.
-    assert!(copies <= 40, "{copies} copies of the input at peak");
+    assert!(copies <= 20, "{copies} copies of the input at peak");
     Ok(())
 }

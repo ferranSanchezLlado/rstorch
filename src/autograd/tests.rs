@@ -865,6 +865,24 @@ fn clipping_traced_gradients_of_several_dtypes() {
 }
 
 #[test]
+fn second_order_pooling_launches_do_not_grow_with_the_kernel() {
+    let launched = |size: usize, kernel: usize| {
+        let mut rng = crate::rng::Rng::seed(0);
+        let x = Tensor::randn([1, 1, size, size], DType::F32, &CPU, &mut rng);
+        let x = x.unwrap().traced().unwrap();
+        let y = x.max_pool2d((kernel, kernel), (1, 1), (0, 0)).unwrap();
+        let slope = y.mul(&y).unwrap().backward_with(&create_graph()).unwrap();
+        let slope = slope.wrt_input(&x).unwrap();
+        launches::during(|| slope.backward().unwrap()).1.len()
+    };
+    let small = launched(8, 2);
+    assert!(small < 40, "{small} kernels");
+    // Overlapping windows, and a global pool with a single one.
+    assert_eq!(launched(8, 5), small);
+    assert_eq!(launched(16, 16), small);
+}
+
+#[test]
 fn a_transform_walks_only_towards_its_input() {
     let x = t(&[0.1, 0.2, 0.3, 0.4], [2, 2]);
     let w = Param::new(t(&[1.0, -1.0, 0.5, 2.0], [2, 2]));

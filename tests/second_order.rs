@@ -659,6 +659,67 @@ fn a_traced_prod_gradient_is_finite_wherever_the_ordinary_one_is() {
 }
 
 #[test]
+fn a_prod_hessian_is_right_where_the_gradient_is_out_of_range() {
+    // Lines with an element whose own first derivative under- or overflows,
+    // although second derivatives do not.
+    let lines: [&[f64]; 9] = [
+        &[1e-25, 1e-25, 1.0],
+        &[1e25, 1e25, 1.0],
+        &[1e-12; 5],
+        &[1e-3; 14],
+        &[1e-10; 5],
+        &[1e12, 1e12, 1e12, 1e-30, 1e-6],
+        &[1e-25, 1e-25, 1e-25, 1e33, 1.0, -2.0],
+        &[1e-30, 1e30, 1e30, 1e-30, 1e30, 0.0],
+        &[1e38, 1e-38, 1e38, 1e-38],
+    ];
+    for line in lines {
+        let n = line.len();
+        let x = t(line, [n]).to_dtype(DType::F32).unwrap();
+        let hessian = func::hessian(|x| x.prod(0), &x).unwrap();
+        let hessian = hessian.to_vec::<f32>().unwrap();
+        for (k, &got) in hessian.iter().enumerate() {
+            let (i, j) = (k / n, k % n);
+            assert_eq!(got.to_bits(), hessian[j * n + i].to_bits(), "not symmetric");
+            // In logarithms, which do not overflow on the way.
+            let rest = || (0..n).filter(|&l| l != i && l != j).map(|l| line[l]);
+            let sign: f64 = rest()
+                .map(|v| if v == 0.0 { 0.0 } else { v.signum() })
+                .product();
+            let size = rest()
+                .filter(|&v| v != 0.0)
+                .map(|v| v.abs().ln())
+                .sum::<f64>();
+            let expected = if i == j {
+                0.0
+            } else {
+                (sign * size.exp()) as f32
+            };
+            let close = (got - expected).abs() <= 1e-5 * expected.abs() + f32::MIN_POSITIVE;
+            assert!(
+                got == expected || close,
+                "{line:?} [{i}, {j}]: {got} vs {expected}"
+            );
+        }
+    }
+    // The same in F64, which nothing is wider than.
+    let x = t(&[1e-200, 1e-200, 1.0], [3]);
+    let hessian = v(&func::hessian(|x| x.prod(0), &x).unwrap());
+    assert_close(
+        &[hessian[2] / 1e-200, hessian[6] / 1e-200],
+        &[1.0, 1.0],
+        1e-12,
+    );
+}
+
+#[test]
+fn prod_has_a_third_derivative() {
+    let x = t(&[0.7, 0.0, -1.3, 2.1, 0.0, 1.6, -0.4, 0.9], [2, 4]);
+    let slope = |x: &[Tensor]| func::grad(|x| x.prod(1)?.exp()?.sum_all(), &x[0]);
+    check_second_grad(slope, &[x], 1e-4, 1e-6).unwrap();
+}
+
+#[test]
 fn max_pool_picks_the_winners_of_its_kernel() {
     // ⟨J·v, u⟩ = ⟨v, Jᵀ·u⟩ for inputs where the choice is delicate: ties,
     // infinities, NaN, the lowest finite value, and padding around them.

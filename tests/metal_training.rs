@@ -3,9 +3,9 @@
 #[path = "common/metal.rs"]
 mod gpu;
 
-use rstorch::BackwardOptions;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
+use rstorch::{BackwardOptions, func};
 
 const METAL: Device = Device::Metal(0);
 
@@ -368,6 +368,95 @@ fn non_finite_gradients_are_detected_on_metal() -> Result<()> {
             Err(Error::NonFiniteGrad { node: "mul", .. }) => assert!(!finite, "{scale}"),
             Err(other) => return Err(other),
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn traced_prod_and_pooling_match_the_cpu_at_the_edge_of_the_range() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    // A Metal kernel flushes subnormal products to zero, and an F32 product
+    // overflows, where the second derivatives are neither.
+    let lines: [&[f32]; 7] = [
+        &[1e-25, 1e-25, 1.0],
+        &[1e25, 1e25, 1.0],
+        &[1e-12; 5],
+        &[1e-3; 14],
+        &[1e-10; 5],
+        &[0.0625, 0.0625, 0.0625, 256.0, 256.0],
+        &[
+            2.273_737e-13,
+            2.273_737e-13,
+            2.273_737e-13,
+            3.689_349e19,
+            3.689_349e19,
+        ],
+    ];
+    let create_graph = BackwardOptions::new().with_create_graph(true);
+    for line in lines {
+        let run = |device: &Device, dtype: DType| -> Result<Vec<f32>> {
+            let x = Tensor::from_vec(line.to_vec(), [line.len()], device)?.to_dtype(dtype)?;
+            let hessian = func::hessian(|x| x.prod(0), &x)?;
+            let x = x.traced()?;
+            let slope = x.prod(0)?.backward_with(&create_graph)?.wrt_input(&x)?;
+            Tensor::cat(&[&hessian.reshape([line.len() * line.len()])?, &slope], 0)?
+                .to_dtype(DType::F32)?
+                .to_vec::<f32>()
+        };
+        for dtype in [DType::F32, DType::F16] {
+            if dtype == DType::F16 && line[0] != 0.0625 {
+                continue; // The elements themselves are out of range.
+            }
+            let (cpu, metal) = (run(&Device::Cpu, dtype)?, run(&METAL, dtype)?);
+            assert!(metal.iter().any(|v| *v != 0.0), "{metal:?}");
+            for (k, (cpu, metal)) in cpu.iter().zip(&metal).enumerate() {
+                // Metal flushes subnormal numbers, and only those may differ.
+                let same = cpu == metal || (cpu - metal).abs() < f32::MIN_POSITIVE;
+                assert!(same, "{line:?} in {dtype}, {k}: {metal} vs {cpu}");
+            }
+        }
+    }
+
+    // Ties, infinities, the lowest finite value and NaN, with padding around.
+    let (inf, low) = (f32::INFINITY, f32::MIN);
+    let image = vec![
+        -inf,
+        low,
+        1.0,
+        1.0,
+        low,
+        -inf,
+        -inf,
+        -inf,
+        inf,
+        inf,
+        f32::NAN,
+        2.0,
+        0.0,
+        -0.0,
+        -inf,
+        low,
+        3.0,
+        f32::NAN,
+        -inf,
+        low,
+    ];
+    let direction: Vec<f32> = (0..20).map(|i| i as f32 - 7.5).collect();
+    for (kernel, stride, padding) in [
+        ((1, 2), (1, 2), (0, 0)),
+        ((2, 2), (1, 1), (1, 1)),
+        ((3, 3), (2, 1), (1, 1)),
+    ] {
+        let pool = |x: &Tensor| x.max_pool2d(kernel, stride, padding);
+        let x = Tensor::from_vec(image.clone(), [1, 1, 4, 5], &METAL)?;
+        let v = Tensor::from_vec(direction.clone(), [1, 1, 4, 5], &METAL)?;
+        let (_, product) = func::jvp(pool, &x, &v)?;
+        let rows = product.num_elements();
+        let jacobian = func::jacobian(pool, &x)?.reshape([rows, 20])?;
+        let expected = jacobian.matmul(&v.reshape([20, 1])?)?;
+        assert_eq!(product.to_vec::<f32>()?, expected.to_vec::<f32>()?);
     }
     Ok(())
 }

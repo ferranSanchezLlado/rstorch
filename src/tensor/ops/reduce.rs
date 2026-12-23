@@ -71,7 +71,6 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
-use crate::tensor::ops::elementwise::running;
 
 // ---------------------------------------------------------------------------
 // Shared plumbing
@@ -315,7 +314,7 @@ fn axis_reduce(
                     let xd = saved.get(ctx);
                     if ctx.creates_graph() {
                         let wide = xd.dtype().accumulation_dtype();
-                        let others = leave_one_out(&xd.to_dtype(wide)?, axis)?;
+                        let others = prod_derivative(&xd.to_dtype(wide)?, axis, &[])?;
                         let dx = g_kd.to_dtype(wide)?.mul(&others)?;
                         return Ok(vec![Some(dx.to_dtype(xd.dtype())?)]);
                     }
@@ -345,90 +344,177 @@ fn axis_reduce(
     }))
 }
 
-/// `∏_{j≠k} xⱼ` for every element `k` of each line along `axis`, as recorded
-/// ops, for an `x` in its accumulation dtype.
+/// The derivatives of `prod` along `axis`, of every order: for each element `j`
+/// of a line of `x`, the sum over all ways to pick one *other* element per
+/// slot, no two the same, of the picked elements' entries in the slots times
+/// the product of the elements that are left.
 ///
-/// The zero-counting formula of the `prod` backward gives the right values, but
-/// not the right derivative at a zero: the entries it masks to zero there are
-/// not constant. The product of everything before an element and everything
-/// after it divides nothing and masks nothing, so its derivatives of every
-/// order are right.
+/// Without slots that is the leave-one-out product `∏_{i≠j} xᵢ`, the first
+/// derivative. Pulling a cotangent `c` back through the function adds `c` as a
+/// slot, so it is its own backward rule, and nothing is ever divided by an
+/// element that may be zero.
 ///
-/// Those partial products can leave the dtype's range where the answer does
-/// not, so they are taken of `y = x / 2ᵉ`, and the powers are put back at the
-/// end. The exponents come from [`balancing_exponents`], which keeps the product
-/// of any run of `y` within a factor of 2 of one. They are constants, and cancel
-/// exactly, so they do not show in any derivative.
-fn leave_one_out(x: &Tensor, axis: usize) -> Result<Tensor> {
-    let ax = axis as isize;
-    let rest = x.dims()[axis] - 1;
-    let (down, up) = balancing_exponents(x, axis)?;
-    let y = scale_by_powers(x, &down)?;
-    let mut edge = x.dims().to_vec();
-    edge[axis] = 1;
-    let edge = Tensor::ones(edge, x.dtype(), &x.device())?;
-    let before = running(&y.narrow(ax, 0, rest)?, axis, false, Tensor::mul)?;
-    let after = running(&y.narrow(ax, 1, rest)?, axis, true, Tensor::mul)?;
-    let product = Tensor::cat(&[&edge, &before], ax)?.mul(&Tensor::cat(&[&after, &edge], ax)?)?;
-    scale_by_powers(&product, &up)
-}
-
-/// For every element of `x` in row-major order, the `−e` that takes it to the
-/// `y` of [`leave_one_out`], and the sum of the `e` of all *other* elements of
-/// its line, which takes their product back.
-///
-/// Each `e` rounds `log₂|x|` in the direction that makes up for the rounding of
-/// the ones before it, so the running total of `log₂|y|` never leaves ±½, and
-/// no run of elements adds up to more than ±1. Zeros and non-finite elements
-/// are left as they are.
-fn balancing_exponents(x: &Tensor, axis: usize) -> Result<(Vec<i64>, Vec<i64>)> {
-    let host = x.detach().to_device(&Device::Cpu)?;
-    let magnitudes: Vec<f64> = match x.dtype() {
-        DType::F64 => host.to_vec::<f64>()?,
-        _ => host.to_vec::<f32>()?.into_iter().map(f64::from).collect(),
+/// The products of part of a line can leave the dtype's range where the answer
+/// does not, whatever order they are taken in, and so can the first derivative
+/// where the second does not. So a line is evaluated as one step on the host,
+/// in numbers whose exponent cannot overflow.
+fn prod_derivative(x: &Tensor, axis: usize, slots: &[Tensor]) -> Result<Tensor> {
+    let host = |t: &Tensor| -> Result<Vec<f64>> {
+        let t = t.detach().to_device(&Device::Cpu)?;
+        match t.dtype() {
+            DType::F64 => t.to_vec::<f64>(),
+            _ => Ok(t.to_vec::<f32>()?.into_iter().map(f64::from).collect()),
+        }
     };
+    let elements = host(x)?;
+    let entries = slots.iter().map(host).collect::<Result<Vec<_>>>()?;
     let n = x.dims()[axis];
     let stride: usize = x.dims()[axis + 1..].iter().product();
-    let mut down = vec![0i64; magnitudes.len()];
-    let mut up = down.clone();
-    for first in (0..magnitudes.len()).filter(|i| (i / stride).is_multiple_of(n)) {
-        let line = || (first..).step_by(stride).take(n);
-        let (mut exact, mut rounded) = (0.0f64, 0i64);
-        for i in line() {
-            let log = magnitudes[i].abs().log2();
-            if log.is_finite() {
-                exact += log;
-                let e = exact.round() as i64 - rounded;
-                rounded += e;
-                down[i] = -e;
+    let mut values = vec![0.0; elements.len()];
+    for first in (0..elements.len()).filter(|i| (i / stride).is_multiple_of(n)) {
+        let line: Vec<usize> = (first..).step_by(stride).take(n).collect();
+        // One element: left in the product, or picked for one slot.
+        let choices = |i: usize| -> Vec<Scaled> {
+            let mut choices = vec![Scaled::ZERO; 1 << entries.len()];
+            choices[0] = Scaled::new(elements[i]);
+            for (slot, entries) in entries.iter().enumerate() {
+                choices[1 << slot] = Scaled::new(entries[i]);
             }
+            choices
+        };
+        // `sums[filled]` is the total over a run of elements that fill exactly
+        // the slots in the bit set `filled`.
+        let mut empty = vec![Scaled::ZERO; 1 << entries.len()];
+        empty[0] = Scaled::new(1.0);
+        let mut before = Vec::with_capacity(n);
+        let mut sums = empty.clone();
+        for &i in &line {
+            before.push(sums.clone());
+            sums = combine(&sums, &choices(i));
         }
-        for i in line() {
-            up[i] = rounded + down[i];
+        sums = empty;
+        for (&i, before) in line.iter().zip(&before).rev() {
+            values[i] = combine(before, &sums)[(1 << entries.len()) - 1].value();
+            sums = combine(&choices(i), &sums);
         }
     }
-    Ok((down, up))
+    let out = match x.dtype() {
+        DType::F64 => Tensor::from_vec(values, x.dims(), &x.device()),
+        _ => {
+            let values = values.into_iter().map(|v| v as f32).collect();
+            Tensor::from_vec(values, x.dims(), &x.device())
+        }
+    }?;
+    let inputs: Vec<&Tensor> = std::iter::once(x).chain(slots).collect();
+    Ok(record("prod", out, &inputs, |_| {
+        let saved: Vec<Saved> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| Saved::input(i, input))
+            .collect();
+        move |ctx, c| {
+            let inputs: Vec<Tensor> = saved.iter().map(|saved| saved.get(ctx)).collect();
+            let (x, slots) = inputs.split_first().expect("x is always an input");
+            // The function is symmetric in the slots and `c`: for a slot, `c`
+            // takes its place, and for `x` it comes in addition.
+            (0..inputs.len())
+                .map(|input| {
+                    ctx.grad(input, || {
+                        let mut slots = slots.to_vec();
+                        match input {
+                            0 => slots.push(c.clone()),
+                            slot => slots[slot - 1] = c.clone(),
+                        }
+                        prod_derivative(x, axis, &slots)
+                    })
+                })
+                .collect()
+        }
+    }))
 }
 
-/// `x · 2ᵉ` for one exponent per element, as recorded ops.
-///
-/// In two factors, because `2ᵉ` can be out of range where the product is not.
-/// Together they span twice the dtype's exponent range, past which a product
-/// with anything in range is zero or infinite anyway.
-fn scale_by_powers(x: &Tensor, exponents: &[i64]) -> Result<Tensor> {
-    let limit = match x.dtype() {
-        DType::F64 => 1022,
-        _ => 126,
+/// The sums over two adjacent runs, from those of each run (see
+/// [`prod_derivative`]): each filled slot was filled by one run or the other.
+fn combine(left: &[Scaled], right: &[Scaled]) -> Vec<Scaled> {
+    (0..left.len())
+        .map(|filled| {
+            (0..=filled)
+                .filter(|by_left| by_left & filled == *by_left)
+                .map(|by_left| left[by_left].times(right[filled ^ by_left]))
+                .fold(Scaled::ZERO, Scaled::plus)
+        })
+        .collect()
+}
+
+/// `fraction · 2^exponent`, with an exponent no product of elements exhausts.
+/// The fraction is in `±[1, 2)`, or it is zero or not finite.
+#[derive(Clone, Copy)]
+struct Scaled {
+    fraction: f64,
+    exponent: i64,
+}
+
+impl Scaled {
+    const ZERO: Scaled = Scaled {
+        fraction: 0.0,
+        exponent: 0,
     };
-    let factor = |part: fn(i64) -> i64| {
-        let powers = exponents.iter().map(|&e| part(e).clamp(-limit, limit));
-        let powers = powers.map(|e| 2f64.powi(e as i32));
-        match x.dtype() {
-            DType::F64 => Tensor::from_vec(powers.collect(), x.dims(), &x.device()),
-            _ => Tensor::from_vec(powers.map(|p| p as f32).collect(), x.dims(), &x.device()),
+
+    fn new(value: f64) -> Scaled {
+        if value == 0.0 || !value.is_finite() {
+            return Scaled {
+                fraction: value,
+                exponent: 0,
+            };
         }
-    };
-    x.mul(&factor(|e| e / 2)?)?.mul(&factor(|e| e - e / 2)?)
+        // A subnormal has no exponent field to read until it is scaled up.
+        let (value, shift) = match value.is_normal() {
+            true => (value, 0),
+            false => (value * 2f64.powi(64), 64),
+        };
+        const EXPONENT: u64 = 0x7ff << 52;
+        let bits = value.to_bits();
+        Scaled {
+            fraction: f64::from_bits((bits & !EXPONENT) | 1f64.to_bits()),
+            exponent: ((bits & EXPONENT) >> 52) as i64 - 1023 - shift,
+        }
+    }
+
+    fn times(self, other: Scaled) -> Scaled {
+        let product = Scaled::new(self.fraction * other.fraction);
+        Scaled {
+            exponent: product.exponent + self.exponent + other.exponent,
+            ..product
+        }
+    }
+
+    fn plus(self, other: Scaled) -> Scaled {
+        // Zero has no exponent to align with.
+        if self.fraction == 0.0 {
+            return other;
+        }
+        if other.fraction == 0.0 {
+            return self;
+        }
+        let exponent = self.exponent.max(other.exponent);
+        let aligned = |term: Scaled| term.fraction * power_of_two(term.exponent - exponent);
+        let sum = Scaled::new(aligned(self) + aligned(other));
+        Scaled {
+            exponent: sum.exponent + exponent,
+            ..sum
+        }
+    }
+
+    fn value(self) -> f64 {
+        // In two factors, so that a subnormal result is rounded only once.
+        let half = self.exponent / 2;
+        self.fraction * power_of_two(half) * power_of_two(self.exponent - half)
+    }
+}
+
+/// `2ᵉ`, which is zero or infinite outside the range of an `f64`.
+fn power_of_two(exponent: i64) -> f64 {
+    2f64.powi(exponent.clamp(-1100, 1100) as i32)
 }
 
 /// Reduce every axis to a rank-0 scalar, one axis at a time from the last to
@@ -821,10 +907,10 @@ impl Tensor {
     /// which would be `0/0` exactly where the interesting answer is.
     ///
     /// Under [`with_create_graph`](crate::BackwardOptions::with_create_graph)
-    /// it is built from the products of the elements before and after each one
-    /// instead. That saves about `2·log₂ n` copies of the tensor for an axis of
-    /// length `n`, where the ordinary gradient saves none, and reads the tensor
-    /// back to the host once.
+    /// it is computed on the host, on every device: that is where numbers with
+    /// enough range are, and without them higher derivatives would be lost to
+    /// intermediate overflow. The tensor is read back and the gradient uploaded
+    /// once per backward pass.
     ///
     /// ```
     /// use rstorch::{Device, Tensor};
