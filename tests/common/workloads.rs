@@ -14,9 +14,10 @@ use rstorch::prelude::*;
 /// Largest accepted `|device - cpu|`, relative to the largest CPU magnitude in
 /// the same tensor, so that small gradients are held to the same standard as
 /// large ones. Kernels accumulate in different orders, and Adam divides by the
-/// root of a small second moment, so rounding differences grow over the steps;
-/// hardware GPUs stay well over ten times below this.
-const TOLERANCE: f32 = 1e-3;
+/// root of a small second moment, so rounding differences grow over the steps.
+/// Hardware GPUs agree to about 2e-5; the rest is headroom for the software
+/// adapter CI runs on, whose `exp` and `sqrt` need not be as precise.
+const TOLERANCE: f32 = 1e-4;
 
 const STEPS: usize = 6;
 
