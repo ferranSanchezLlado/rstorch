@@ -465,7 +465,12 @@ pub(crate) fn to_dtype<M: Module + ?Sized>(module: &mut M, dtype: DType) -> Resu
 /// write `model.freeze(&mut |path| path.starts_with("backbone."))`.
 ///
 /// A model's own inherent method of the same name takes precedence over the one
-/// here, which stays reachable as `ModuleExt::freeze(&mut model, ..)`.
+/// here if both take the same kind of `self`. If the model's takes `&mut self`
+/// where this trait takes `&self` ([`for_each_param`](Self::for_each_param),
+/// [`num_trainable_params`](Self::num_trainable_params)), calling it on an owned
+/// `model` picks the trait's. A qualified call is unambiguous either way:
+/// `MyModel::for_each_param(&mut model, ..)` or
+/// `ModuleExt::for_each_param(&model, ..)`.
 ///
 /// The `typed` half of the crate keeps free functions
 /// (`typed::nn::state_dict`) rather than a parallel trait. That is deliberate,
@@ -574,7 +579,8 @@ pub trait ModuleExt: Module {
     ///   so its gradients, optimizer moments and step clock stay attached. It
     ///   rejects another shape. It accepts another dtype or device, with the
     ///   caveat of [`to_dtype`](Self::to_dtype): existing optimizer moments are
-    ///   not converted, so do that before the first optimizer step.
+    ///   not converted and the next step is refused, so do that before the
+    ///   first one.
     /// - [`Param::freeze`] and [`Param::unfreeze`] behave as
     ///   [`freeze`](Self::freeze) describes.
     ///

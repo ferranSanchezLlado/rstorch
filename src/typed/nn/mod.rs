@@ -108,6 +108,9 @@
 //! - **The signatures are not twins.** Both sides now report malformed walks
 //!   as errors, but the typed state retains compile-time contracts and binding
 //!   identities that the dynamic [`crate::nn::StateDict`] does not.
+//!
+//! There is no typed counterpart of the parameter walk or of freezing by path
+//! ([`crate::nn::ModuleExt::for_each_param`], [`crate::nn::ModuleExt::freeze`]).
 
 use super::{DeviceBinding, DeviceCtx, FloatElement, Placement, TypedTensor};
 use crate::{DType, Result, Tensor};

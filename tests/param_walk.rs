@@ -185,9 +185,11 @@ fn freezing_reports_matches_and_works_on_an_erased_module() -> Result<()> {
     Ok(())
 }
 
-/// A model may already have a method of the same name.
+/// A model may already have methods of the same names. Method lookup tries
+/// `&model` before `&mut model`, so on an owned model an inherent `&mut self`
+/// method loses to a `&self` one of the trait, and only to that.
 #[test]
-fn an_inherent_method_keeps_precedence() -> Result<()> {
+fn an_inherent_method_with_the_same_receiver_takes_precedence() -> Result<()> {
     #[derive(Module)]
     struct Mine {
         w: Param,
@@ -196,12 +198,31 @@ fn an_inherent_method_keeps_precedence() -> Result<()> {
         fn freeze(&mut self) -> &'static str {
             "mine"
         }
+        fn num_params(&self) -> &'static str {
+            "mine"
+        }
+        fn num_trainable_params(&mut self) -> &'static str {
+            "mine"
+        }
+        fn for_each_param(&mut self) -> &'static str {
+            "mine"
+        }
     }
     let mut mine = Mine {
-        w: Param::new(Tensor::ones([1], DType::F32, &CPU)?),
+        w: Param::new(Tensor::ones([3], DType::F32, &CPU)?),
     };
     assert_eq!(mine.freeze(), "mine");
+    assert_eq!(mine.num_params(), "mine");
+    assert_eq!(mine.num_trainable_params(), 3);
+    mine.for_each_param(&mut |_, _| Ok(()))?;
+
+    // Through a `&mut` binding the inherent ones win, as do qualified calls.
+    let borrowed = &mut mine;
+    assert_eq!(borrowed.num_trainable_params(), "mine");
+    assert_eq!(borrowed.for_each_param(), "mine");
+    assert_eq!(Mine::num_trainable_params(&mut mine), "mine");
     assert_eq!(ModuleExt::freeze(&mut mine, &mut |_| true), 1);
+    assert_eq!(ModuleExt::num_trainable_params(&mine), 0);
     Ok(())
 }
 

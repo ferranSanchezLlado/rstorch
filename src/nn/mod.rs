@@ -76,9 +76,34 @@
 //! # Ok::<(), rstorch::Error>(())
 //! ```
 //!
-//! Buffers such as `BatchNorm` statistics are averages already and are left
-//! alone here; copy them with [`ModuleExt::load_state_dict`] if `ema` needs
-//! them.
+//! Buffers such as `BatchNorm` statistics are averages already, so they are
+//! copied rather than averaged. Loading the model's state dict as it is would
+//! also overwrite the averaged weights; put those into it first:
+//!
+//! ```
+//! use rstorch::prelude::*;
+//!
+//! fn copy_buffers(ema: &mut dyn Module, model: &dyn Module) -> Result<()> {
+//!     let mut state = model.state_dict()?;
+//!     ema.for_each_param(&mut |path, average| {
+//!         state.insert(path, average.value().clone())?;
+//!         Ok(())
+//!     })?;
+//!     ema.load_state_dict(&state)
+//! }
+//!
+//! let dev = Device::Cpu;
+//! let mut model = BatchNorm2d::new(1, &dev)?;
+//! let mut ema = BatchNorm2d::new(1, &dev)?;
+//! ema.for_each_param_mut(&mut |_, p| p.set(p.value().full_like(0.5)?))?;
+//! // A training pass moves the running mean from 0 towards 10.
+//! model.forward(&Tensor::full([1, 1, 2, 2], 10.0, DType::F32, &dev)?, Mode::TRAIN)?;
+//!
+//! copy_buffers(&mut ema, &model)?;
+//! assert_eq!(ema.running_mean().to_vec::<f32>()?, [1.0]);
+//! assert_eq!(ema.state_dict()?["weight"].to_vec::<f32>()?, [0.5]);
+//! # Ok::<(), rstorch::Error>(())
+//! ```
 //!
 //! # Freezing and fine-tuning
 //!
