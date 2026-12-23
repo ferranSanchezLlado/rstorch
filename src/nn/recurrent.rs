@@ -202,6 +202,10 @@ impl<S> RecurrentInput<S> {
     /// `pack_padded_sequence`, except that the lengths need not be sorted and
     /// may be zero: an empty sequence's output is all zeros and its final
     /// state is its initial state.
+    ///
+    /// [`pad_sequences`](crate::data::pad_sequences) makes such a batch, but
+    /// returns the padding mask attention takes. The lengths come from what it
+    /// was given: `sequences.iter().map(|s| s.dims()[0]).collect::<Vec<_>>()`.
     #[must_use]
     pub fn with_lengths(mut self, lengths: impl Into<Vec<usize>>) -> RecurrentInput<S> {
         self.lengths = Some(lengths.into());

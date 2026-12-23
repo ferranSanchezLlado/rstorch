@@ -20,7 +20,7 @@
 //! | `typed` | Experimental compile-time checked tensor wrappers |
 //! | `rayon` | Parallel CPU kernels |
 //! | `accelerate` | Apple's Accelerate BLAS under CPU matmul and convolution; a no-op off macOS |
-//! | `hub` | Dataset downloads |
+//! | `hub` | Dataset downloads, and files from any Hugging Face Hub repository |
 //! | `metal` | The macOS Metal backend |
 //! | `cuda` | Native NVIDIA CUDA on Linux and Windows |
 //! | `wgpu` | Portable native WebGPU |

@@ -153,6 +153,14 @@ ordinals are process-local adapter indices, not stable device identities; do
 not persist them. CUDA is built in CI but its kernels are validated locally
 because CI has no NVIDIA hardware.
 
+**CUDA has a known bug: `softmax`, and `LayerNorm` with its gradient, can
+return wrong values for rows of 64 or more elements.** A missing barrier lets
+one reduction overwrite the result of another before every thread has read it.
+Whether that happens depends on timing, and no error is reported. Attention
+uses both, so transformers are affected. The same race is fixed on Metal and
+WGPU. The CUDA changes since 1.0.0 are type-checked but have not been run on
+hardware.
+
 On WSL, the CUDA feature needs a compatible NVIDIA Windows driver. The bundled
 PTX means the CUDA toolkit is not needed at runtime, and a Linux display driver
 should not be installed inside WSL.

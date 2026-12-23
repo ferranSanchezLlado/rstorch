@@ -651,7 +651,8 @@ impl Tensor {
     /// The subgradient is `0` everywhere — `sign` is piecewise constant.
     ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
     pub fn sign(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Sign, self)?;
         Ok(autograd::record("sign", out, &[self], |_| {
@@ -663,7 +664,8 @@ impl Tensor {
     /// error.
     ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
     pub fn recip(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Recip, self)?;
         let out_d = out.clone();
@@ -679,7 +681,8 @@ impl Tensor {
     /// Round toward `-∞`. The subgradient is `0` everywhere.
     ///
     /// # Errors
-    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
     pub fn floor(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Floor, self)?;
         Ok(autograd::record("floor", out, &[self], |_| {

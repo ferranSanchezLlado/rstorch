@@ -244,14 +244,15 @@ impl VecDataset {
     /// Attach a per-item transform applied to each **input** as the batch is
     /// built (the target is passed through unchanged).
     ///
-    /// This is the augmentation and normalization hook — `|x| x.div_scalar(255.0)`,
-    /// a crop, a flip. It runs once per item per batch, so a value cached in the
-    /// dataset is cheaper than a transform that recomputes it every epoch.
+    /// This is for one fixed step such as `|x| x.div_scalar(255.0)`. It runs
+    /// once per item per batch, so a value cached in the dataset is cheaper than
+    /// a transform that recomputes it every epoch. For augmentation wrap the
+    /// dataset in [`Transformed`](crate::data::transforms::Transformed) instead:
+    /// it chains transforms, works over any dataset, and hands each item its own
+    /// reproducible [`Rng`](crate::Rng) for random crops and flips.
     ///
     /// The closure is `Fn`, not `FnMut`: batching is pure and shareable across
-    /// threads. For a *random* transform wrap the dataset in
-    /// [`Transformed`](crate::data::transforms::Transformed) instead, which
-    /// hands each item its own reproducible [`Rng`](crate::Rng).
+    /// threads.
     ///
     /// Calling it twice replaces the previous transform.
     ///

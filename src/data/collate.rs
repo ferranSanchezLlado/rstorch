@@ -18,6 +18,11 @@ use crate::tensor::Tensor;
 /// that [`Tensor::cross_entropy_ignore_index`] is told to ignore, and padding
 /// does not count towards the loss either.
 ///
+/// The recurrent layers take lengths instead of a mask, through
+/// [`RecurrentInput::with_lengths`](crate::nn::RecurrentInput::with_lengths).
+/// They are read off the same sequences:
+/// `sequences.iter().map(|s| s.dims()[0]).collect::<Vec<_>>()`.
+///
 /// For integer sequences a fractional `pad_value` is narrowed the way
 /// [`Tensor::full`] does it.
 ///
