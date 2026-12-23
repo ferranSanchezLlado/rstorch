@@ -300,6 +300,31 @@ fn invalid_arguments_are_rejected() {
 }
 
 #[test]
+fn a_rejected_construction_draws_nothing() {
+    let mut rng = Rng::seed(18);
+    let before = rng.state();
+    let config = RecurrentConfig::new(3, 4);
+    for p in [-1.0, 1.0, 1.5, f64::INFINITY, f64::NAN] {
+        let config = config.clone().with_dropout(p);
+        assert!(Lstm::from_config(config, &CPU, &mut rng).is_err());
+    }
+    // Sizes whose element count fits a `usize` but whose bytes do not. The
+    // last two are only refused after a smaller weight has been drawn.
+    assert!(Rnn::new(usize::MAX, 1, &CPU, &mut rng).is_err());
+    assert!(GruCell::new(usize::MAX / 3, 1, &CPU, &mut rng).is_err());
+    assert!(RnnCell::new(1 << 31, 1 << 31, &CPU, &mut rng).is_err());
+    assert!(RnnCell::new(1, 1 << 31, &CPU, &mut rng).is_err());
+    for layers in [usize::MAX, usize::MAX / 2] {
+        let config = config
+            .clone()
+            .with_num_layers(layers)
+            .with_bidirectional(true);
+        assert!(Gru::from_config(config, &CPU, &mut rng).is_err());
+    }
+    assert_eq!(rng.state(), before);
+}
+
+#[test]
 fn a_relu_rnn_is_rebuilt_from_its_config() {
     let mut rng = Rng::seed(13);
     let config = RecurrentConfig::new(3, 4).with_num_layers(2);

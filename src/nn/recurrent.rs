@@ -13,11 +13,13 @@
 //! sequential, and only it is in the loop. Everything runs time-major
 //! internally, which makes each step's row a contiguous slice.
 
+use crate::backend::cpu::host::try_from_fn;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::nn::{Dropout, Forward, Mode, Module, Param, Visitor, VisitorMut};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
+use std::alloc::Layout;
 
 /// Which recurrence to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +271,11 @@ impl RecurrentConfig {
     /// Drop activations with probability `p` **between** layers in training
     /// (default: 0). The last layer's output is never dropped, so this has no
     /// effect on a single layer.
+    ///
+    /// The random stream behind the masks is internal to the layer and, as with
+    /// [`Dropout`], not part of its state dictionary or a tensor checkpoint.
+    /// Training resumed from a checkpoint with `p > 0` therefore draws
+    /// different masks than the uninterrupted run would have.
     #[must_use]
     pub fn with_dropout(mut self, p: f64) -> RecurrentConfig {
         self.dropout = p;
@@ -360,21 +367,28 @@ impl Weights {
                 ),
             ));
         }
-        let overflow = || {
-            Error::invalid_arg(
-                op,
-                format!("sizes {input_size} and {hidden_size} overflow usize"),
-            )
-        };
-        let rows = kind.gates().checked_mul(hidden_size).ok_or_else(overflow)?;
-        rows.checked_mul(input_size.max(hidden_size))
-            .ok_or_else(overflow)?;
+        // Both weights must be allocatable before either is drawn.
+        let rows = kind
+            .gates()
+            .checked_mul(hidden_size)
+            .filter(|rows| {
+                let largest = rows.checked_mul(input_size.max(hidden_size));
+                largest.is_some_and(|count| Layout::array::<f32>(count).is_ok())
+            })
+            .ok_or_else(|| {
+                Error::invalid_arg(
+                    op,
+                    format!(
+                        "the weights for input_size {input_size} and hidden_size {hidden_size} \
+                         are too large to allocate"
+                    ),
+                )
+            })?;
 
         let bound = 1.0 / (hidden_size as f64).sqrt();
         let mut draw = |dims: &[usize]| -> Result<Param> {
-            let values: Vec<f32> = (0..dims.iter().product())
-                .map(|_| rng.uniform(-bound, bound) as f32)
-                .collect();
+            let count = dims.iter().product();
+            let values = try_from_fn(op, count, |_| rng.uniform(-bound, bound) as f32)?;
             Ok(Param::new(Tensor::from_vec(values, dims, device)?))
         };
         Ok(Weights {
@@ -625,6 +639,15 @@ fn check_input(op: &'static str, x: &Tensor, rank: usize, input_size: usize) -> 
     Ok(())
 }
 
+/// Run a constructor that draws from `rng`, advancing it only on success, so a
+/// rejected construction does not change what the next one draws.
+fn drawing<T>(rng: &mut Rng, build: impl FnOnce(&mut Rng) -> Result<T>) -> Result<T> {
+    let mut draws = rng.clone();
+    let built = build(&mut draws)?;
+    *rng = draws;
+    Ok(built)
+}
+
 /// The stacked, optionally bidirectional layer behind [`Rnn`], [`Lstm`] and
 /// [`Gru`].
 struct Stack {
@@ -655,7 +678,20 @@ impl Stack {
                 "only an Rnn can use ReLU as its nonlinearity",
             ));
         }
+        // Rejects a bad probability before any weight is drawn. The real layer
+        // comes last, where it splits the stream after the weights.
+        Dropout::new(config.dropout, &mut rng.clone())?;
         let mut weights = Vec::new();
+        config
+            .num_layers
+            .checked_mul(config.directions())
+            .and_then(|count| weights.try_reserve_exact(count).ok())
+            .ok_or_else(|| {
+                Error::invalid_arg(
+                    op,
+                    format!("{} layers are too many to allocate", config.num_layers),
+                )
+            })?;
         for layer in 0..config.num_layers {
             let input_size = if layer == 0 {
                 config.input_size
@@ -717,12 +753,14 @@ impl Stack {
         let initial = initial_state(op, input.state.as_ref(), &state_dims, &input.x)?;
 
         let mut x = input.x.transpose(0, 1)?;
-        if let Some(padding) = &padding {
-            // The frozen steps discard what they compute from padding, but a
-            // non-finite value would still reach the weights' gradient, where
-            // it meets a zero cotangent and makes a NaN.
-            x = x.masked_fill(&padding.mask, 0.0)?;
-        }
+        // Every layer reads zeros at the padded steps, and so does the caller:
+        // a frozen state left there could overflow in the next layer's dropout
+        // or projection, and reach the weights' gradients as a NaN.
+        let clear_padding = |x: Tensor| match &padding {
+            Some(padding) => x.masked_fill(&padding.mask, 0.0),
+            None => Ok(x),
+        };
+        x = clear_padding(x)?;
         let kind = if self.config.relu {
             Kind::Relu
         } else {
@@ -786,7 +824,9 @@ macro_rules! cell {
                 let sizes = (input_size, hidden_size);
                 Ok($cell {
                     kind: $kind,
-                    weights: Weights::new(OP, $kind, sizes, true, device, rng)?,
+                    weights: drawing(rng, |rng| {
+                        Weights::new(OP, $kind, sizes, true, device, rng)
+                    })?,
                 })
             }
 
@@ -876,10 +916,12 @@ macro_rules! layer {
             ///
             /// # Errors
             ///
-            /// [`Error::InvalidArg`] if a size or the layer count is zero, a
-            /// weight's element count overflows `usize`, the dropout
-            /// probability is outside `[0, 1)`, or an [`Lstm`] or [`Gru`] is
-            /// asked for [`ReLU`](RecurrentConfig::with_relu).
+            /// [`Error::InvalidArg`] if a size or the layer count is zero or
+            /// too large to address, the dropout probability is outside
+            /// `[0, 1)`, or an [`Lstm`] or [`Gru`] is asked for
+            /// [`ReLU`](RecurrentConfig::with_relu), and [`Error::Backend`] if
+            /// the host cannot allocate the weights. `rng` is not advanced on
+            /// an error.
             pub fn from_config(
                 config: RecurrentConfig,
                 device: &Device,
@@ -887,7 +929,7 @@ macro_rules! layer {
             ) -> Result<$layer> {
                 const OP: &str = concat!(stringify!($layer), "::from_config");
                 Ok($layer {
-                    stack: Stack::new(OP, $kind, config, device, rng)?,
+                    stack: drawing(rng, |rng| Stack::new(OP, $kind, config, device, rng))?,
                 })
             }
 
@@ -1072,7 +1114,34 @@ cell!(GruCell, Kind::Gru, Tensor);
 ///
 /// Parameter paths are `PyTorch`'s `nn.RNN` — `weight_ih_l0`, `weight_hh_l0`,
 /// `bias_ih_l0`, `bias_hh_l0`, then `_l1`…, with `_reverse` appended for the
-/// backward direction — so its `state_dict` loads unchanged.
+/// backward direction — so its `state_dict` loads unchanged. A checkpoint holds
+/// these parameters and nothing else; see [`RecurrentConfig::with_dropout`] for
+/// what that means when training is resumed.
+///
+/// To keep some of them fixed while the rest of a model trains, put them in an
+/// optimizer group with a zero learning rate, matched by path:
+///
+/// ```
+/// # use rstorch::nn::{Forward, Mode, ModuleExt, RecurrentInput, Rnn};
+/// # use rstorch::optim::Adam;
+/// # use rstorch::{DType, Device, Rng, Tensor};
+/// # fn main() -> rstorch::Result<()> {
+/// # let dev = Device::Cpu;
+/// # let mut rnn = Rnn::new(3, 8, &dev, &mut Rng::seed(0))?;
+/// # let x = Tensor::ones([2, 5, 3], DType::F32, &dev)?;
+/// let mut optimizer =
+///     Adam::new(1e-3).group(|path| path.starts_with("weight_hh"), |g| g.lr_scale(0.0));
+/// # let before = rnn.state_dict()?;
+/// let (output, _) = rnn.forward(&RecurrentInput::new(x, None), Mode::TRAIN)?;
+/// optimizer.step(&mut rnn, output.sum_all()?.backward()?)?;
+/// # let after = rnn.state_dict()?;
+/// # let same = |p: &str| before[p].to_vec::<f32>().unwrap() == after[p].to_vec::<f32>().unwrap();
+/// # assert!(same("weight_hh_l0") && !same("weight_ih_l0"));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Example
 ///
 /// ```
 /// # use rstorch::nn::{Forward, Mode, RecurrentInput, Rnn};
@@ -1112,7 +1181,8 @@ impl Rnn {
 /// hidden_size]`) and the final [`LstmState`] of every layer and direction
 /// (each tensor `[num_layers * directions, batch, hidden_size]`).
 ///
-/// Parameter paths are `PyTorch`'s `nn.LSTM`, as described on [`Rnn`].
+/// Parameter paths are `PyTorch`'s `nn.LSTM`, as described on [`Rnn`], which also
+/// covers checkpoints and keeping parameters fixed.
 ///
 /// ```
 /// # use rstorch::nn::{Forward, Lstm, Mode, RecurrentConfig, RecurrentInput};
@@ -1142,7 +1212,8 @@ layer!(Lstm, Kind::Lstm, LstmState);
 /// hidden_size]`) and the final hidden state of every layer and direction
 /// (`[num_layers * directions, batch, hidden_size]`).
 ///
-/// Parameter paths are `PyTorch`'s `nn.GRU`, as described on [`Rnn`].
+/// Parameter paths are `PyTorch`'s `nn.GRU`, as described on [`Rnn`], which also
+/// covers checkpoints and keeping parameters fixed.
 ///
 /// ```
 /// # use rstorch::nn::{Forward, Gru, Mode, RecurrentConfig, RecurrentInput};
