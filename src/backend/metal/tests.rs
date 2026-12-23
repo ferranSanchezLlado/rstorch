@@ -1444,3 +1444,25 @@ fn dense_gather_with_a_smaller_index_grid_matches_cpu() {
         );
     }
 }
+
+/// Every index is out of range on an empty axis. That has to be the ordinary
+/// bounds error; a panic while encoding would poison the queue for the process.
+#[test]
+fn selecting_from_an_empty_axis_is_a_bounds_error() {
+    let Some(_lane) = hardware_lane() else { return };
+    let ids = Tensor::zeros([1], DType::I64, &METAL).unwrap();
+    for (dims, axis) in [([0usize, 4], 0isize), ([4, 0], 1)] {
+        let x = Tensor::zeros(dims, DType::F32, &METAL).unwrap();
+        let _ = x.index_select(axis, &ids).unwrap();
+        assert!(matches!(
+            METAL.synchronize(),
+            Err(Error::IndexOutOfBounds {
+                index: 0,
+                size: 0,
+                ..
+            })
+        ));
+    }
+    let after = Tensor::ones([2], DType::F32, &METAL).unwrap();
+    assert_eq!(after.to_vec::<f32>().unwrap(), [1.0, 1.0]);
+}

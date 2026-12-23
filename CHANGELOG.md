@@ -88,6 +88,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `gather` along the last axis with an index smaller than the source on another
   axis read the wrong rows on Metal, and its gradient was added to the wrong
   elements. Neither reported an error.
+- `index_select` from an empty axis 0 on Metal is an `Error::IndexOutOfBounds`.
+  It used to panic and leave the device unusable for the rest of the process.
 
 ## [1.0.0] - 2026-09-07
 

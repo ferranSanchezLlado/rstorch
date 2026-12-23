@@ -2339,11 +2339,8 @@ impl BackendOps for MetalBackend {
                 encoder.set_buffer(2, Some(&output.buffer), 0);
                 if contiguous_axis0 {
                     set_bytes(encoder, 3, &[len as u64]);
-                    set_bytes(
-                        encoder,
-                        4,
-                        &[x.layout().num_elements().div_ceil(x.layout().dims()[0]) as u64],
-                    );
+                    let inner: usize = x.layout().dims()[1..].iter().product();
+                    set_bytes(encoder, 4, &[inner as u64]);
                     set_bytes(encoder, 5, &[x.layout().dims()[0] as u64]);
                 } else {
                     layout_args(encoder, 3, x.layout());
