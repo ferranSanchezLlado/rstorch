@@ -21,7 +21,6 @@
 //! Token ids are plain `usize` values.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -29,6 +28,7 @@ use serde_json::{Value, json};
 
 use super::merge::{self, Merges};
 use crate::persist::atomic::write_atomic;
+use crate::persist::safetensors_io::read_capped;
 use crate::{Error, Result};
 
 /// Number of reserved special-token ids (`pad`, `unk`, `bos`, `eos`).
@@ -678,11 +678,10 @@ fn load_vocabulary<V: DeserializeOwned, T>(
 /// Reads a tokenizer file within the limits on its size and entries. `cost` is
 /// the number of entries each byte of the file stands for.
 pub(super) fn read_file(path: &Path, cost: fn(u8) -> usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let file = std::fs::File::open(path)?;
-    // One byte more than allowed tells a full file from an oversized one.
-    file.take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = read_capped(path, MAX_FILE_BYTES as u64).map_err(|err| match err {
+        Error::Io(_) => err,
+        err => Error::tokenizer_with(format!("cannot read {}", path.display()), err),
+    })?;
     check_size(path, &bytes, cost, MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
     Ok(bytes)
 }
@@ -879,6 +878,16 @@ mod tests {
         let nested = r#"{"":{"":{"":1}}}"#;
         check(nested, 99, 3 * OBJECT_COST).unwrap();
         check(nested, 99, 3 * OBJECT_COST - 1).unwrap_err();
+    }
+
+    /// Endless, but of length 0 to a check of its size.
+    #[cfg(unix)]
+    #[test]
+    fn device_files_are_refused_unread() {
+        let error = CharTokenizer::load("/dev/zero").unwrap_err();
+        assert!(matches!(error, Error::Tokenizer { .. }), "{error:?}");
+        let cause = std::error::Error::source(&error).unwrap().to_string();
+        assert!(cause.contains("not a regular file"), "{cause}");
     }
 
     #[test]
