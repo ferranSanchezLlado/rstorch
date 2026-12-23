@@ -41,8 +41,13 @@ safetensors = "0.8"
 # The safetensors header is JSON; `serde_json` parses it (and already builds,
 # as a `safetensors` dependency) instead of a hand-rolled scanner here.
 serde = "1"
-serde_json = "1"
+# 1.0.157 fixes a stack overflow when parsing a crafted file (RUSTSEC-2026-0650).
+serde_json = "1.0.157"
 thiserror = "2"
+# GPT-2 splits text on `\p{L}` and `\p{N}`, which `std` cannot express:
+# `char::is_alphabetic` also accepts marks. This is one table, no dependencies.
+# Token ids follow its Unicode version, so only patch releases are accepted.
+unicode-general-category = "~1.1"
 flate2 = { version = "1", optional = true }
 ureq = { version = "2", optional = true }
 pollster = { version = "0.4", optional = true }

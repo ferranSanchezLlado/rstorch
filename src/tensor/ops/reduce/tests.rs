@@ -28,6 +28,14 @@ fn close(a: &[f32], b: &[f32], tol: f32) {
     }
 }
 
+/// The gradient of `f(x).sum_all()` with respect to `x`.
+fn grad(x: &Tensor, f: impl Fn(&Tensor) -> Result<Tensor>) -> Vec<f32> {
+    let traced = x.traced().unwrap();
+    let out = f(&traced).unwrap();
+    let grads = out.sum_all().unwrap().backward().unwrap();
+    v(&grads.wrt_input(&traced).unwrap())
+}
+
 /// Re-view `x` through `layout` — the way this file's tests build
 /// non-contiguous inputs without the public view ops.
 fn re_view(x: &Tensor, layout: Layout) -> Tensor {
@@ -238,6 +246,61 @@ fn prod_multiplies_each_line_and_the_whole_tensor() {
     assert_eq!(p.dtype(), DType::I64);
     assert_eq!(p.to_scalar::<i64>().unwrap(), 24);
     assert_eq!(i.prod_all().unwrap().to_scalar::<i64>().unwrap(), 24);
+}
+
+/// Adding one element at a time into an `f32` total loses the low bits of
+/// every addend once the total dwarfs it: a million `0.1`s came to 100 958.
+#[test]
+fn long_f32_sums_do_not_drift() {
+    const N: usize = 1_000_000;
+    let x = Tensor::full([N], 0.1, DType::F32, &CPU).unwrap();
+    let total = N as f64 * f64::from(0.1f32);
+    let near = |what: &str, got: Tensor, want: f64| {
+        let got = got.item().unwrap();
+        assert!((got / want - 1.0).abs() < 1e-7, "{what}: {got} vs {want}");
+    };
+    near("sum", x.sum(0).unwrap(), total);
+    near("sum_all", x.sum_all().unwrap(), total);
+    near("sum_to", x.sum_to(&[1]).unwrap(), total);
+    near("mean", x.mean(0).unwrap(), f64::from(0.1f32));
+    near("mean_all", x.mean_all().unwrap(), f64::from(0.1f32));
+    near(
+        "norm",
+        x.norm(0, 2.0).unwrap(),
+        f64::from(0.1f32) * (N as f64).sqrt(),
+    );
+}
+
+/// One total from the first element to the last: rounding or overflowing
+/// between the axes would show in every one of these.
+#[test]
+fn whole_tensor_sums_round_once() {
+    let max = f32::MAX;
+    for (data, sum, mean) in [
+        ([16_777_216.0, 1.0, -16_777_216.0, 0.0], 1.0, 0.25),
+        ([max, max, -max, -max], 0.0, 0.0),
+        ([max, max, max, max], f64::INFINITY, f64::from(max)),
+    ] {
+        let x = t(&data, [2, 2]);
+        for x in [
+            x.clone(),
+            x.transpose(0, 1).unwrap(),
+            x.narrow(0, 0, 2).unwrap(),
+        ] {
+            assert_eq!(x.sum_all().unwrap().item().unwrap(), sum, "{data:?}");
+            assert_eq!(x.mean_all().unwrap().item().unwrap(), mean, "{data:?}");
+            assert_eq!(x.sum_to(&[1, 1]).unwrap().item().unwrap(), sum);
+        }
+    }
+
+    let x = t(&[1.0; 6], [2, 3]).transpose(0, 1).unwrap();
+    assert_eq!(grad(&x, Tensor::sum_all), vec![1.0; 6]);
+    assert_eq!(grad(&x, Tensor::mean_all), vec![1.0 / 6.0; 6]);
+    let scalar = t(&[4.0], ());
+    assert_eq!(grad(&scalar, Tensor::mean_all), vec![1.0]);
+
+    let empty = t(&[], [0, 3]);
+    assert_eq!(empty.sum_all().unwrap().item().unwrap(), 0.0);
 }
 
 #[test]
@@ -919,14 +982,6 @@ fn grad_prod_matches_finite_differences_away_from_zero() {
 /// difference disagrees with. Hence values.
 #[test]
 fn grad_prod_builds_the_leave_one_out_product_at_a_zero() {
-    /// The gradient of the (scalarized) output of `f` w.r.t. `x`, flattened.
-    fn grad(x: &Tensor, f: impl Fn(&Tensor) -> Result<Tensor>) -> Vec<f32> {
-        let traced = x.traced().unwrap();
-        let out = f(&traced).unwrap();
-        let grads = out.sum_all().unwrap().backward().unwrap();
-        v(&grads.wrt_input(&traced).unwrap())
-    }
-
     // No zero: every slot receives the product of the others — 3·4, 2·4, 2·3.
     assert_eq!(
         grad(&t(&[2.0, 3.0, 4.0], [3]), |x| x.prod(0)),
@@ -975,6 +1030,28 @@ fn grad_norm_flows_through_its_composition() {
     fd(|xs| xs[0].norm(0, 2.0)?.mul(&w0)?.sum_all(), &x);
     let wk = weights(&[2, 1]);
     fd(|xs| xs[0].norm_keepdim(-1, 2.0)?.mul(&wk)?.sum_all(), &x);
+}
+
+/// `√` has an infinite slope at zero, but the norm of a zero line and the
+/// spread of a constant one are minima: their (sub)gradient there is zero, and
+/// a neighbouring ordinary line is unaffected.
+#[test]
+fn grad_of_norm_and_std_is_zero_at_the_singular_point() {
+    let x = t(&[0.0, 0.0, 3.0, 4.0], [2, 2]);
+    for p in [2.0, 3.0, 0.5] {
+        let g = grad(&x, |x| x.norm(1, p));
+        assert_eq!(g[..2], [0.0, 0.0], "p = {p}");
+        assert!(g[2] > 0.0 && g[3] > 0.0, "p = {p}: {g:?}");
+    }
+    close(&grad(&x, |x| x.norm(1, 2.0)), &[0.0, 0.0, 0.6, 0.8], 1e-6);
+    let zeros = t(&[0.0; 4], [2, 2]);
+    assert_eq!(grad(&zeros, |x| x.norm_all(2.0)), vec![0.0; 4]);
+
+    let x = t(&[5.0, 5.0, 1.0, 3.0], [2, 2]);
+    let half = 0.5f32.sqrt();
+    close(&grad(&x, |x| x.std(1)), &[0.0, 0.0, -half, half], 1e-6);
+    let constant = t(&[5.0; 4], [2, 2]);
+    assert_eq!(grad(&constant, |x| x.std_all()), vec![0.0; 4]);
 }
 
 #[test]

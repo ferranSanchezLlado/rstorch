@@ -7,6 +7,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Added
 
+- Recurrent layers `nn::{Rnn, Lstm, Gru}` and their cells `RnnCell`, `LstmCell`
+  and `GruCell`, with stacked layers, both directions, dropout between layers,
+  an explicit initial state, and per-sequence lengths for padded batches.
+  Parameter names, shapes, gate order and initialization are PyTorch's, so its
+  `state_dict`s load unchanged.
 - `persist::WeightImporter` loads safetensors weights written by PyTorch or
   Hugging Face libraries, from one file or a sharded set, into any `Module`.
   Ordered rules rename, ignore, duplicate, transpose, split, or map tensors,
@@ -45,6 +50,18 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   infinite gradient with an `Error::NonFiniteGrad` that names the op.
 - `Grads::all_finite` reports whether a step diverged, with one device read per
   device and accumulation dtype the gradients span.
+- `CharTokenizer` and `BpeTokenizer` can be saved to and loaded from a versioned
+  JSON file, or rebuilt with `CharTokenizer::from_chars` and
+  `BpeTokenizer::from_merges`, so a trained text model can be restored without
+  its corpus.
+- `ByteLevelBpe` (in `text` and the prelude) loads GPT-2's `vocab.json` and
+  `merges.txt`, or a byte-level BPE `tokenizer.json`, and produces the same ids
+  as Hugging Face `tokenizers`. Files that would be numbered differently, or use
+  an unsupported component, are rejected with the reason. This adds one crate
+  without dependencies, `unicode-general-category`.
+- `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sort`, and
+  `topk` run on Metal, with the CPU's answers for NaN, signed zeros, rounding
+  ties, and equal keys.
 
 ### Changed
 
@@ -55,12 +72,74 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   gradient would read. Ops with no traced input build no backward state at all.
 - `Grads::norm` and `Grads::clip_norm` accept gradients spread over several
   devices, which used to be a device-mismatch error.
+- `BpeTokenizer::train` updates its pair counts per merge instead of recounting
+  the corpus: 1000 merges over 200 KB of prose take about 40 ms instead of
+  several seconds. `encode` no longer scans the text once per merge when the
+  vocabulary has more than 64 of them: on English text it is about 2x faster
+  with 65 merges and 5x with 256. Text that is one long run of a character is
+  the exception: with a vocabulary trained on such runs it is 2x to 16x slower,
+  at up to 40 ns per byte. Merges and ids are unchanged.
+- The minimum `serde_json` is 1.0.157. Tokenizer files are parsed into
+  `serde_json::Value`, which a crafted file could use to overflow the stack in
+  earlier releases (RUSTSEC-2026-0650).
+- Metal accumulates `index_select` and `gather` gradients with one atomic add
+  per source element instead of scanning every index per output, for every
+  dtype and layout. When an index repeats, the last bits of a float sum can now
+  differ between runs on Metal, as they already could on CUDA.
+- Metal matmul uses `simdgroup` matrices on Apple silicon, about 3x faster than
+  before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product. With the
+  other changes here, a small transformer's training step is 8-11x faster on an
+  M4 Pro. Other GPUs keep the previous 16x16 tiled kernel.
+- Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 
 ### Fixed
 
+- Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
+  `mul_scalar`, `div_scalar`) returns `Error::InvalidArg` for a NaN, infinite,
+  or out-of-range scalar, and `masked_fill` does for NaN; the operator forms
+  panic with the same message, as they do for any invalid operand. NaN used to
+  act as `0`, and an infinity as the nearest limit. Finite fractions are still
+  truncated toward zero, as before.
+- `clamp` on an `I64` tensor rounds fractional bounds inwards, so the result
+  stays in the interval: `clamp(2.5, 5.0)` could return `2`.
 - A model load that allows missing paths no longer rewrites the leaves the
   checkpoint omits, and a rolled-back load restores buffers with their autograd
   history. Both used to detach traced buffers.
+- `LayerNorm` on Metal and WGPU, and `softmax` on WGPU, could return rows with
+  wrong values. Two reductions share workgroup memory without a barrier between
+  them, so the second could overwrite the first's result before every thread
+  had read it. The race depends on timing: on Metal it hit 9 rows in 23,520
+  forwards of 1.0.0, and none with the barrier in place. **CUDA `softmax` and
+  `LayerNorm` have the same race and are still affected**; that fix needs the
+  precompiled PTX regenerated on a machine with the CUDA toolkit.
+- `softplus` and `elu` keep their precision for small results:
+  `softplus(-20)` is `2.06e-9` and `elu(-1e-9)` is `-1e-9`, both formerly `0`.
+- `Tensor::rand` stays below `1.0` in `F16`, `BF16` and `F32`. A draw that
+  rounded up to `1.0` is now the largest value below it; every other seeded
+  value is unchanged.
+- `cumsum` is a real scan: linear on the CPU and `n log n` elsewhere, instead of
+  a product with an `n`-by-`n` matrix. An infinity no longer turns the totals
+  before it into NaN, each `F16`/`BF16` total is rounded once, and `I64` is
+  supported wherever its addition is.
+- `norm`, `var`, `std`, `mse_loss`, `RMSNorm`, `BatchNorm2d` and multi-axis
+  `LayerNorm` square `F16`/`BF16` values in `F32` and narrow the result once.
+  Inputs above 255 used to overflow to infinity or normalize to zeros. The
+  dtypes of parameters, buffers and outputs are unchanged.
+- The gradients of `norm` at a line of zeros, `std` at a constant line, and
+  `pow(0.0)` at zero are zero instead of NaN. One all-zero row no longer turns
+  the weights into NaN behind a finite loss.
+- `to_dtype` converts between every pair of dtypes on the CPU, `F64` included,
+  so `F64` classification losses can be differentiated and modules converted
+  to `F64`. Accelerators have no `F64` and still return `Error::Unsupported`.
+- `sum`, `mean` and everything built on them no longer lose precision over long
+  `F32` axes on the CPU. The running total is `f64` now, across every axis for
+  the whole-tensor forms; in `f32` the sum of 20 million ones stopped at
+  16 777 216.
+- `Grads::norm` and `clip_norm` handle every finite gradient. Squares that
+  overflow or underflow `f32` used to give an infinite or zero norm, and a clip
+  factor below the range of `f32` cleared the gradients.
+- `tril` and `triu` no longer overflow on diagonals far outside the matrix;
+  `tril(isize::MAX)` keeps every element.
 - `DecoderTransformer::load_checkpoint` checks the stored configuration against
   the tensors in the file before it builds the model. A corrupt or hostile
   configuration is now an `Error::Persistence`; it used to panic or abort the
@@ -90,6 +169,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   count is now exact under concurrent reallocation.
 - Dropping a deferred (`lazy`) chain releases the layout of every node. It used
   to leak 16 bytes per rank-1 node.
+- `index_select` along axis 0 and `gather` along the last axis of a dense
+  `Bool` tensor failed on Metal with a missing-shader error.
+- `gather` along the last axis with an index smaller than the source on another
+  axis read the wrong rows on Metal, and its gradient was added to the wrong
+  elements. Neither reported an error.
+- `index_select` from an empty axis 0 on Metal is an `Error::IndexOutOfBounds`.
+  It used to panic and leave the device unusable for the rest of the process.
 
 ## [1.0.0] - 2026-09-07
 

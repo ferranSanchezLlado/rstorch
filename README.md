@@ -53,7 +53,8 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 - Dtypes are explicit. Missing backend kernels return an error instead of
   silently promoting or copying through the host.
 - A layer that needs extra per-call data can implement `Forward<Input>` with a
-  small input struct. `MultiHeadAttention` uses this for its optional mask.
+  small input struct. `MultiHeadAttention` uses this for its optional mask, and
+  the recurrent layers for their initial state.
 
 ## What is included
 
@@ -61,16 +62,17 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 |---|---|
 | Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
 | Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
-| `nn` | Linear, convolution/pooling, activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
+| `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
-| `text` | `CharTokenizer` and `BpeTokenizer` |
+| `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |
 | `models` | `DecoderTransformer` and its generation cache |
 | `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
 
 Model checkpoints contain model state. The transformer convenience checkpoint
 contains its config and model tensors, not optimizer, RNG, cache, tokenizer, or
 application state. Model and optimizer loads can be restored independently.
+Save the tokenizer next to it with `CharTokenizer::save` or `BpeTokenizer::save`.
 Checkpoint files have no checksum or authentication; add an integrity check
 when loading files from an untrusted or transported source.
 
@@ -92,6 +94,7 @@ WeightImporter::new("model.safetensors.index.json")
 cargo run --example tensors
 cargo run --example mlp
 cargo run --example custom_optimizer
+cargo run --release --example lstm
 cargo run --example import_weights
 cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
@@ -134,6 +137,13 @@ compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, and lossless I64/Bool storage. Individual operations can support
 fewer dtype combinations and return `Error::Unsupported` for the rest.
+
+Metal accumulates the gradients of repeated indices with unordered atomic adds,
+and so does CUDA for dense F32 tables, so an embedding gradient can differ in
+its last bits from one run to the next. CPU results do not.
+
+Metal arithmetic and comparisons treat F32 subnormals (below about `1.2e-38`)
+as zero. Sorting does not, and orders them as the CPU does.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU

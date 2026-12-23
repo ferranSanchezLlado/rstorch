@@ -68,6 +68,7 @@ mod mode;
 mod norm;
 mod param;
 mod pool;
+mod recurrent;
 mod sequential;
 mod util;
 pub(crate) mod visit;
@@ -97,6 +98,9 @@ pub(crate) use norm::{
     layer_norm_forward, rms_norm_forward,
 };
 pub use param::Param;
+pub use recurrent::{
+    Gru, GruCell, Lstm, LstmCell, LstmState, RecurrentConfig, RecurrentInput, Rnn, RnnCell,
+};
 pub use sequential::Sequential;
 // Model-level utilities, discoverable as methods via `ModuleExt`.
 pub(crate) use util::load_partial_state_dict;
