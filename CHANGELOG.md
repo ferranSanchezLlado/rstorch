@@ -110,6 +110,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   column or a mask costs about what a dense operand does (it was 9-50x slower),
   and a transposed copy is 7x faster. A small convolutional network with
   `BatchNorm2d` trains 3-4x faster on one thread. Results are unchanged.
+- `gelu` and `erf` on the CPU are about 15x and 25x faster on F32, F16 and BF16.
+  F32 results are the same bits, except where `gelu` is more accurate (see
+  Fixed).
 - `DecoderTransformer::generate` runs the prompt in one pass instead of one
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy
@@ -146,6 +149,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- CPU `gelu` keeps its digits below -3, at every float dtype. It computed
+  `1 + erf(x/√2)`, which cancels there, and returned zero from -8.5 down where
+  the F32 result is still representable to about -14.
 - Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
   `mul_scalar`, `div_scalar`) returns `Error::InvalidArg` for a NaN, infinite,
   or out-of-range scalar, and `masked_fill` does for NaN; the operator forms

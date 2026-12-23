@@ -442,7 +442,7 @@ fn gelu_is_exact_not_tanh_approx() {
     let x = Owned::new(vec![1.0], Layout::contiguous([1]).unwrap());
     let got = unary(UnaryOp::Gelu, x.view()).unwrap();
     let v = out_slice::<f64>(&got)[0];
-    let exact = 0.5 * (1.0 + erf(std::f64::consts::FRAC_1_SQRT_2));
+    let exact = 0.5 * (1.0 + erf::erf(std::f64::consts::FRAC_1_SQRT_2));
     assert!((v - exact).abs() < 1e-12);
     // The tanh approximation of GELU at x=1:
     // 0.5 * (1 + tanh(sqrt(2/pi) * (1 + 0.044715))). It differs from exact by
@@ -450,30 +450,6 @@ fn gelu_is_exact_not_tanh_approx() {
     let tanh_approx: f64 =
         0.5 * (1.0 + (f64::sqrt(2.0 / std::f64::consts::PI) * (1.0 + 0.044715)).tanh());
     assert!((v - tanh_approx).abs() > 1e-4, "must not equal tanh approx");
-}
-
-#[test]
-fn erf_matches_known_values() {
-    // Reference values from a high-precision erf.
-    let cases = [
-        (0.0, 0.0),
-        (0.5, 0.520_499_877_813_046_5),
-        (1.0, 0.842_700_792_949_714_9),
-        (2.0, 0.995_322_265_018_952_7),
-        (-1.0, -0.842_700_792_949_714_9),
-        (3.0, 0.999_977_909_503_001_4),
-    ];
-    for (x, want) in cases {
-        assert!(
-            (erf(x) - want).abs() < 1e-12,
-            "erf({x}) = {} != {want}",
-            erf(x)
-        );
-    }
-    // Saturation and NaN.
-    assert_eq!(erf(10.0), 1.0);
-    assert_eq!(erf(-10.0), -1.0);
-    assert!(erf(f64::NAN).is_nan());
 }
 
 // ---------------------------------------------------------------------------

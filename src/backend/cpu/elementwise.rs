@@ -8,6 +8,7 @@
 //! Runtime dtype and operation dispatch happens once per call, outside the
 //! element loop. The `rayon` feature changes only how output slots are split.
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_all};
+use crate::backend::cpu::erf;
 use crate::backend::cpu::runs::Runs;
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View};
 use crate::dtype::DType;
@@ -648,14 +649,14 @@ pub(crate) fn unary(op: UnaryOp, x: View<'_>) -> Result<Storage> {
         match x.dtype() {
             // The `f64` round trip is the contract, not an accident: every
             // float dtype gets the same `unary_f64` definition, and the same
-            // rounding, so f16/bf16/f32/f64 agree. Unchanged here.
-            DType::F32 => unary_map::<f32, _>(name, x, |a| unary_f64(OP, a as f64) as f32),
+            // rounding, so f16/bf16/f32/f64 agree.
+            DType::F32 => unary_map::<f32, _>(name, x, |a| unary_narrow(OP, a as f64) as f32),
             DType::F64 => unary_map::<f64, _>(name, x, |a| unary_f64(OP, a)),
             DType::F16 => unary_map::<half::f16, _>(name, x, |a| {
-                half::f16::from_f64(unary_f64(OP, a.to_f64()))
+                half::f16::from_f64(unary_narrow(OP, a.to_f64()))
             }),
             DType::BF16 => unary_map::<half::bf16, _>(name, x, |a| {
-                half::bf16::from_f64(unary_f64(OP, a.to_f64()))
+                half::bf16::from_f64(unary_narrow(OP, a.to_f64()))
             }),
             DType::I64 => match OP {
                 // Only the sign-preserving integer unaries are defined; the
@@ -718,7 +719,7 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
                 x.max(0.0)
             }
         }
-        UnaryOp::Gelu => 0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2)),
+        UnaryOp::Gelu => erf::gelu(x),
         UnaryOp::Exp => x.exp(),
         UnaryOp::Ln => x.ln(),
         UnaryOp::Sqrt => x.sqrt(),
@@ -753,9 +754,21 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
         // Ties to even (`PyTorch`'s `round`), not Rust's away-from-zero
         // `f64::round`.
         UnaryOp::Round => x.round_ties_even(),
-        UnaryOp::Erf => erf(x),
+        UnaryOp::Erf => erf::erf(x),
         UnaryOp::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
         UnaryOp::Expm1 => x.exp_m1(),
+    }
+}
+
+/// [`unary_f64`] for a result that is about to be rounded to `f32` or narrower.
+/// Rounded, the two are equal; this one takes the shortcuts an `f64` result
+/// could not.
+#[inline(always)]
+fn unary_narrow(op: UnaryOp, x: f64) -> f64 {
+    match op {
+        UnaryOp::Gelu => erf::gelu_narrow(x),
+        UnaryOp::Erf => erf::erf_narrow(x),
+        _ => unary_f64(op, x),
     }
 }
 
@@ -763,7 +776,7 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
 /// intentionally widens through f64 before narrowing to f32.
 #[inline(always)]
 pub(crate) fn fused_unary_f32(op: UnaryOp, value: f32) -> f32 {
-    unary_f64(op, value as f64) as f32
+    unary_narrow(op, value as f64) as f32
 }
 
 /// F64 unary primitive shared by the lazy executor.
@@ -908,85 +921,6 @@ where
         _ => map2_strided(x_data, mask_data, [x.layout(), mask.layout()], fill),
     };
     Ok(E::storage(out))
-}
-
-// ---------------------------------------------------------------------------
-// erf (for exact GELU)
-// ---------------------------------------------------------------------------
-
-/// Error function `erf(x)`, evaluated in `f64` for the exact-GELU kernel.
-///
-/// `erf` is odd, so the sign is handled up front and the body works on
-/// `|x|`. Two convergent, self-contained methods (no external dependency,
-/// no magic-constant tables to transcribe) cover the whole range to full f64
-/// accuracy:
-/// - `|x| < 2`: the Maclaurin series
-///   `erf(x) = 2/√π · Σ (−1)ⁿ x^(2n+1) / (n!(2n+1))`, summed until the term
-///   is below the running total's ulp.
-/// - `2 ≤ |x| < 6`: `erf(x) = 1 − erfc(x)`, with `erfc` from the Lentz
-///   evaluation of its standard continued fraction.
-/// - `|x| ≥ 6`: `erf` has saturated to `±1` to well within f64.
-fn erf(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    let sign = x.is_sign_negative();
-    let ax = x.abs();
-    let magnitude = if ax < 2.0 {
-        erf_series(ax)
-    } else if ax >= 6.0 {
-        1.0
-    } else {
-        1.0 - erfc_cont_frac(ax)
-    };
-    if sign { -magnitude } else { magnitude }
-}
-
-/// `erf(x)` for `x ≥ 0` via its Maclaurin series (converges quickly for the
-/// small arguments GELU sees).
-fn erf_series(x: f64) -> f64 {
-    // `term` is (-1)^n x^(2n+1) / n!; the summand is `term / (2n+1)`.
-    let mut total = 0.0f64;
-    let mut term = x;
-    for n in 0..200usize {
-        let add = term / (2.0 * n as f64 + 1.0);
-        total += add;
-        if n > 2 && add.abs() < total.abs() * f64::EPSILON {
-            break;
-        }
-        term *= -x * x / (n as f64 + 1.0);
-    }
-    std::f64::consts::FRAC_2_SQRT_PI * total
-}
-
-/// `erfc(x)` for `x > 0` via the Lentz evaluation of the continued fraction
-/// `erfc(x) = exp(−x²)/√π · 1/(x + ½/(x + 1/(x + 3⁄2/(x + …))))`.
-fn erfc_cont_frac(x: f64) -> f64 {
-    const TINY: f64 = 1e-300;
-    let mut b = x;
-    let mut c = 1e300;
-    let mut d = if b == 0.0 { 1e300 } else { 1.0 / b };
-    let mut h = d;
-    for i in 1..300usize {
-        let a = i as f64 / 2.0;
-        b = x;
-        d = b + a * d;
-        if d == 0.0 {
-            d = TINY;
-        }
-        c = b + a / c;
-        if c == 0.0 {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < f64::EPSILON {
-            break;
-        }
-    }
-    // 1/√π = ½ · (2/√π); the stable constant is FRAC_2_SQRT_PI.
-    (-x * x).exp() * (0.5 * std::f64::consts::FRAC_2_SQRT_PI) * h
 }
 
 #[cfg(test)]
