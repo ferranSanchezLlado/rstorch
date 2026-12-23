@@ -29,7 +29,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::{
     ARG_REDUCE_OPS, BINARY_OPS, CMP_OPS, Call, Case, Operand, REDUCE_OPS, UNARY_OPS, Verdict,
-    coverage, evaluate, evaluate_with, float_host, judge, known_bug,
+    coverage, evaluate, evaluate_with, float_host, judge,
 };
 use crate::backend::conv_geometry::Conv2dGeometry;
 use crate::backend::{Conv2dParams, ConvOp, FusedOp, ReduceOp, View, dispatch};
@@ -232,12 +232,11 @@ pub(crate) fn run(
         .collect()
 }
 
-/// How `candidate` differs from the CPU's answer, unless that is known already.
+/// How `candidate` differs from the CPU's answer.
 fn divergence(device: Device, case: &Case, candidate: Result<Vec<CpuStorage>>) -> Option<String> {
     match judge(device, case, candidate) {
         Verdict::Matched | Verdict::ExpectedUnsupported => None,
         Verdict::Skipped => Some("unexpectedly unsupported".to_owned()),
-        _ if known_bug(device, case).is_some() => None,
         Verdict::RejectionMismatch(why) | Verdict::Failed(why) => Some(why),
     }
 }

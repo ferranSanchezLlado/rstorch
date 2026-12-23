@@ -69,9 +69,9 @@
 //! - F32 subnormals. The GPUs treat them as zero in arithmetic, comparisons and
 //!   arg-reductions, and the CPU does not. That difference is documented in the
 //!   README and pinned through [`treats_subnormals_as_zero`].
-//!
-//! A bug that cannot be fixed at once gets an entry in `known_bug` and the
-//! smallest row that shows it in `push_known_bugs`.
+//! - Sums that leave the range of F32. The CPU adds in F64, and the accelerators
+//!   add partial sums in F32, which can overflow on their own. This too is in the
+//!   README and pinned by each backend.
 
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
@@ -298,10 +298,6 @@ pub(crate) enum Outcome {
     },
     /// Both backends are deliberately expected to decline the row.
     Declined,
-    /// Must return values, but a backend named in [`known_bug`] returns wrong
-    /// ones. There the row has to *fail*, so a fix cannot leave its excuse
-    /// behind; everywhere else it is an ordinary row.
-    KnownBug,
 }
 
 /// One row of the conformance table.
@@ -401,8 +397,6 @@ pub(crate) struct Report {
     pub(crate) expected_unsupported: Vec<String>,
     /// Cases where one backend rejected differently from the other.
     pub(crate) rejection_mismatches: Vec<String>,
-    /// Cases that diverged as [`known_bug`] says they do.
-    pub(crate) known_bugs: Vec<String>,
     /// Cases that diverged or errored, one rendered message each.
     pub(crate) failures: Vec<String>,
 }
@@ -411,9 +405,6 @@ impl Report {
     /// Turn the report into a single [`Result`], failing loudly with every
     /// divergence listed. `device` names the backend under test.
     pub(crate) fn into_result(self, device: Device) -> Result<()> {
-        for bug in &self.known_bugs {
-            eprintln!("known bug on {device}: {bug}");
-        }
         if self.failures.is_empty() && self.rejection_mismatches.is_empty() {
             return Ok(());
         }
@@ -427,7 +418,6 @@ impl Report {
                 self.matched.len()
                     + self.skipped.len()
                     + self.expected_unsupported.len()
-                    + self.known_bugs.len()
                     + failures.len(),
                 failures.join("\n  ")
             ),
@@ -473,28 +463,18 @@ pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
         skipped: Vec::new(),
         expected_unsupported: Vec::new(),
         rejection_mismatches: Vec::new(),
-        known_bugs: Vec::new(),
         failures: Vec::new(),
     };
     for case in suite() {
         let name = &case.name;
-        let known = known_bug(device, &case);
         match judge(device, &case, evaluate(candidate, &case)) {
-            Verdict::Matched if known.is_some() && case.outcome == Outcome::KnownBug => {
-                report.failures.push(format!(
-                    "{name}: matches the cpu again, so its entry in `known_bug` must go"
-                ));
-            }
             Verdict::Matched => report.matched.push(case.name),
             Verdict::Skipped => report.skipped.push(case.name),
             Verdict::ExpectedUnsupported => report.expected_unsupported.push(case.name),
             Verdict::RejectionMismatch(why) => {
                 report.rejection_mismatches.push(format!("{name}: {why}"));
             }
-            Verdict::Failed(why) => match known {
-                Some(bug) => report.known_bugs.push(format!("{name}: {why} ({bug})")),
-                None => report.failures.push(format!("{name}: {why}")),
-            },
+            Verdict::Failed(why) => report.failures.push(format!("{name}: {why}")),
         }
     }
     report
@@ -536,7 +516,7 @@ fn judge(device: Device, case: &Case, candidate_result: Result<Vec<CpuStorage>>)
                 ))
             };
         }
-        Outcome::Value | Outcome::KnownBug => (reference_result, candidate_result),
+        Outcome::Value => (reference_result, candidate_result),
     };
     match (want, got) {
         (Err(Error::Unsupported { .. }), _) | (_, Err(Error::Unsupported { .. })) => {
@@ -748,28 +728,6 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
         (_, Some(dtype)) => float_supported(dtype),
         (_, None) => false,
     }
-}
-
-/// The kernel bugs nobody has fixed yet, by the narrowest description of the
-/// cases they get wrong. Such a case may diverge, here and in the generated
-/// suite; [`push_known_bugs`] has a row for each that must.
-///
-/// **Delete an entry when its kernel is fixed** (its row then insists). The row
-/// itself stays, as an ordinary regression test.
-#[allow(unused_variables)] // A build may have neither backend.
-fn known_bug(device: Device, case: &Case) -> Option<&'static str> {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    if matches!(device, Device::Metal(_)) {
-        return match (&case.call, case.operands.as_slice()) {
-            (Call::Fused(FusedOp::LayerNorm, _), [_, _, inv_std, _]) => {
-                let dense = Layout::contiguous(inv_std.layout.shape().clone()).ok()?;
-                (inv_std.layout.strides() != dense.strides())
-                    .then_some("the backward row kernels ignore the strides of `inv_std`")
-            }
-            _ => None,
-        };
-    }
-    None
 }
 
 /// Where `device` takes the F32 subnormal `1e-40` for zero: when it compares it
@@ -1090,7 +1048,6 @@ pub(crate) fn suite() -> Vec<Case> {
     push_fused(&mut cases);
     push_edges(&mut cases);
     push_rejection_cases(&mut cases);
-    push_known_bugs(&mut cases);
     cases
 }
 
@@ -1184,6 +1141,20 @@ fn push_fused(cases: &mut Vec<Case>) {
                 floats(dtype, &[2, 4], &G),
                 floats(acc, &[2, 4], &XHAT),
                 floats(acc, &[2, 1], &INV_STD),
+                floats(dtype, &[4], &W),
+            ],
+        ));
+
+        // One statistic for both rows, through a stride of zero.
+        let broadcast = Layout::from_parts(Shape::from([2, 1]), Box::from([0usize, 1]), 0)
+            .expect("conformance table: broadcast statistics layout");
+        cases.push(Case::new(
+            format!("fused.LayerNormBackward.{dtype}.broadcast_inv_std"),
+            Call::Fused(FusedOp::LayerNorm, vec![]),
+            vec![
+                floats(dtype, &[2, 4], &G),
+                floats(acc, &[2, 4], &XHAT),
+                floats_strided(acc, &INV_STD, broadcast),
                 floats(dtype, &[4], &W),
             ],
         ));
@@ -2405,26 +2376,6 @@ fn push_rejection_cases(cases: &mut Vec<Case>) {
         ],
         "InvalidArg",
     ));
-}
-
-/// The smallest case for each entry of [`known_bug`].
-fn push_known_bugs(cases: &mut Vec<Case>) {
-    let mut push = |name: &str, call, operands| {
-        let name = name.to_owned();
-        cases.push(Case::with_outcome(name, call, operands, Outcome::KnownBug));
-    };
-    let one_std = Layout::from_parts(Shape::from([2, 1]), Box::from([0usize, 1]), 0)
-        .expect("conformance table: broadcast statistics layout");
-    push(
-        "fused.LayerNormBackward.f32.broadcast_inv_std",
-        Call::Fused(FusedOp::LayerNorm, vec![]),
-        vec![
-            f32s(&[2, 1], &[1.0, 1.0]),
-            f32s(&[2, 1], &[1.0, 1.0]),
-            floats_strided(DType::F32, &[2.0, 0.5], one_std),
-            f32s(&[1], &[1.0]),
-        ],
-    );
 }
 
 /// The dimensions kernels actually break in: values (NaN, infinities, signed
