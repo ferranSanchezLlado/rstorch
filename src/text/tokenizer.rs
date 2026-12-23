@@ -40,9 +40,13 @@ const MAX_MERGED_BYTES: usize = 256 << 20;
 /// Largest tokenizer file read or written. Published `tokenizer.json` files with
 /// 250,000 tokens and more stay below 40 MB.
 const MAX_FILE_BYTES: usize = 128 << 20;
-/// Most entries, over all its collections, a tokenizer file may have. The same
-/// published files have under 2 million.
+/// Most entries, over all its collections, a tokenizer file may have, with a
+/// JSON object counting as [`OBJECT_COST`]. The same published files have about
+/// 2 million.
 const MAX_FILE_ENTRIES: usize = 8_000_000;
+/// Entries a JSON object counts as: parsed, even one with a single field takes
+/// over 500 bytes.
+const OBJECT_COST: usize = 16;
 
 /// Identifies this crate's tokenizer files.
 const FILE_FORMAT: &str = "rstorch-tokenizer";
@@ -629,7 +633,7 @@ fn save_vocabulary(path: &Path, kind: &str, vocab_size: usize, vocab: Value) -> 
         "vocab": vocab,
     });
     let bytes = file.to_string().into_bytes();
-    check_size(path, &bytes, b',', MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
+    check_size(path, &bytes, json_cost, MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
     write_atomic(path, &bytes)
 }
 
@@ -671,24 +675,34 @@ fn load_vocabulary<V: DeserializeOwned, T>(
     Ok(tokenizer)
 }
 
-/// Reads a tokenizer file whose entries are separated by `separator`, within
-/// the limits on both.
-pub(super) fn read_file(path: &Path, separator: u8) -> Result<Vec<u8>> {
+/// Reads a tokenizer file within the limits on its size and entries. `cost` is
+/// the number of entries each byte of the file stands for.
+pub(super) fn read_file(path: &Path, cost: fn(u8) -> usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let file = std::fs::File::open(path)?;
     // One byte more than allowed tells a full file from an oversized one.
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    check_size(path, &bytes, separator, MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
+    check_size(path, &bytes, cost, MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
     Ok(bytes)
 }
 
-/// Rejects oversized files. Every collection parsed from one holds at most one
-/// entry more than there are separators, so this bounds them all beforehand.
+/// Every array element and object field follows a comma or the opening bracket
+/// of its collection, so summing this over a file bounds what parsing it
+/// allocates, however it is nested. Brackets inside strings only add to it.
+fn json_cost(byte: u8) -> usize {
+    match byte {
+        b',' | b'[' => 1,
+        b'{' => OBJECT_COST,
+        _ => 0,
+    }
+}
+
+/// Rejects oversized files before they are parsed.
 fn check_size(
     path: &Path,
     bytes: &[u8],
-    separator: u8,
+    cost: fn(u8) -> usize,
     max_bytes: usize,
     max_entries: usize,
 ) -> Result<()> {
@@ -701,7 +715,7 @@ fn check_size(
     if bytes.len() > max_bytes {
         return too_large(max_bytes, "bytes");
     }
-    if bytes.iter().filter(|&&byte| byte == separator).count() >= max_entries {
+    if bytes.iter().map(|&byte| cost(byte)).sum::<usize>() > max_entries {
         return too_large(max_entries, "entries");
     }
     Ok(())
@@ -709,7 +723,7 @@ fn check_size(
 
 /// Parses the JSON object in `path`.
 pub(super) fn read_json(path: &Path) -> Result<Value> {
-    let value: Value = serde_json::from_slice(&read_file(path, b',')?)
+    let value: Value = serde_json::from_slice(&read_file(path, json_cost)?)
         .map_err(|err| Error::tokenizer_with(format!("{}: not valid JSON", path.display()), err))?;
     if !value.is_object() {
         return Err(Error::tokenizer(format!(
@@ -848,21 +862,23 @@ mod tests {
     }
 
     #[test]
-    fn file_limits_are_named() {
-        let check = |max_bytes, max_entries| {
-            check_size(
-                Path::new("t.json"),
-                b"[1,2,3]",
-                b',',
-                max_bytes,
-                max_entries,
-            )
+    fn file_limits_count_every_entry_and_are_named() {
+        let check = |json: &str, max_bytes, max_entries| {
+            let path = Path::new("t.json");
+            check_size(path, json.as_bytes(), json_cost, max_bytes, max_entries)
         };
-        check(7, 3).unwrap();
-        let error = check(6, 3).unwrap_err().to_string();
+        check("[1,2,3]", 7, 3).unwrap();
+        let error = check("[1,2,3]", 6, 3).unwrap_err().to_string();
         assert!(error.contains("t.json: tokenizer files are limited to 6 bytes"));
-        let error = check(7, 2).unwrap_err().to_string();
+        let error = check("[1,2,3]", 7, 2).unwrap_err().to_string();
         assert!(error.contains("limited to 2 entries"));
+
+        // Nested single-element collections have no commas.
+        check("[[[[1]]]]", 99, 4).unwrap();
+        check("[[[[1]]]]", 99, 3).unwrap_err();
+        let nested = r#"{"":{"":{"":1}}}"#;
+        check(nested, 99, 3 * OBJECT_COST).unwrap();
+        check(nested, 99, 3 * OBJECT_COST - 1).unwrap_err();
     }
 
     #[test]

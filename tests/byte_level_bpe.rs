@@ -232,6 +232,10 @@ fn what_would_change_the_ids_is_rejected_by_name() {
     tokens.push(tokens[0].clone());
     let error = load("repeated", &repeated).unwrap_err();
     assert!(error.to_string().contains("listed twice"), "{error}");
+    let mut oversized = valid.clone();
+    oversized["added_tokens"][1]["content"] = json!("a".repeat((1 << 20) + 1));
+    let error = load("oversized", &oversized).unwrap_err();
+    assert!(error.to_string().contains("limited to 1048576 bytes"));
     let mut incomplete = valid.clone();
     incomplete["model"]["vocab"]
         .as_object_mut()

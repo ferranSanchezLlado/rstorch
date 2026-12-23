@@ -18,6 +18,10 @@ use crate::{Error, Result};
 /// its beginning and its end of sequence.
 const END_OF_TEXT: &str = "<|endoftext|>";
 
+/// Most bytes all added tokens may have together. Finding them in the text takes
+/// a node per byte; published tokenizers stay far below this.
+const MAX_ADDED_BYTES: usize = 1 << 20;
+
 /// A pretrained byte-level BPE tokenizer: GPT-2 and tokenizers built like it.
 ///
 /// Text is split into words with GPT-2's pattern, and each word's UTF-8 bytes
@@ -100,9 +104,10 @@ impl ByteLevelBpe {
     pub fn load_gpt2(vocab: impl AsRef<Path>, merges: impl AsRef<Path>) -> Result<Self> {
         let vocab = parse_vocab(read_json(vocab.as_ref())?)?;
         let path = merges.as_ref();
-        let merges = String::from_utf8(read_file(path, b'\n')?).map_err(|err| {
-            Error::tokenizer_with(format!("{}: not valid UTF-8", path.display()), err)
-        })?;
+        let merges = String::from_utf8(read_file(path, |byte| usize::from(byte == b'\n'))?)
+            .map_err(|err| {
+                Error::tokenizer_with(format!("{}: not valid UTF-8", path.display()), err)
+            })?;
         let merges = merges
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with("#version"))
@@ -127,9 +132,9 @@ impl ByteLevelBpe {
     /// Returns [`Error::Io`] if the file cannot be read, and
     /// [`Error::Tokenizer`] for the reasons listed at
     /// [`load_gpt2`](Self::load_gpt2), if an added token's declared id is not
-    /// the one Hugging Face gives it, or if the file uses a component outside
-    /// that subset. Such a component would change the ids, so the error names it
-    /// instead of ignoring it.
+    /// the one Hugging Face gives it, if the added tokens exceed 1 MiB together,
+    /// or if the file uses a component outside that subset. Such a component
+    /// would change the ids, so the error names it instead of ignoring it.
     pub fn load_tokenizer_json(path: impl AsRef<Path>) -> Result<Self> {
         let mut file = read_json(path.as_ref())?;
         check_keys(
@@ -261,6 +266,12 @@ impl ByteLevelBpe {
             }
         }
 
+        let added_bytes: usize = added.iter().map(|token| token.content.len()).sum();
+        if added_bytes > MAX_ADDED_BYTES {
+            return Err(Error::tokenizer(format!(
+                "added tokens are limited to {MAX_ADDED_BYTES} bytes in total, got {added_bytes}"
+            )));
+        }
         let mut seen = HashSet::new();
         for AddedToken { content, id, .. } in &added {
             if content.is_empty() {
