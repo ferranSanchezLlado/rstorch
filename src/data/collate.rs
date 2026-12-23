@@ -18,6 +18,9 @@ use crate::tensor::Tensor;
 /// that [`Tensor::cross_entropy_ignore_index`] is told to ignore, and padding
 /// does not count towards the loss either.
 ///
+/// For integer sequences a fractional `pad_value` is narrowed the way
+/// [`Tensor::full`] does it.
+///
 /// Padding is made of ordinary tensor operations on the sequences' own device,
 /// so gradients flow back to traced sequences.
 ///
@@ -36,7 +39,7 @@ use crate::tensor::Tensor;
 /// let long = Tensor::from_vec(vec![5i64, 6, 7], [3], &dev)?;
 /// let short = Tensor::from_vec(vec![8i64], [1], &dev)?;
 ///
-/// let (tokens, padding) = pad_sequences(&[long, short], 0.0)?;
+/// let (tokens, padding) = pad_sequences(&[&long, &short], 0.0)?;
 /// assert_eq!(tokens.dims(), &[2, 3]);
 /// assert_eq!(tokens.to_vec::<i64>()?, [5, 6, 7, 8, 0, 0]);
 /// assert_eq!(
@@ -51,9 +54,9 @@ use crate::tensor::Tensor;
 /// assert_eq!(both.dims(), &[2, 1, 3, 3]);
 /// # Ok::<(), rstorch::Error>(())
 /// ```
-pub fn pad_sequences(sequences: &[Tensor], pad_value: f64) -> Result<(Tensor, Tensor)> {
+pub fn pad_sequences(sequences: &[&Tensor], pad_value: f64) -> Result<(Tensor, Tensor)> {
     const OP: &str = "pad_sequences";
-    let Some(first) = sequences.first() else {
+    let Some(&first) = sequences.first() else {
         return Err(Error::InvalidArg {
             op: OP,
             msg: "there are no sequences to stack".to_string(),
@@ -85,7 +88,7 @@ pub fn pad_sequences(sequences: &[Tensor], pad_value: f64) -> Result<(Tensor, Te
             let mut dims = sequence.dims().to_vec();
             dims[0] = longest - dims[0];
             if dims[0] == 0 {
-                return Ok(sequence.clone());
+                return Ok((*sequence).clone());
             }
             let padding = Tensor::full(dims, pad_value, first.dtype(), &first.device())?;
             Tensor::cat(&[sequence, &padding], 0)
@@ -122,7 +125,7 @@ mod tests {
     fn padding_is_invisible_to_masked_attention() {
         let attention = MultiHeadAttention::new(4, 2, &CPU, &mut Rng::seed(3)).unwrap();
         let sequences = [sequence(2, 0.3), sequence(5, -0.8), sequence(1, 0.1)];
-        let (batch, mask) = pad_sequences(&sequences, 9.0).unwrap();
+        let (batch, mask) = pad_sequences(&sequences.each_ref(), 9.0).unwrap();
         assert_eq!(batch.dims(), &[3, 5, 4]);
         let mask = mask.reshape([3, 1, 1, 5]).unwrap();
         let out = attention.attend(&batch, Some(&mask), Mode::EVAL).unwrap();
@@ -149,7 +152,7 @@ mod tests {
     fn padded_targets_are_ignored_by_the_loss() {
         let targets = [vec![1i64, 0, 2], vec![2]]
             .map(|t| Tensor::from_vec(t.clone(), [t.len()], &CPU).unwrap());
-        let (padded, _) = pad_sequences(&targets, -100.0).unwrap();
+        let (padded, _) = pad_sequences(&targets.each_ref(), -100.0).unwrap();
         assert_eq!(padded.dtype(), DType::I64);
         let logits: Vec<f32> = (0..18).map(|i| (i * 5 % 7) as f32).collect();
         let logits = Tensor::from_vec(logits, [6, 3], &CPU).unwrap();
@@ -167,7 +170,7 @@ mod tests {
     fn gradients_reach_the_sequences_and_an_empty_one_is_all_padding() {
         let traced = sequence(2, 1.0).traced().unwrap();
         let (batch, mask) =
-            pad_sequences(&[traced.clone(), sequence(0, 0.0)], f64::NEG_INFINITY).unwrap();
+            pad_sequences(&[&traced, &sequence(0, 0.0)], f64::NEG_INFINITY).unwrap();
         assert_eq!(mask.to_vec::<bool>().unwrap(), [false, false, true, true]);
         let real = batch.narrow(0, 0, 1).unwrap().sum_all().unwrap();
         let grads = real.backward().unwrap();
@@ -180,7 +183,7 @@ mod tests {
     #[test]
     fn sequences_that_cannot_share_a_batch_are_rejected() {
         let ok = sequence(2, 0.0);
-        let error = |other: Tensor| pad_sequences(&[ok.clone(), other], 0.0).unwrap_err();
+        let error = |other: Tensor| pad_sequences(&[&ok, &other], 0.0).unwrap_err();
         assert!(matches!(
             pad_sequences(&[], 0.0),
             Err(Error::InvalidArg { .. })

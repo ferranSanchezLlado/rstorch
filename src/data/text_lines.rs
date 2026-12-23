@@ -35,7 +35,7 @@ use std::path::Path;
 ///                 Tensor::from_vec(tokens, [len], &Device::Cpu)
 ///             })
 ///             .collect::<Result<Vec<_>>>()?;
-///         pad_sequences(&rows, 0.0)
+///         pad_sequences(&rows.iter().collect::<Vec<_>>(), 0.0)
 ///     }
 /// }
 ///

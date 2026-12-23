@@ -26,7 +26,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `data::transforms` wraps any dataset with per-item transforms: `RandomCrop`,
   `RandomHorizontalFlip`, `Normalize`, or a closure. Their randomness depends
   only on the seed, the epoch, and the item, never on batching or threads.
-  `Dataset::batch_for_epoch` is the provided method that carries the epoch.
+  `Dataset::batch_for_epoch` carries the epoch to them. It is a provided
+  method, so a wrapper dataset that only forwards `batch` keeps compiling but
+  shows epoch 0 forever to a `Transformed` inside it: forward `batch_for_epoch`
+  as well.
 - `data::hub::Cifar10Dataset`, `data::CsvDataset` for numeric tables, and
   `data::TextLineDataset`.
 - `Tensor::into_backward` runs backward while consuming the loss, so each saved

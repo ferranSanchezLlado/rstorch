@@ -97,7 +97,7 @@ fn main() -> Result<()> {
     // The images stay on the CPU until a batch is complete: augmenting them one
     // by one is many small operations, which a GPU is slow at.
     let train = Transformed::new(Cifar10Dataset::new(train, &Device::Cpu), 42)
-        .with(RandomCrop::new((32, 32)).with_padding(4))
+        .with(RandomCrop::new((32, 32)).with_padding((4, 4)))
         .with(RandomHorizontalFlip::new(0.5)?)
         .with(Normalize::new(MEAN, STD)?);
     let test = Transformed::new(Cifar10Dataset::new(test, &Device::Cpu), 0)

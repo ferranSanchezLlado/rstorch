@@ -13,7 +13,7 @@
 //! # let labels = Tensor::zeros([8], DType::I64, &Device::Cpu)?;
 //! let images = TensorDataset::new(images, labels)?;
 //! let augmented = Transformed::new(images, 42)
-//!     .with(RandomCrop::new((32, 32)).with_padding(4))
+//!     .with(RandomCrop::new((32, 32)).with_padding((4, 4)))
 //!     .with(RandomHorizontalFlip::new(0.5)?)
 //!     .with(Normalize::new([0.49, 0.48, 0.45], [0.25, 0.24, 0.26])?);
 //!
@@ -176,18 +176,22 @@ impl<D: Dataset<Batch = (Tensor, Tensor)>> Dataset for Transformed<D> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RandomCrop {
     size: (usize, usize),
-    padding: usize,
+    padding: (usize, usize),
 }
 
 impl RandomCrop {
     /// A crop of `size` = `(height, width)` with no padding.
     pub fn new(size: (usize, usize)) -> RandomCrop {
-        RandomCrop { size, padding: 0 }
+        RandomCrop {
+            size,
+            padding: (0, 0),
+        }
     }
 
-    /// Surround the image with `padding` rows and columns of zeros first.
+    /// Surround the image with zeros first: `padding` = `(rows, columns)`, that
+    /// many on each side.
     #[must_use]
-    pub fn with_padding(mut self, padding: usize) -> RandomCrop {
+    pub fn with_padding(mut self, padding: (usize, usize)) -> RandomCrop {
         self.padding = padding;
         self
     }
@@ -208,11 +212,11 @@ impl Transform for RandomCrop {
             });
         }
         let mut out = item.clone();
-        for (axis, size) in [
-            (item.rank() - 2, self.size.0),
-            (item.rank() - 1, self.size.1),
+        for (axis, size, padding) in [
+            (item.rank() - 2, self.size.0, self.padding.0),
+            (item.rank() - 1, self.size.1, self.padding.1),
         ] {
-            let padded = item.dims()[axis] + 2 * self.padding;
+            let padded = item.dims()[axis] + 2 * padding;
             let Some(slack) = padded.checked_sub(size) else {
                 return Err(Error::InvalidArg {
                     op: OP,
@@ -220,7 +224,7 @@ impl Transform for RandomCrop {
                 });
             };
             let start = rng.uniform(0.0, (slack + 1) as f64) as usize;
-            out = window(&out, axis, start.min(slack), size, self.padding)?;
+            out = window(&out, axis, start.min(slack), size, padding)?;
         }
         Ok(out)
     }
@@ -368,7 +372,7 @@ mod tests {
 
     fn augmented(seed: u64) -> Transformed<TensorDataset> {
         Transformed::new(images(24), seed)
-            .with(RandomCrop::new((3, 4)).with_padding(2))
+            .with(RandomCrop::new((3, 4)).with_padding((2, 1)))
             .with(RandomHorizontalFlip::new(0.5).unwrap())
     }
 
