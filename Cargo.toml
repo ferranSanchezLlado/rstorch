@@ -130,6 +130,10 @@ name = "mnist"
 required-features = ["hub"]
 
 [[example]]
+name = "cifar10"
+required-features = ["hub"]
+
+[[example]]
 name = "tiny_shakespeare"
 required-features = ["hub"]
 

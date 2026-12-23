@@ -482,13 +482,13 @@ pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
     report
 }
 
-/// The ops no WGPU or CUDA kernel exists for.
+/// The ops no CUDA kernel exists for.
 ///
 /// Not a contract and not a capability declaration: a hole, written down.
-/// WGPU and CUDA implement none of these and return
-/// [`Error::Unsupported`], so every row naming one would otherwise land in
-/// `Report::skipped` and fail those two lane tests, which require that set to
-/// be empty.
+/// CUDA implements none of these and returns [`Error::Unsupported`], so every
+/// row naming one would otherwise land in `Report::skipped` and fail its lane
+/// test, which requires that set to be empty. Metal and WGPU have most of them
+/// and state what they lack in their own arms.
 ///
 /// This list *is* the record of that hole — it is the only place the crate
 /// admits it, so it is deliberately one explicit list of named variants rather
@@ -593,6 +593,10 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     if outside_common_contract {
         return true;
     }
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    if matches!(device, Device::Wgpu(_)) {
+        return !wgpu_supports(device, case);
+    }
     // Metal has a kernel for all of tier two but the pair the op layer composes
     // on accelerators; beyond that only its dtype rule applies.
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -630,53 +634,47 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
                 } | Call::Cast(DType::BF16 | DType::F64)
             );
     }
-    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-    if matches!(device, Device::Wgpu(_)) {
-        let f16 = crate::backend::wgpu::supports_f16(device);
-        let float_supported = |dtype| dtype == DType::F32 || (dtype == DType::F16 && f16);
-        let supported = match (&case.call, input_dtype) {
-            (Call::Full { dtype, .. }, _) => {
-                matches!(dtype, DType::F32 | DType::I64 | DType::Bool)
-                    || (*dtype == DType::F16 && f16)
-            }
-            (Call::CopyStrided | Call::CopyInto { .. }, Some(dtype)) => {
-                matches!(dtype, DType::F32 | DType::I64 | DType::Bool)
-                    || (dtype == DType::F16 && f16)
-            }
-            (Call::IndexSelect(_), Some(dtype)) => {
-                matches!(dtype, DType::F32 | DType::I64 | DType::Bool)
-                    || (dtype == DType::F16 && f16)
-            }
-            (Call::Cast(to), Some(from)) => {
-                matches!(
-                    (from, to),
-                    (DType::F32, DType::Bool) | (DType::Bool, DType::F32)
-                ) || (f16
-                    && (from == DType::F16 || *to == DType::F16)
-                    && matches!(from, DType::F16 | DType::F32 | DType::I64 | DType::Bool)
-                    && matches!(to, DType::F16 | DType::F32 | DType::I64 | DType::Bool))
-            }
-            (Call::WhereCond, _) => case
-                .operands
-                .get(1)
-                .is_some_and(|o| float_supported(o.host.dtype())),
-            (Call::Fused(FusedOp::Softmax, scalars), Some(dtype)) => {
-                scalars.is_empty() && float_supported(dtype)
-            }
-            (Call::Fused(FusedOp::LayerNorm, scalars), Some(dtype)) => {
-                scalars.len() == 1 && case.operands.len() == 3 && float_supported(dtype)
-            }
-            // `Fused(..)` must stay ahead of the `Some`/`None` catch-alls: any
-            // other fused op is unsupported regardless of dtype, which the
-            // catch-alls' `float_supported` would get wrong if reordered.
-            #[allow(clippy::match_same_arms)]
-            (Call::Fused(..), _) => false,
-            (_, Some(dtype)) => float_supported(dtype),
-            (_, None) => false,
-        };
-        return !supported;
-    }
     false
+}
+
+/// WGPU's capability declaration. It answers for the ops in
+/// [`has_no_accelerator_kernel`] too: it lacks only the sort and the two unaries
+/// the op layer composes.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+fn wgpu_supports(device: Device, case: &Case) -> bool {
+    let input_dtype = case.operands.first().map(|operand| operand.host.dtype());
+    let f16 = crate::backend::wgpu::supports_f16(device);
+    let float_supported = |dtype| dtype == DType::F32 || (dtype == DType::F16 && f16);
+    let stored = |dtype| float_supported(dtype) || matches!(dtype, DType::I64 | DType::Bool);
+    match (&case.call, input_dtype) {
+        (Call::ArgSort { .. } | Call::Unary(UnaryOp::Softplus | UnaryOp::Expm1), _) => false,
+        (Call::Full { dtype, .. }, _) => stored(*dtype),
+        (
+            Call::CopyStrided
+            | Call::CopyInto { .. }
+            | Call::IndexSelect(_)
+            | Call::Compare(_)
+            | Call::MaskedFill(_),
+            Some(dtype),
+        ) => stored(dtype),
+        (Call::Cast(to), Some(from)) => stored(from) && stored(*to),
+        (Call::WhereCond, _) => case.operands.get(1).is_some_and(|o| stored(o.host.dtype())),
+        // Bool arithmetic is outside the common contract, checked above.
+        (Call::Binary(_) | Call::BinaryScalar(..) | Call::Unary(_), Some(dtype)) => stored(dtype),
+        (Call::Fused(FusedOp::Softmax, scalars), Some(dtype)) => {
+            scalars.is_empty() && float_supported(dtype)
+        }
+        (Call::Fused(FusedOp::LayerNorm, scalars), Some(dtype)) => {
+            scalars.len() == 1 && case.operands.len() == 3 && float_supported(dtype)
+        }
+        // `Fused(..)` must stay ahead of the `Some`/`None` catch-alls: any
+        // other fused op is unsupported regardless of dtype, which the
+        // catch-alls' `float_supported` would get wrong if reordered.
+        #[allow(clippy::match_same_arms)]
+        (Call::Fused(..), _) => false,
+        (_, Some(dtype)) => float_supported(dtype),
+        (_, None) => false,
+    }
 }
 
 /// Run the suite against the backend registered for `device`.
@@ -925,6 +923,22 @@ fn f32s_broadcast(data: &[f32]) -> Operand {
     Operand::strided(HostConv::into_cpu_storage(data.to_vec()), layout)
 }
 
+/// Six elements viewed as `[2, 3]` transposed to `[3, 2]`.
+fn transposed(operand: Operand) -> Operand {
+    let layout = Layout::contiguous([2, 3])
+        .and_then(|l| l.transpose(0, 1))
+        .expect("conformance table: transposable layout");
+    Operand::strided(operand.host, layout)
+}
+
+/// Three elements as a `[3, 1]` column broadcast to `[3, 2]`.
+fn broadcast(operand: Operand) -> Operand {
+    let layout = Layout::contiguous([3, 1])
+        .and_then(|l| l.broadcast_to(&Shape::from([3, 2])))
+        .expect("conformance table: broadcastable layout");
+    Operand::strided(operand.host, layout)
+}
+
 /// Signed f32 sample data, shape `[2, 3]`.
 const A_F32: [f32; 6] = [1.0, -2.0, 3.0, -4.0, 5.0, 6.5];
 /// Second f32 operand, shape `[2, 3]`; no zeros, so `div` stays finite.
@@ -939,6 +953,8 @@ const B_I64: [i64; 6] = [2, 3, -1, 4, 0, 5];
 const A_BOOL: [bool; 6] = [true, false, true, false, true, false];
 /// Second bool operand, shape `[2, 3]`.
 const B_BOOL: [bool; 6] = [true, true, false, false, true, true];
+/// Third bool operand: unlike `A_BOOL`, it changes when it is transposed.
+const C_BOOL: [bool; 6] = [true, true, false, false, true, false];
 
 /// The full op × dtype table (see the module docs for scope).
 ///
@@ -950,6 +966,7 @@ pub(crate) fn suite() -> Vec<Case> {
     let mut cases = Vec::new();
     push_host(&mut cases);
     push_elementwise(&mut cases);
+    push_strided_integers_and_selection(&mut cases);
     push_reduce(&mut cases);
     push_matmul(&mut cases);
     push_index(&mut cases);
@@ -1496,6 +1513,120 @@ fn push_elementwise(cases: &mut Vec<Case>) {
     }
 }
 
+/// The element-wise families over strided operands in the dtypes whose rows
+/// above are contiguous. Every operand of a row is strided differently, so a
+/// kernel that ignores any one layout disagrees with the reference.
+fn push_strided_integers_and_selection(cases: &mut Vec<Case>) {
+    // Viewed as `[3, 2]`, `A_I64` transposed is `[1, -4, -2, 5, 3, 6]`. Against
+    // this broadcast column it has equal pairs, and pairs on either side.
+    const COLUMN: [i64; 3] = [1, 5, -7];
+    let ints = || {
+        vec![
+            transposed(i64s(&[6], &A_I64)),
+            broadcast(i64s(&[3], &COLUMN)),
+        ]
+    };
+    for op in BINARY_OPS {
+        if op == BinaryOp::Pow {
+            continue; // Float-only; the contiguous rows pin the decline.
+        }
+        cases.push(Case::new(
+            format!("binary.{op:?}.i64.strided_broadcast"),
+            Call::Binary(op),
+            ints(),
+        ));
+        cases.push(Case::new(
+            format!("binary_scalar.{op:?}.i64.transposed"),
+            Call::BinaryScalar(op, 3.0),
+            vec![transposed(i64s(&[6], &A_I64))],
+        ));
+    }
+    for op in [UnaryOp::Neg, UnaryOp::Abs] {
+        cases.push(Case::new(
+            format!("unary.{op:?}.i64.transposed"),
+            Call::Unary(op),
+            vec![transposed(i64s(&[6], &A_I64))],
+        ));
+    }
+    for op in CMP_OPS {
+        cases.push(Case::new(
+            format!("compare.{op:?}.i64.strided_broadcast"),
+            Call::Compare(op),
+            ints(),
+        ));
+    }
+    for (from, operand) in [
+        (DType::F32, f32s(&[6], &A_F32)),
+        (DType::I64, i64s(&[6], &A_I64)),
+        (DType::Bool, bools(&[6], &C_BOOL)),
+    ] {
+        let operand = transposed(operand);
+        for to in [DType::F32, DType::I64, DType::Bool] {
+            if to != from {
+                cases.push(Case::new(
+                    format!("cast.{from}_to_{to}.transposed"),
+                    Call::Cast(to),
+                    vec![clone_operand(&operand)],
+                ));
+            }
+        }
+    }
+    for (dtype, x, column) in [
+        (
+            DType::F32,
+            f32s(&[6], &A_F32),
+            f32s(&[3], &[1.5, -2.5, 4.0]),
+        ),
+        (DType::I64, i64s(&[6], &A_I64), i64s(&[3], &COLUMN)),
+        (
+            DType::Bool,
+            bools(&[6], &C_BOOL),
+            bools(&[3], &[false, true, false]),
+        ),
+    ] {
+        let x = transposed(x);
+        cases.push(Case::new(
+            format!("where_cond.{dtype}.strided_broadcast"),
+            Call::WhereCond,
+            vec![
+                bools_broadcast(&[true, false, true]),
+                clone_operand(&x),
+                broadcast(column),
+            ],
+        ));
+        cases.push(Case::new(
+            format!("masked_fill.{dtype}.strided_broadcast"),
+            Call::MaskedFill(-7.0),
+            vec![x, bools_broadcast(&[false, true, false])],
+        ));
+    }
+    cases.push(Case::new(
+        "where_cond.bool".to_string(),
+        Call::WhereCond,
+        vec![
+            bools(&[2, 3], &A_BOOL),
+            bools(&[2, 3], &B_BOOL),
+            bools(&[2, 3], &C_BOOL),
+        ],
+    ));
+    for (dtype, x) in [
+        (DType::I64, i64s(&[6], &A_I64)),
+        (DType::Bool, bools(&[6], &C_BOOL)),
+    ] {
+        let x = transposed(x);
+        cases.push(Case::new(
+            format!("copy_strided.{dtype}.transposed"),
+            Call::CopyStrided,
+            vec![clone_operand(&x)],
+        ));
+        cases.push(Case::new(
+            format!("index_select.{dtype}.transposed"),
+            Call::IndexSelect(0),
+            vec![x, i64s(&[3], &[2, 0, 2])],
+        ));
+    }
+}
+
 /// Axis reductions and index-producing reductions, over dense and strided
 /// views, on every axis.
 fn push_reduce(cases: &mut Vec<Case>) {
@@ -1760,6 +1891,50 @@ fn push_index(cases: &mut Vec<Case>) {
                 reduceds_transposed(dtype, &A_F32),
                 i64s(&[3, 2], &[2, 1, 2, 1, 0, 1]),
                 reduceds_transposed(dtype, &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+            ],
+        ));
+    }
+
+    // Index grids smaller than the input on the axes they do not index: only
+    // the corner the grid covers may be read or accumulated into.
+    const X: [f32; 12] = [
+        1.0, -2.0, 3.0, 4.0, 5.0, -6.0, 7.0, 8.0, -9.0, 10.0, 11.0, 12.0,
+    ];
+    for dtype in [DType::F16, DType::F32] {
+        for (label, dims, axis, grid, indices) in [
+            ("axis1", &[4, 3][..], 1, &[2, 2][..], &[2, 0, 1, 1][..]),
+            ("axis0", &[4, 3], 0, &[3, 1], &[3, 0, 3]),
+            ("rank3.axis1", &[2, 3, 2], 1, &[1, 2, 1], &[2, 1]),
+            ("rank3.axis0", &[2, 3, 2], 0, &[1, 2, 2], &[1, 0, 0, 1]),
+        ] {
+            let src: Vec<f32> = (1..=indices.len()).map(|v| v as f32 * 10.0).collect();
+            cases.push(Case::new(
+                format!("gather.{dtype}.small_grid.{label}"),
+                Call::Gather(axis),
+                vec![floats(dtype, dims, &X), i64s(grid, indices)],
+            ));
+            cases.push(Case::new(
+                format!("scatter_add.{dtype}.small_grid.{label}"),
+                Call::ScatterAdd(axis),
+                vec![
+                    floats(dtype, dims, &X),
+                    i64s(grid, indices),
+                    floats(dtype, grid, &src),
+                ],
+            ));
+        }
+        // An empty view of storage that holds an out-of-range index: nothing
+        // is selected, so there is nothing to reject.
+        let nothing = Layout::contiguous([1, 1])
+            .and_then(|layout| layout.narrow(0, 0, 0))
+            .expect("conformance table: empty view");
+        cases.push(Case::new(
+            format!("scatter_add.{dtype}.empty_grid"),
+            Call::ScatterAdd(1),
+            vec![
+                floats(dtype, &[4, 3], &X),
+                Operand::strided(HostConv::into_cpu_storage(vec![7i64]), nothing.clone()),
+                floats_strided(dtype, &[10.0], nothing),
             ],
         ));
     }

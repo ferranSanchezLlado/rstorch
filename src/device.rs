@@ -79,8 +79,8 @@ impl Device {
     /// a host boundary ([`Tensor::to_vec`](crate::Tensor::to_vec),
     /// [`to_scalar`](crate::Tensor::to_scalar), [`item`](crate::Tensor::item)).
     /// A GPU backend can therefore be many dispatches behind the calls that
-    /// appear to have produced its tensors — Metal accumulates encoded work in
-    /// one command buffer and commits it in batches. This is the explicit
+    /// appear to have produced its tensors — Metal and WGPU accumulate encoded
+    /// work in one command buffer and submit it in batches. This is the explicit
     /// flush for the cases where the waiting *is* the point rather than a side
     /// effect of reading values back: timing a kernel, or forcing a deferred
     /// error to surface now.
@@ -92,7 +92,7 @@ impl Device {
     /// - Metal: commits the open command buffer and waits for every submitted
     ///   one, then collects deferred bounds verdicts.
     /// - CUDA: synchronizes the stream, then collects deferred bounds verdicts.
-    /// - WGPU: polls the device until the queue has drained.
+    /// - WGPU: submits the open batch and waits until the queue has drained.
     ///
     /// A device-wide synchronize does not discover pending lazy tensors because
     /// those expressions are owned by their tensor handles; call
@@ -112,6 +112,14 @@ impl Device {
     /// carries it rather than to the device, so there is no device-wide set to
     /// read here, and it surfaces at the host read of the tensor that carries
     /// it instead.
+    ///
+    /// A deferred failure can arrive after an optimizer step has already used
+    /// the invalid values. Metal and CUDA report it once. On WGPU it stays with
+    /// everything the step updated, and each read names the failed operation
+    /// again. To recover, restore the model *and* the optimizer (`load_state`,
+    /// or a new one): momentum and Adam's moments came from the same gradient,
+    /// and would pass the failure back to a restored model at the next step.
+    /// Reading the loss before the step keeps a bad batch out on every device.
     ///
     /// # Examples
     ///

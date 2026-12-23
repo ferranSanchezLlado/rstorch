@@ -22,6 +22,25 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   and float casting is opt-in. A failed import leaves the model unchanged.
 - `HostTensor::from_tensor` and `HostTensor::to_tensor` convert between live
   tensors and their persisted form.
+- `data::hub::HfRepo` (feature `hub`) downloads files of any Hugging Face Hub
+  repository into the local cache. Bodies are streamed to disk, checked against
+  the published size and hash, and resumed after an interruption.
+- `DataLoader::prefetch(workers, depth)` builds batches on background threads,
+  in the same order and with the same contents as the plain loader. `Arc<D>` is
+  a `Dataset` when `D` is.
+- `DataLoader::with_sampler` and the `Sampler` trait choose what an epoch
+  visits, with sequential, shuffled, subset, and weighted samplers built in.
+- `data::pad_sequences` stacks sequences of different lengths and returns the
+  padding mask that attention layers take.
+- `data::transforms` wraps any dataset with per-item transforms: `RandomCrop`,
+  `RandomHorizontalFlip`, `Normalize`, or a closure. Their randomness depends
+  only on the seed, the epoch, and the item, never on batching or threads.
+  `Dataset::batch_for_epoch` carries the epoch to them. It is a provided
+  method, so a wrapper dataset that only forwards `batch` keeps compiling but
+  shows epoch 0 forever to a `Transformed` inside it: forward `batch_for_epoch`
+  as well.
+- `data::hub::Cifar10Dataset`, `data::CsvDataset` for numeric tables, and
+  `data::TextLineDataset`.
 - `Tensor::into_backward` runs backward while consuming the loss, so each saved
   activation is freed as soon as its op is differentiated instead of living
   through the optimizer step.
@@ -47,6 +66,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sort`, and
   `topk` run on Metal, with the CPU's answers for NaN, signed zeros, rounding
   ties, and equal keys.
+- WGPU computes exact I64 elementwise arithmetic, comparisons, selection, and
+  casts to and from F32 and Bool. `cross_entropy` gradients, `causal_mask`,
+  `cumsum`, `one_hot`, and on-device accuracy now run there, so the README
+  classifier and `DecoderTransformer` train on WGPU.
+- WGPU kernels for `pow` (by multiplication for small whole exponents, so
+  `x.pow(2.0)` is exact wherever `x * x` is), `prod`, `sign`, `recip`, `floor`,
+  `ceil`, `round`, and `erf`. Sorting is still unsupported there.
 - `DecoderTransformer::generate_with` samples text. `GenerateOptions` sets the
   temperature, top-k, top-p, repetition penalty and stop tokens, and an optional
   callback receives each token as it is chosen and can end the output.
@@ -94,6 +120,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   other changes here, a small transformer's training step is 8-11x faster on an
   M4 Pro. Other GPUs keep the previous 16x16 tiled kernel.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
+- WGPU records operations into batches and submits them together, instead of
+  one submission per operation. A chain of 600 small operations runs about
+  thirteen times faster.
 
 ### Fixed
 
@@ -183,6 +212,23 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   Linux but has not been run on CUDA hardware.
 - `index_select` from an empty axis 0 on Metal is an `Error::IndexOutOfBounds`.
   It used to panic and leave the device unusable for the rest of the process.
+- WGPU operations are no longer limited to 65,535 rows (softmax, layer norm,
+  reductions) or 16.7 million elements (elementwise). A tensor may be as large
+  as the adapter lets one buffer binding be, instead of 128 MiB everywhere, and
+  a larger one returns `Error::InvalidArg` instead of panicking.
+- On WGPU, `cat` and `stack` report an out-of-range index behind any of their
+  parts instead of only the last one, empty results report the ones behind
+  them, and a tensor carries each deferred bounds check once, so reusing an
+  indexed result no longer multiplies readbacks.
+- WGPU reports the first out-of-range index of an index tensor, as the CPU
+  does, instead of whichever one the adapter reached first.
+- After a driver error on WGPU, later operations return `Error::Backend`
+  instead of panicking as well.
+- The gradient of `gather` on WGPU no longer reaches rows outside an index grid
+  smaller than the input.
+- On WGPU, every gradient reports an out-of-range index or class label behind
+  the value it was computed from, whether or not it depends on what was
+  selected, so a bad batch cannot update parameters unnoticed.
 
 ## [1.0.0] - 2026-09-07
 

@@ -64,7 +64,7 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 | Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
 | `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
-| `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
+| `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
 | `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |
 | `models` | `DecoderTransformer`, its key/value cache, and token sampling with streaming output for any language model |
 | `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
@@ -98,6 +98,7 @@ cargo run --release --example lstm
 cargo run --example import_weights
 cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
+cargo run --release --example cifar10 --features hub
 cargo run --release --example tiny_shakespeare --features hub
 cargo run --release --example typed_mnist --features typed,hub
 ```
@@ -112,10 +113,10 @@ The examples that download data need network access. The hub cache uses
 | `typed` | off | Experimental compile-time checked rank, dimensions, dtype, and placement over the same `Tensor` |
 | `rayon` | off | Parallel CPU kernels |
 | `accelerate` | off | Apple's Accelerate BLAS under F32/F64 CPU matmul and convolution. macOS only, a no-op elsewhere; results can also differ with the thread count |
-| `hub` | off | Dataset downloads |
+| `hub` | off | Dataset downloads, and files from any Hugging Face Hub repository |
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |
-| `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, and lossless I64/Bool storage |
+| `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, exact I64 elementwise operations, and lossless I64/Bool storage |
 | `testing` | off | Test helpers: the finite-difference `check_grad`, and a `CountingAllocator` that a test binary can install as its global allocator |
 | `bench-resnet` | off | Enables the long `resnet_mnist` benchmark |
 
@@ -135,8 +136,9 @@ CPU is the reference backend. Metal supports F16/F32 arithmetic and
 F16/F32/I64/Bool storage; BF16 and F64 are unsupported. CUDA supports F16/F32
 compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
-`SHADER_F16`, and lossless I64/Bool storage. Individual operations can support
-fewer dtype combinations and return `Error::Unsupported` for the rest.
+`SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
+I64/Bool storage. Individual operations can support fewer dtype combinations
+and return `Error::Unsupported` for the rest.
 
 Metal accumulates the gradients of repeated indices with unordered atomic adds,
 and so does CUDA for dense F32 tables, so an embedding gradient can differ in

@@ -104,7 +104,7 @@ jobs:
       - name: Test the Metal suites
         run: >
           cargo test --locked --features metal
-          --test metal_training --test metal_fused_parity --test metal_conv_backward
+          --test metal_training --test metal_workloads --test metal_fused_parity --test metal_conv_backward
       # Separate invocation: a `cargo test` filter applies to every selected
       # target, and the conformance table only runs from the in-crate test
       # `backend::metal::tests::required_backend_table_matches_cpu`. A filter
@@ -187,7 +187,7 @@ jobs:
       - name: Test the WGPU integration suites
         run: >
           cargo test --locked --features wgpu
-          --test wgpu_training --test wgpu_fused_parity
+          --test wgpu_training --test wgpu_workloads --test wgpu_fused_parity
           --test wgpu_conv_backward --test wgpu_f16
       # `wgpu_f16` is not skipped: it asks the adapter for `SHADER_F16` and
       # asserts native F16 results when the feature is present and a loud

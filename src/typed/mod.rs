@@ -218,8 +218,9 @@ impl<const N: usize> Placement for Cuda<N> {
 
 /// A fixed portable WebGPU logical placement with adapter ordinal `N`.
 ///
-/// WGPU currently provides F32 compute and lossless I64/Bool storage for the
-/// operations that support those dtypes. Adapters exposing `SHADER_F16` also
+/// WGPU currently provides F32 compute, exact I64 elementwise arithmetic,
+/// comparisons and casts, and lossless I64/Bool storage for the operations
+/// that support those dtypes. Adapters exposing `SHADER_F16` also
 /// provide native F16 operations; unsupported dtype/operation pairs return
 /// [`Error::Unsupported`].
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]

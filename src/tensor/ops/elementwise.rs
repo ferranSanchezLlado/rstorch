@@ -747,8 +747,7 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
-    /// dtype, or on any non-CPU device: `BinaryOp::Pow` has no accelerator
-    /// kernel, so Metal, CUDA and WGPU all decline it.
+    /// dtype, or on CUDA, which has no kernel for it.
     pub fn pow(&self, exponent: f64) -> Result<Tensor> {
         const OP: &str = "pow";
         if !self.dtype().is_float() {
