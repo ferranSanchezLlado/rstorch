@@ -920,6 +920,22 @@ fn f32s_broadcast(data: &[f32]) -> Operand {
     Operand::strided(HostConv::into_cpu_storage(data.to_vec()), layout)
 }
 
+/// Six elements viewed as `[2, 3]` transposed to `[3, 2]`.
+fn transposed(operand: Operand) -> Operand {
+    let layout = Layout::contiguous([2, 3])
+        .and_then(|l| l.transpose(0, 1))
+        .expect("conformance table: transposable layout");
+    Operand::strided(operand.host, layout)
+}
+
+/// Three elements as a `[3, 1]` column broadcast to `[3, 2]`.
+fn broadcast(operand: Operand) -> Operand {
+    let layout = Layout::contiguous([3, 1])
+        .and_then(|l| l.broadcast_to(&Shape::from([3, 2])))
+        .expect("conformance table: broadcastable layout");
+    Operand::strided(operand.host, layout)
+}
+
 /// Signed f32 sample data, shape `[2, 3]`.
 const A_F32: [f32; 6] = [1.0, -2.0, 3.0, -4.0, 5.0, 6.5];
 /// Second f32 operand, shape `[2, 3]`; no zeros, so `div` stays finite.
@@ -934,6 +950,8 @@ const B_I64: [i64; 6] = [2, 3, -1, 4, 0, 5];
 const A_BOOL: [bool; 6] = [true, false, true, false, true, false];
 /// Second bool operand, shape `[2, 3]`.
 const B_BOOL: [bool; 6] = [true, true, false, false, true, true];
+/// Third bool operand: unlike `A_BOOL`, it changes when it is transposed.
+const C_BOOL: [bool; 6] = [true, true, false, false, true, false];
 
 /// The full op × dtype table (see the module docs for scope).
 ///
@@ -945,6 +963,7 @@ pub(crate) fn suite() -> Vec<Case> {
     let mut cases = Vec::new();
     push_host(&mut cases);
     push_elementwise(&mut cases);
+    push_strided_integers_and_selection(&mut cases);
     push_reduce(&mut cases);
     push_matmul(&mut cases);
     push_index(&mut cases);
@@ -1485,6 +1504,120 @@ fn push_elementwise(cases: &mut Vec<Case>) {
                 reduceds_transposed(dtype, &A_F32),
                 bools_broadcast(&[true, false, true]),
             ],
+        ));
+    }
+}
+
+/// The element-wise families over strided operands in the dtypes whose rows
+/// above are contiguous. Every operand of a row is strided differently, so a
+/// kernel that ignores any one layout disagrees with the reference.
+fn push_strided_integers_and_selection(cases: &mut Vec<Case>) {
+    // Viewed as `[3, 2]`, `A_I64` transposed is `[1, -4, -2, 5, 3, 6]`. Against
+    // this broadcast column it has equal pairs, and pairs on either side.
+    const COLUMN: [i64; 3] = [1, 5, -7];
+    let ints = || {
+        vec![
+            transposed(i64s(&[6], &A_I64)),
+            broadcast(i64s(&[3], &COLUMN)),
+        ]
+    };
+    for op in BINARY_OPS {
+        if op == BinaryOp::Pow {
+            continue; // Float-only; the contiguous rows pin the decline.
+        }
+        cases.push(Case::new(
+            format!("binary.{op:?}.i64.strided_broadcast"),
+            Call::Binary(op),
+            ints(),
+        ));
+        cases.push(Case::new(
+            format!("binary_scalar.{op:?}.i64.transposed"),
+            Call::BinaryScalar(op, 3.0),
+            vec![transposed(i64s(&[6], &A_I64))],
+        ));
+    }
+    for op in [UnaryOp::Neg, UnaryOp::Abs] {
+        cases.push(Case::new(
+            format!("unary.{op:?}.i64.transposed"),
+            Call::Unary(op),
+            vec![transposed(i64s(&[6], &A_I64))],
+        ));
+    }
+    for op in CMP_OPS {
+        cases.push(Case::new(
+            format!("compare.{op:?}.i64.strided_broadcast"),
+            Call::Compare(op),
+            ints(),
+        ));
+    }
+    for (from, operand) in [
+        (DType::F32, f32s(&[6], &A_F32)),
+        (DType::I64, i64s(&[6], &A_I64)),
+        (DType::Bool, bools(&[6], &C_BOOL)),
+    ] {
+        let operand = transposed(operand);
+        for to in [DType::F32, DType::I64, DType::Bool] {
+            if to != from {
+                cases.push(Case::new(
+                    format!("cast.{from}_to_{to}.transposed"),
+                    Call::Cast(to),
+                    vec![clone_operand(&operand)],
+                ));
+            }
+        }
+    }
+    for (dtype, x, column) in [
+        (
+            DType::F32,
+            f32s(&[6], &A_F32),
+            f32s(&[3], &[1.5, -2.5, 4.0]),
+        ),
+        (DType::I64, i64s(&[6], &A_I64), i64s(&[3], &COLUMN)),
+        (
+            DType::Bool,
+            bools(&[6], &C_BOOL),
+            bools(&[3], &[false, true, false]),
+        ),
+    ] {
+        let x = transposed(x);
+        cases.push(Case::new(
+            format!("where_cond.{dtype}.strided_broadcast"),
+            Call::WhereCond,
+            vec![
+                bools_broadcast(&[true, false, true]),
+                clone_operand(&x),
+                broadcast(column),
+            ],
+        ));
+        cases.push(Case::new(
+            format!("masked_fill.{dtype}.strided_broadcast"),
+            Call::MaskedFill(-7.0),
+            vec![x, bools_broadcast(&[false, true, false])],
+        ));
+    }
+    cases.push(Case::new(
+        "where_cond.bool".to_string(),
+        Call::WhereCond,
+        vec![
+            bools(&[2, 3], &A_BOOL),
+            bools(&[2, 3], &B_BOOL),
+            bools(&[2, 3], &C_BOOL),
+        ],
+    ));
+    for (dtype, x) in [
+        (DType::I64, i64s(&[6], &A_I64)),
+        (DType::Bool, bools(&[6], &C_BOOL)),
+    ] {
+        let x = transposed(x);
+        cases.push(Case::new(
+            format!("copy_strided.{dtype}.transposed"),
+            Call::CopyStrided,
+            vec![clone_operand(&x)],
+        ));
+        cases.push(Case::new(
+            format!("index_select.{dtype}.transposed"),
+            Call::IndexSelect(0),
+            vec![x, i64s(&[3], &[2, 0, 2])],
         ));
     }
 }

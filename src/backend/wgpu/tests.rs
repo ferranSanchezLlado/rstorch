@@ -109,13 +109,21 @@ fn i64_arithmetic_and_conversions_are_exact() {
         let tie = (tie << (shift % 39)) as i64;
         wide.extend([tie - 1, tie, tie + 1, -tie]);
     }
+    // Each value against an unrelated one, itself, and its neighbours in the
+    // high and in the low word alone.
     let n = wide.len();
     let mut partner = wide.clone();
     partner.rotate_left(n / 3 + 1);
+    partner.extend(&wide);
+    partner.extend(wide.iter().map(|v| v ^ (1 << 32)));
+    partner.extend(wide.iter().map(|v| v ^ 1));
+    let wide = wide.repeat(4);
     let on = |values: &[i64], device: &Device| {
         crate::Tensor::from_vec(values.to_vec(), [values.len()], device)
     };
-    for op in ["add", "sub", "mul", "div", "maximum", "minimum", "lt", "eq"] {
+    for op in [
+        "add", "sub", "mul", "div", "maximum", "minimum", "eq", "ne", "lt", "le", "gt", "ge",
+    ] {
         assert_same_as_cpu(op, |device| {
             let (x, y) = (on(&wide, device)?, on(&partner, device)?);
             match op {
@@ -125,8 +133,12 @@ fn i64_arithmetic_and_conversions_are_exact() {
                 "div" => x.div(&y),
                 "maximum" => x.maximum(&y),
                 "minimum" => x.minimum(&y),
+                "eq" => x.eq(&y),
+                "ne" => x.ne(&y),
                 "lt" => x.lt(&y),
-                _ => x.eq(&y),
+                "le" => x.le(&y),
+                "gt" => x.gt(&y),
+                _ => x.ge(&y),
             }
         });
     }
