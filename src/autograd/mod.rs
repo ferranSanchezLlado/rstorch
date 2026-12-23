@@ -35,36 +35,43 @@
 //! that *builds* the closure, so an operand only such a contribution reads is
 //! not kept alive either.
 //!
-//! # Gradients are first-order
+//! # Differentiable gradients
 //!
-//! Closures work on detached captures and the engine detaches what they
-//! return, so a gradient never carries a graph.
+//! By default closures work on detached captures and the engine detaches what
+//! they return, so a gradient carries no graph and costs none. A walk with
+//! [`BackwardOptions::with_create_graph`] records itself instead: the ops a
+//! closure runs are ordinary recorded ops, and its operands are given their
+//! place in the graph back. The result is a traced gradient.
 //!
-//! Differentiable gradients would need the walk itself to record. The closure
-//! contract leaves room for it: [`BackwardCtx`] can grow a way to re-attach a
-//! detached capture during such a walk, an operand to its parent node and the
-//! output to the node being differentiated, while the captures themselves stay
-//! detached so the no-cycle rule above still holds. That is enough only for a
-//! rule made of recording ops over captured operands and outputs (`mul`,
-//! `matmul`, `exp`, the fused softmax). It is not enough for:
+//! For that to be right, a closure may treat a float it captured as a constant
+//! only if it really is one. The pieces that ensure it:
 //!
-//! - **Rules that call a kernel directly**, whose result records nothing:
-//!   `conv2d`, `max_pool2d`, `avg_pool2d`, the fused `LayerNorm` input
-//!   gradient, `prod`, the `index_add`/`scatter_add` helpers behind
-//!   `index_select` and `gather`, and `Tensor::sum_to`, which nearly every
-//!   broadcasting rule ends in. Each needs a recorded counterpart with a
-//!   backward rule of its own.
-//! - **Rules that capture a derived value**, which is neither an operand nor
-//!   the output: `mse_loss` (`diff`), `cross_entropy` (`logp`, and what it
-//!   builds from the labels) and `LayerNorm` (`xhat`, `inv_std`). Re-attaching
-//!   has no node to offer for these; they must be recomputed from operands.
-//! - **[`with_gradient`] rules**, which the engine cannot see into. One with
-//!   detached captures would record a graph through the cotangent alone and
-//!   yield second-order gradients that are silently incomplete, so such a rule
-//!   must opt in, or a differentiable walk must refuse it.
+//! - An operand or the output is captured as a [`Saved`], which still holds
+//!   only the detached value, so the no-cycle rule above stands. The closure
+//!   reads it through the context, which re-attaches it during such a walk.
+//! - A capture *derived* from the operands (`log_softmax` of the logits, say)
+//!   has no node of its own to return to. [`BackwardCtx::attach`] gives it one,
+//!   with the rule that differentiates it.
+//! - A plain detached capture is for what has no derivative: masks, indices,
+//!   and operands that are only compared.
+//! - A closure that calls a kernel directly wraps the result in [`record`] like
+//!   any other op (`sum_to`, the convolution gradients, `index_add`).
+//! - A rule the engine cannot see into is run on detached values, and its
+//!   answer for every input, `None` included, is tied to all it may depend on
+//!   with a node that fails when it is differentiated ([`with_custom_rule`]).
+//!   The gradient can be used, but never passes for a constant.
 //!
-//! A rule that has not been converted has to fail loudly in that mode, never
-//! contribute a constant.
+//! The new nodes point at the old graph, never the other way round, so a traced
+//! gradient keeps the graph it came from alive and forms no cycle with it.
+//!
+//! # Differentiating with respect to one input
+//!
+//! The [`func`](crate::func) transforms differentiate with respect to one
+//! tensor, made by [`fork`], and [`pull`] walks only the nodes that lead to it.
+//! A fork of an untraced tensor is a leaf without a key, and a live one only
+//! while the transform runs. [`settle`] detaches a result that leads to no live
+//! leaf. One that is traced for another reason may still lead back to a dead
+//! leaf, and an ordinary walk prunes such paths.
 
 use crate::device::Device;
 use crate::dtype::DType;
@@ -74,8 +81,8 @@ use crate::tensor::Tensor;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// A stable identity for one gradient slot: either a
 /// [`Param`](crate::nn::Param) leaf or a [`traced`]-created input leaf.
@@ -97,22 +104,36 @@ impl GradKey {
 
 /// What a backward rule may ask about the op it differentiates.
 ///
-/// Handed to the closure of [`Tensor::with_gradient`] alongside the cotangent.
+/// Handed to the closures of [`Tensor::with_gradient`] and
+/// [`Tensor::with_differentiable_gradient`] alongside the cotangent.
 pub struct BackwardCtx<'a> {
     /// The node's parent slots: `None` marks an untraced input.
     parents: &'a [Option<Arc<Node>>],
+    /// The nodes whose gradient is wanted, or `None` when all of them are.
+    wanted: Option<&'a HashSet<usize>>,
+    /// The node being differentiated, during a walk that creates a graph.
+    recording: Option<&'a Arc<Node>>,
 }
 
 impl BackwardCtx<'_> {
-    /// Whether input number `input` takes part in the graph, so that its
-    /// gradient will be used. A gradient returned for any other input is
-    /// discarded, and a rule can skip computing it.
+    /// Whether the gradient of input number `input` will be used. A gradient
+    /// returned for any other input is discarded, and a rule can skip computing
+    /// it.
+    ///
+    /// It is not used when the input carries no graph. Nor is it when the
+    /// input does carry one, but not one that leads to what this backward pass
+    /// differentiates with respect to: the transforms in
+    /// [`func`](crate::func) want the gradient of their argument alone. The
+    /// answer can therefore differ from one backward pass to the next, so ask
+    /// inside the rule rather than remembering it.
     ///
     /// # Panics
     ///
     /// If `input` is not the position of one of the op's inputs.
     pub fn needs(&self, input: usize) -> bool {
-        self.parents[input].is_some()
+        self.parents[input]
+            .as_ref()
+            .is_some_and(|parent| is_wanted(self.wanted, parent))
     }
 
     /// `Some(f()?)` when input number `input` [needs](Self::needs) a gradient,
@@ -123,6 +144,84 @@ impl BackwardCtx<'_> {
         f: impl FnOnce() -> Result<Tensor>,
     ) -> Result<Option<Tensor>> {
         self.needs(input).then(f).transpose()
+    }
+
+    /// Whether the gradients of this walk will be differentiated in turn. A
+    /// rule whose usual formula is only good for its value (it divides zero by
+    /// zero and masks the result, or calls a fused kernel) switches on this.
+    pub(crate) fn creates_graph(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// A captured `value` that the op derived from its inputs number `inputs`,
+    /// as the rule should read it: unchanged, except in a walk that creates a
+    /// graph, where it is recorded as an op named `op` over those inputs with
+    /// the backward rule `rule`.
+    pub(crate) fn attach<F>(
+        &self,
+        op: &'static str,
+        value: &Tensor,
+        inputs: &[usize],
+        rule: F,
+    ) -> Tensor
+    where
+        F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+    {
+        if !self.creates_graph() {
+            return value.clone();
+        }
+        let parents = inputs.iter().map(|&i| self.parents[i].clone()).collect();
+        record_on(op, value.clone(), parents, |_| rule)
+    }
+}
+
+/// Whether a walk that wants only `wanted` wants the gradient of `node`.
+fn is_wanted(wanted: Option<&HashSet<usize>>, node: &Arc<Node>) -> bool {
+    wanted.is_none_or(|wanted| wanted.contains(&node_id(node)))
+}
+
+/// An operand or the output of an op, captured by its backward closure.
+///
+/// Only the detached value is held, and it can only be read through the
+/// [`BackwardCtx`], which knows whether this walk needs it traced.
+pub(crate) struct Saved {
+    value: Tensor,
+    /// The input it is, or `None` for the output.
+    input: Option<usize>,
+}
+
+impl Saved {
+    /// Capture `value`, input number `input` of the op.
+    pub(crate) fn input(input: usize, value: &Tensor) -> Saved {
+        Saved {
+            value: value.untraced(),
+            input: Some(input),
+        }
+    }
+
+    /// Capture the op's output.
+    pub(crate) fn output(value: &Tensor) -> Saved {
+        Saved {
+            value: value.untraced(),
+            input: None,
+        }
+    }
+
+    /// The captured value, traced if and only if the walk creates a graph and
+    /// the value has a place in it.
+    pub(crate) fn get(&self, ctx: &BackwardCtx<'_>) -> Tensor {
+        let node = ctx.recording.and_then(|node| match self.input {
+            Some(input) => ctx.parents[input].as_ref(),
+            None => Some(node),
+        });
+        match node {
+            Some(node) => Tensor::from_parts_traced(
+                self.value.storage().clone(),
+                self.value.layout().clone(),
+                Arc::clone(node),
+            ),
+            None => self.value.clone(),
+        }
     }
 }
 
@@ -155,12 +254,40 @@ pub(crate) struct Node {
     /// The public op name that created this node (for diagnostics); on a leaf,
     /// the method that hands it out.
     op: &'static str,
-    /// Set on **leaf** nodes (from [`make_leaf`]); `None` on interior nodes.
-    key: Option<GradKey>,
+    /// What kind of leaf it is; `None` on interior nodes.
+    leaf: Option<Leaf>,
     /// Parent nodes, one slot per input (`None` = a non-traced input).
     inputs: Vec<Option<Arc<Node>>>,
     /// The backward closure; `None` on leaves.
     backward: Option<BackwardFn>,
+}
+
+/// A node without parents, where a graph starts.
+enum Leaf {
+    /// From [`make_leaf`]: gradients are reported under the key.
+    Keyed(GradKey),
+    /// The argument of a [`func`](crate::func) transform, from [`fork`]. The
+    /// token lives as long as the transform runs.
+    Argument(Weak<()>),
+}
+
+impl Node {
+    fn key(&self) -> Option<GradKey> {
+        match self.leaf {
+            Some(Leaf::Keyed(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a leaf that anyone can still differentiate with respect
+    /// to.
+    fn is_live_leaf(&self) -> bool {
+        match &self.leaf {
+            Some(Leaf::Keyed(_)) => true,
+            Some(Leaf::Argument(transform)) => transform.strong_count() > 0,
+            None => false,
+        }
+    }
 }
 
 /// Identity of a node: the address of its `Arc` allocation.
@@ -260,25 +387,55 @@ where
     if !output.dtype().is_float() || inputs.iter().all(|t| t.node().is_none()) {
         return output;
     }
-    let parents: Vec<Option<Arc<Node>>> = inputs.iter().map(|t| t.node().cloned()).collect();
-    let backward = build(&BackwardCtx { parents: &parents });
+    let parents = inputs.iter().map(|t| t.node().cloned()).collect();
+    record_on(op, output, parents, build)
+}
+
+/// [`record`] over the parent nodes themselves, for a value whose operands are
+/// no longer at hand.
+fn record_on<F>(
+    op: &'static str,
+    output: Tensor,
+    parents: Vec<Option<Arc<Node>>>,
+    build: impl FnOnce(&BackwardCtx<'_>) -> F,
+) -> Tensor
+where
+    F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+{
+    if parents.iter().all(Option::is_none) {
+        return output;
+    }
+    let backward = build(&BackwardCtx {
+        parents: &parents,
+        wanted: None,
+        recording: None,
+    });
     let node = Arc::new(Node {
         op,
-        key: None,
+        leaf: None,
         inputs: parents,
         backward: Some(Box::new(backward)),
     });
     Tensor::from_parts_traced(output.storage().clone(), output.layout().clone(), node)
 }
 
-/// The engine half of [`Tensor::with_gradient`]: [`record`] around a rule this
-/// crate did not write, whose every answer is therefore checked against the
-/// input it is for before the engine accumulates it.
-pub(crate) fn with_gradient<F>(
+/// The engine half of [`Tensor::with_gradient`] and its differentiable sibling:
+/// [`record`] around a rule this crate did not write, whose every answer is
+/// therefore checked against the input it is for before the engine accumulates
+/// it.
+///
+/// A rule that is `once` differentiable sees detached values in a walk that
+/// creates a graph, and each gradient becomes the output of a node over the
+/// inputs of the op and the cotangent. A later walk that reaches the node fails
+/// with [`Error::NotDifferentiable`]. That goes for `None` too, as an explicit
+/// zero: the rule may return it for this cotangent only, and `func::jvp`
+/// differentiates at a cotangent of its own choosing.
+pub(crate) fn with_custom_rule<F>(
     op: &'static str,
     value: &Tensor,
     inputs: &[&Tensor],
-    backward: F,
+    once: bool,
+    build: impl FnOnce(&BackwardCtx<'_>) -> F,
 ) -> Result<Tensor>
 where
     F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
@@ -292,14 +449,20 @@ where
             ),
         });
     }
-    Ok(record(op, value.detach(), inputs, |_| {
+    Ok(record(op, value.detach(), inputs, |ctx| {
+        let backward = build(ctx);
         // Metadata only: retaining an input is the rule's own choice.
         let expected: Vec<_> = inputs
             .iter()
             .map(|t| (t.shape().clone(), t.dtype(), t.device()))
             .collect();
         move |ctx, g| {
-            let grads = backward(ctx, g)?;
+            let opaque = once && ctx.creates_graph();
+            let mut grads = if opaque {
+                backward(ctx, &g.untraced())?
+            } else {
+                backward(ctx, g)?
+            };
             if grads.len() != expected.len() {
                 return Err(Error::InvalidArg {
                     op,
@@ -317,6 +480,23 @@ where
                     require_like(op, grad, shape, *dtype, *device)?;
                 }
             }
+            if opaque {
+                let sources: Vec<_> = [ctx.parents, &[g.node().cloned()]].concat();
+                for (i, (grad, (shape, dtype, device))) in
+                    grads.iter_mut().zip(&expected).enumerate()
+                {
+                    if !ctx.needs(i) {
+                        continue;
+                    }
+                    let value = match grad.take() {
+                        Some(grad) => grad.detach(),
+                        None => Tensor::zeros(shape.clone(), *dtype, device)?,
+                    };
+                    *grad = Some(record_on(op, value, sources.clone(), |_| {
+                        move |_, _| Err(Error::NotDifferentiable { op })
+                    }));
+                }
+            }
             Ok(grads)
         }
     }))
@@ -324,7 +504,7 @@ where
 
 /// Check that a caller-supplied cotangent has exactly the metadata of the
 /// value it belongs to.
-fn require_like(
+pub(crate) fn require_like(
     op: &'static str,
     cotangent: &Tensor,
     shape: &Shape,
@@ -361,7 +541,7 @@ fn require_like(
 pub(crate) fn make_leaf(op: &'static str, value: Tensor, key: GradKey) -> Tensor {
     let node = Arc::new(Node {
         op,
-        key: Some(key),
+        leaf: Some(Leaf::Keyed(key)),
         inputs: Vec::new(),
         backward: None,
     });
@@ -428,21 +608,33 @@ pub(crate) fn traced(t: &Tensor) -> Result<Tensor> {
 pub struct BackwardOptions {
     cotangent: Option<Tensor>,
     detect_anomaly: bool,
+    create_graph: bool,
 }
 
 impl BackwardOptions {
-    /// The defaults: start from a cotangent of ones, without anomaly detection.
+    /// The defaults: start from a cotangent of ones, without anomaly detection,
+    /// and return gradients that carry no graph.
     pub fn new() -> BackwardOptions {
         BackwardOptions::default()
     }
 
     /// Start the walk from `cotangent` instead of ones, so that it computes
-    /// the gradient of `sum(output · cotangent)`.
+    /// `Jᵀ·cotangent`, where `J` is the Jacobian of the output. For a cotangent
+    /// that does not depend on the inputs, that is the gradient of
+    /// `sum(output · cotangent)`; how one does depend on them is not included.
     ///
     /// It must have the shape, dtype and device of the tensor `backward_with`
-    /// is called on. Only its value is kept, not a graph it carries.
+    /// is called on.
+    ///
+    /// If it is traced, then under
+    /// [`with_create_graph`](Self::with_create_graph) the gradients are
+    /// differentiable with respect to what it was computed from as well.
+    /// Otherwise it counts as a constant. The options hold on to the tensor as
+    /// it was given, and so to its graph; [`detach`](crate::Tensor::detach) it
+    /// before storing options that outlive a step.
     pub fn with_cotangent(mut self, cotangent: Tensor) -> BackwardOptions {
-        self.cotangent = Some(cotangent.detach());
+        // Detaching here would depend on the order of the setters.
+        self.cotangent = Some(cotangent);
         self
     }
 
@@ -481,6 +673,94 @@ impl BackwardOptions {
         self.detect_anomaly = enabled;
         self
     }
+
+    /// Return gradients that are traced themselves, so that a loss computed
+    /// from them can be differentiated again (`PyTorch`'s `create_graph`).
+    ///
+    /// This is what a gradient penalty needs. The default gradients are plain
+    /// values, and a loss term built from them is a constant to the next
+    /// backward pass.
+    ///
+    /// A traced gradient keeps alive the graph it was computed from, saved
+    /// activations included, even after
+    /// [`into_backward_with`](crate::Tensor::into_backward_with). Dropping the
+    /// gradients and what was computed from them releases it. A gradient that
+    /// does not depend on anything traced, such as that of a linear function,
+    /// comes back untraced here too.
+    ///
+    /// To differentiate a function rather than a loss at hand, see
+    /// [`func`](crate::func).
+    ///
+    /// # What supports it
+    ///
+    /// On the CPU, every operation of this crate can be differentiated again, to
+    /// any order. On the other devices all but [`prod`](crate::Tensor::prod)
+    /// can: this backward pass is an
+    /// [`Error::Unsupported`](crate::Error::Unsupported) where it meets one, and
+    /// the operand has to be moved to the CPU first.
+    ///
+    /// The gradient of an operation defined with [`Tensor::with_gradient`] can be used
+    /// but not differentiated: a backward pass that tries to is an
+    /// [`Error::NotDifferentiable`](crate::Error::NotDifferentiable) naming the
+    /// operation. Define it with
+    /// [`Tensor::with_differentiable_gradient`](crate::Tensor::with_differentiable_gradient)
+    /// instead.
+    ///
+    /// # Cost and accuracy
+    ///
+    /// Every gradient computation saves what differentiating it takes, like a
+    /// second forward pass. Differentiating the gradient of
+    /// [`max_pool2d`](crate::Tensor::max_pool2d) stands out, with several
+    /// times a kernel's area times the memory of its output where windows
+    /// overlap.
+    ///
+    /// The gradients agree with the ordinary ones up to rounding, not always
+    /// bit for bit: [`prod`](crate::Tensor::prod) and
+    /// [`LayerNorm`](crate::nn::LayerNorm) take a formula that can be
+    /// differentiated. In `F32` the difference stays within about 1e-5 of the
+    /// largest entry of the gradient, except where a product leaves the range
+    /// of the dtype on the way: there the ordinary gradient of `prod`
+    /// overflows or underflows and this one does not.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::BackwardOptions;
+    /// use rstorch::prelude::*;
+    ///
+    /// // d/dx [x³ + (d(x³)/dx)²] = 3x² + 36x³
+    /// let x = Tensor::from_vec(vec![3.0f64], [1], &Device::Cpu)?.traced()?;
+    /// let cube = x.mul(&x)?.mul(&x)?;
+    /// let grads = cube.backward_with(&BackwardOptions::new().with_create_graph(true))?;
+    /// let slope = grads.wrt_input(&x)?;
+    /// let loss = cube.add(&slope.mul(&slope)?)?;
+    /// assert_eq!(loss.backward()?.wrt_input(&x)?.to_vec::<f64>()?, vec![999.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    ///
+    /// A penalty on the gradient of a parameter. It is built from the traced
+    /// tensors [`Grads::wrt`] returns. [`Grads::norm`] would not do: it returns
+    /// an `f64`, which is a constant to the loss.
+    ///
+    /// ```
+    /// use rstorch::BackwardOptions;
+    /// use rstorch::prelude::*;
+    ///
+    /// let w = Param::new(Tensor::from_vec(vec![1.0f64, 2.0], [2], &Device::Cpu)?);
+    /// let traced = w.get(Mode::TRAIN);
+    /// let loss = traced.pow(3.0)?.sum_all()?;
+    /// let grads = loss.backward_with(&BackwardOptions::new().with_create_graph(true))?;
+    ///
+    /// // Σ w³ + Σ (3w²)², with the gradient 3w² + 36w³
+    /// let penalty = grads.wrt(&w)?.pow(2.0)?.sum_all()?;
+    /// let grads = loss.add(&penalty)?.into_backward()?;
+    /// assert_eq!(grads.wrt(&w)?.to_vec::<f64>()?, vec![39.0, 300.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn with_create_graph(mut self, enabled: bool) -> BackwardOptions {
+        self.create_graph = enabled;
+        self
+    }
 }
 
 /// Run reverse-mode autodiff from `t`, returning a fresh [`Grads`].
@@ -490,13 +770,6 @@ impl BackwardOptions {
 /// every leaf. For a scalar loss this is the usual gradient used by an
 /// optimizer.
 ///
-/// The graph is not mutated. The walk is iterative and can be repeated on the
-/// same graph; contributions to a leaf reached by several paths are summed.
-///
-/// The walk owns `t` and releases each node once it has been differentiated.
-/// When `t` was the last handle, that frees the graph, and the values its
-/// closures captured, progressively; a caller that kept a clone keeps it all.
-///
 /// # Errors
 ///
 /// Returns [`Error::NotTraced`] naming `op` when `t` carries no graph, and a
@@ -504,10 +777,128 @@ impl BackwardOptions {
 /// anomaly detection on, [`Error::NonFiniteGrad`] at the first non-finite
 /// gradient. Errors from backward closures propagate unchanged.
 pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -> Result<Grads> {
-    let root = t.node().cloned().ok_or(Error::NotTraced { op })?;
-    if let Some(cotangent) = &options.cotangent {
+    if let Some(cotangent) = &options.cotangent
+        && t.node().is_some()
+    {
         require_like(op, cotangent, t.shape(), t.dtype(), t.device())?;
     }
+    let seed = options.cotangent.as_ref();
+    let gradients = walk(op, t, seed, None, options)?.ok_or(Error::NotTraced { op })?;
+    let grads = gradients.leaves;
+    if grads
+        .values()
+        .any(|accumulated| accumulated.value.storage().is_pending())
+    {
+        let values: Vec<&Tensor> = grads
+            .values()
+            .map(|accumulated| &accumulated.value)
+            .collect();
+        crate::lazy::flush_tensors(&values)?;
+    }
+    Ok(Grads { grads })
+}
+
+/// `x` as a graph input of its own, for [`pull`] to differentiate with respect
+/// to. It continues the graph of a traced `x`, so what is computed from it can
+/// still be differentiated with respect to whatever `x` came from, while being
+/// a different node: another use of `x` is not a use of the fork.
+///
+/// `transform` is held by the transform that asks, for as long as it runs.
+pub(crate) fn fork(x: &Tensor, transform: &Arc<()>) -> Tensor {
+    const OP: &str = "func input";
+    if x.node().is_some() {
+        return record(OP, x.detach(), &[x], |_| {
+            move |_, g| Ok(vec![Some(g.clone())])
+        });
+    }
+    let node = Arc::new(Node {
+        op: OP,
+        leaf: Some(Leaf::Argument(Arc::downgrade(transform))),
+        inputs: Vec::new(),
+        backward: None,
+    });
+    Tensor::from_parts_traced(x.storage().clone(), x.layout().clone(), node)
+}
+
+/// The gradient of `sum(y · seed)` with respect to `input`, a [`fork`] that `y`
+/// was computed from. `seed` defaults to ones and keeps any graph it carries;
+/// `create_graph` is as in [`BackwardOptions::with_create_graph`]. `None` when
+/// `y` does not depend on `input`.
+pub(crate) fn pull(
+    op: &'static str,
+    y: &Tensor,
+    input: &Tensor,
+    seed: Option<&Tensor>,
+    create_graph: bool,
+) -> Result<Option<Tensor>> {
+    if y.node().is_none() {
+        return Ok(None);
+    }
+    let options = BackwardOptions::new().with_create_graph(create_graph);
+    walk(op, y.clone(), seed, input.node(), &options)?
+        .and_then(|gradients| gradients.target)
+        .map(Accumulated::finish)
+        .transpose()
+}
+
+/// Whether `y` depends on anything traced besides `input`, a [`fork`]: another
+/// leaf, or what `input` was forked from.
+pub(crate) fn depends_beyond(y: &Tensor, input: &Tensor) -> bool {
+    let (Some(root), Some(target)) = (y.node(), input.node()) else {
+        return y.node().is_some();
+    };
+    !target.inputs.is_empty()
+        || topological_order(Arc::clone(root), Some(target))
+            .iter()
+            .any(|node| node.is_live_leaf() && !Arc::ptr_eq(node, target))
+}
+
+/// `t`, detached if its graph leads to nothing that anyone can still
+/// differentiate with respect to: only to arguments of finished transforms.
+pub(crate) fn settle(t: Tensor) -> Tensor {
+    let is_live = |root: &Arc<Node>| {
+        let order = topological_order(Arc::clone(root), None);
+        order.iter().any(|node| node.is_live_leaf())
+    };
+    match t.node() {
+        Some(root) if !is_live(root) => t.detach(),
+        _ => t,
+    }
+}
+
+/// What one walk found: the cotangent of every leaf, or that of the one target.
+#[derive(Default)]
+struct Gradients {
+    leaves: HashMap<GradKey, Accumulated>,
+    target: Option<Accumulated>,
+}
+
+/// The reverse walk from `t`, starting with `seed` or ones; `options` supplies
+/// everything but the seed. `None` when `t` leads to nothing differentiable.
+///
+/// With a `target` the walk ends there and ignores every other leaf.
+///
+/// The graph is not mutated. The walk is iterative and can be repeated on the
+/// same graph; contributions to a leaf reached by several paths are summed.
+///
+/// The walk owns `t` and releases each node once it has been differentiated.
+/// When `t` was the last handle, that frees the graph, and the values its
+/// closures captured, progressively; a caller that kept a clone keeps it all.
+fn walk(
+    op: &'static str,
+    t: Tensor,
+    seed: Option<&Tensor>,
+    target: Option<&Arc<Node>>,
+    options: &BackwardOptions,
+) -> Result<Option<Gradients>> {
+    let &BackwardOptions {
+        detect_anomaly,
+        create_graph,
+        ..
+    } = options;
+    let Some(root) = t.node().cloned() else {
+        return Ok(None);
+    };
     // A deferred root can outlive the guard that created it. Realize and
     // synchronize only when this root is still pending; ordinary eager or
     // already-materialized paths remain asynchronous.
@@ -517,15 +908,19 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
         node: node.op,
         msg,
     };
-    let seed = match &options.cotangent {
+    let seed = match seed {
         Some(cotangent) => {
-            if options.detect_anomaly && !is_finite(cotangent)? {
+            if detect_anomaly && !is_finite(cotangent)? {
                 return Err(anomaly(
                     &root,
                     "the cotangent the walk starts from".to_string(),
                 ));
             }
-            cotangent.clone()
+            if create_graph {
+                cotangent.clone()
+            } else {
+                cotangent.untraced()
+            }
         }
         None => Tensor::ones(t.dims(), t.dtype(), &t.device())?,
     };
@@ -537,8 +932,13 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
     let mut cotangents: HashMap<usize, Accumulated> = HashMap::new();
     accumulate(op, &mut cotangents, node_id(&root), Accumulated::new(seed)?)?;
     drop(t);
-    let order = topological_order(root);
-    let mut grads: HashMap<GradKey, Accumulated> = HashMap::new();
+    let order = topological_order(Arc::clone(&root), target);
+    let wanted = wanted_nodes(&order, target);
+    if !is_wanted(wanted.as_ref(), &root) {
+        return Ok(None);
+    }
+    drop(root);
+    let mut gradients = Gradients::default();
 
     // `order` is a reverse topological order rooted at `t`: every consumer of
     // a node precedes it, so a node's cotangent is complete the moment it is
@@ -550,12 +950,16 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
             // gradient-carrying path.
             continue;
         };
-        if let Some(key) = node.key {
+        if target.is_some_and(|target| Arc::ptr_eq(target, &node)) {
+            gradients.target = Some(cotangent);
+            continue;
+        }
+        if let Some(key) = node.key() {
             // Leaves have no parents and no backward closure. Two of them
             // share a key when a parameter was `set` between two reads.
-            let summed = accumulate(op, &mut grads, key, cotangent)?;
+            let summed = accumulate(op, &mut gradients.leaves, key, cotangent)?;
             if let Some(sum) = summed
-                && options.detect_anomaly
+                && detect_anomaly
                 && !is_finite(sum)?
             {
                 return Err(anomaly(
@@ -575,7 +979,7 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
         let cotangent = cotangent.finish()?;
         // The wide sum was checked as it grew; only narrowing it can still
         // overflow.
-        if options.detect_anomaly && narrows && !is_finite(&cotangent)? {
+        if detect_anomaly && narrows && !is_finite(&cotangent)? {
             return Err(anomaly(
                 &node,
                 format!(
@@ -586,6 +990,8 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
         }
         let ctx = BackwardCtx {
             parents: &node.inputs,
+            wanted: wanted.as_ref(),
+            recording: create_graph.then_some(&node),
         };
         let contributions = backward(&ctx, &cotangent)?;
         debug_assert_eq!(contributions.len(), node.inputs.len(), "{}", node.op);
@@ -593,21 +999,29 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
             let (Some(parent), Some(contribution)) = (parent, contribution) else {
                 continue;
             };
-            if options.detect_anomaly && !is_finite(&contribution)? {
+            if !is_wanted(wanted.as_ref(), parent) {
+                continue;
+            }
+            if detect_anomaly && !is_finite(&contribution)? {
                 return Err(anomaly(
                     &node,
                     format!("the gradient it computed for input {i}"),
                 ));
             }
-            // Detach defensively: a cotangent must never carry a graph of its
-            // own, whatever a backward closure built it from.
+            // Unless one was asked for, a cotangent must never carry a graph of
+            // its own, whatever a backward closure built it from.
+            let contribution = if create_graph {
+                contribution
+            } else {
+                contribution.detach()
+            };
             // Nor may it lose the checks on the cotangent it answers, which a
             // rule returning a constant would.
-            let contribution = contribution.detach().inheriting_checks(&cotangent)?;
+            let contribution = contribution.inheriting_checks(&cotangent)?;
             let contribution = Accumulated::new(contribution)?;
             let summed = accumulate(op, &mut cotangents, node_id(parent), contribution)?;
             if let Some(sum) = summed
-                && options.detect_anomaly
+                && detect_anomaly
                 && !is_finite(sum)?
             {
                 return Err(anomaly(
@@ -622,20 +1036,30 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
             }
         }
     }
-    let result = Grads { grads };
-    let has_pending = result
-        .grads
-        .values()
-        .any(|accumulated| accumulated.value.storage().is_pending());
-    if has_pending {
-        let values: Vec<&Tensor> = result
-            .grads
-            .values()
-            .map(|accumulated| &accumulated.value)
-            .collect();
-        crate::lazy::flush_tensors(&values)?;
+    Ok(Some(gradients))
+}
+
+/// The nodes of `order` whose gradient a walk has a use for: those that lead to
+/// `target`, or without one, those that lead to a leaf with a key. `None` when
+/// that is all of them, which is every walk that no [`fork`] is involved in.
+fn wanted_nodes(order: &[Arc<Node>], target: Option<&Arc<Node>>) -> Option<HashSet<usize>> {
+    let is_argument = |node: &Arc<Node>| matches!(node.leaf, Some(Leaf::Argument(_)));
+    if target.is_none() && !order.iter().any(is_argument) {
+        return None;
     }
-    Ok(result)
+    let mut wanted = HashSet::new();
+    // Producers first, so that a node's parents are settled before it is.
+    for node in order.iter().rev() {
+        let is_end = match target {
+            Some(target) => Arc::ptr_eq(target, node),
+            None => node.key().is_some(),
+        };
+        let mut parents = node.inputs.iter().flatten();
+        if is_end || parents.any(|parent| wanted.contains(&node_id(parent))) {
+            wanted.insert(node_id(node));
+        }
+    }
+    Some(wanted)
 }
 
 /// A rank-0 tensor that is zero when every element of `t` is finite and NaN
@@ -653,8 +1077,9 @@ fn is_finite(t: &Tensor) -> Result<bool> {
 /// first, every node before its parents).
 ///
 /// An explicit two-phase stack — push-unvisited, then emit-on-second-visit —
-/// so depth costs heap rather than stack frames.
-fn topological_order(root: Arc<Node>) -> Vec<Arc<Node>> {
+/// so depth costs heap rather than stack frames. The search does not go past
+/// `end`.
+fn topological_order(root: Arc<Node>, end: Option<&Arc<Node>>) -> Vec<Arc<Node>> {
     let mut post_order: Vec<Arc<Node>> = Vec::new();
     let mut visited: HashSet<usize> = HashSet::new();
     let mut stack: Vec<(Arc<Node>, bool)> = vec![(root, false)];
@@ -667,6 +1092,9 @@ fn topological_order(root: Arc<Node>) -> Vec<Arc<Node>> {
             continue;
         }
         stack.push((Arc::clone(&node), true));
+        if end.is_some_and(|end| Arc::ptr_eq(end, &node)) {
+            continue;
+        }
         for parent in node.inputs.iter().flatten() {
             stack.push((Arc::clone(parent), false));
         }
@@ -851,12 +1279,15 @@ impl Grads {
     /// that merely exceeds F16's *spacing* is silently rounded. Handing over
     /// the value that was already computed avoids both.
     ///
+    /// The value is untraced: optimizer state outlives the step, and must not
+    /// carry the graph of a traced gradient along.
+    ///
     /// [`wrt`](Self::wrt) deliberately keeps narrowing: a gradient a *caller*
     /// inspects matches its parameter's dtype, as in `PyTorch`.
     pub(crate) fn take_wide(&mut self, key: GradKey) -> Result<Option<Tensor>> {
         self.grads
             .remove(&key)
-            .map(|accumulated| accumulated.wide())
+            .map(|accumulated| Ok(accumulated.wide()?.untraced()))
             .transpose()
     }
 
@@ -968,6 +1399,11 @@ impl Grads {
     /// # Ok::<(), rstorch::Error>(())
     /// ```
     ///
+    /// The norm is a number, and so a constant to any loss it is added to, even
+    /// when the gradients are traced. To penalize a gradient norm, compute it
+    /// from the tensors [`wrt`](Self::wrt) returns (see
+    /// [`BackwardOptions::with_create_graph`]).
+    ///
     /// An empty `Grads` has norm `0.0`. Unlike `clip_norm`, a non-finite norm
     /// is returned rather than rejected: a diverged step is precisely what a
     /// log is for.
@@ -1012,6 +1448,9 @@ impl Grads {
     /// within budget leaves the gradients untouched. The norm itself is
     /// [`norm`](Self::norm).
     ///
+    /// Traced gradients (see [`BackwardOptions::with_create_graph`]) stay
+    /// differentiable, through the norm they were divided by as well.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidArg`] (`op: "clip_norm"`) if `max_norm` is not finite
@@ -1035,12 +1474,43 @@ impl Grads {
         if norm <= max_norm {
             return Ok(self);
         }
+        if self.grads.values().any(|grad| grad.value.node().is_some()) {
+            return self.clip_traced(norm, max_norm);
+        }
         let factor = max_norm / norm;
         if factor.is_normal() {
             self.scale(factor)
         } else {
             self.scale(1.0 / norm)?.scale(max_norm)
         }
+    }
+
+    /// [`clip_norm`](Self::clip_norm) of traced gradients whose `norm` is above
+    /// `max_norm`, as recorded ops: every clipped gradient depends on every
+    /// other one through the norm.
+    fn clip_traced(self, norm: f64, max_norm: f64) -> Result<Grads> {
+        // Dividing by a constant near the norm keeps the squares in range, and
+        // cancels, so that it leaves no trace in the derivative.
+        let mut unit = self.scale(1.0 / norm)?;
+        // One dtype and device to sum in, wide enough for all of them.
+        let values = || unit.grads.values().map(|grad| &grad.value);
+        let Some(home) = values().max_by_key(|value| value.dtype() == DType::F64) else {
+            return Ok(unit);
+        };
+        let (dtype, device) = (home.dtype(), home.device());
+        let mut total = Tensor::zeros((), dtype, &device)?;
+        for value in values() {
+            let squares = value.mul(value)?.sum_all()?;
+            total = total.add(&squares.to_device(&device)?.to_dtype(dtype)?)?;
+        }
+        let relative = total.sqrt()?;
+        for grad in unit.grads.values_mut() {
+            let value = &grad.value;
+            let relative = relative.to_dtype(value.dtype())?;
+            let relative = relative.to_device(&value.device())?;
+            grad.value = value.div(&relative)?.mul_scalar(max_norm)?;
+        }
+        Ok(unit)
     }
 
     /// The global L2 norm, shared by [`norm`](Self::norm) and
@@ -1096,8 +1566,9 @@ impl Grads {
     /// The gradient with respect to `param` (a clone of the stored handle;
     /// gradients are cheap `Arc`-backed tensors).
     ///
-    /// It carries no graph: a loss term built from it adds no second-order
-    /// gradient (see [`Tensor::backward`](crate::Tensor::backward)).
+    /// It is a plain value, a constant to any loss built from it, unless the
+    /// backward pass ran
+    /// [`with_create_graph`](BackwardOptions::with_create_graph).
     ///
     /// # Errors
     ///
@@ -1118,8 +1589,9 @@ impl Grads {
     /// [`Tensor::traced`](crate::Tensor::traced) **and** the one used in the
     /// computation.
     ///
-    /// It carries no graph: a loss term built from it adds no second-order
-    /// gradient (see [`Tensor::backward`](crate::Tensor::backward)).
+    /// It is a plain value, a constant to any loss built from it, unless the
+    /// backward pass ran
+    /// [`with_create_graph`](BackwardOptions::with_create_graph).
     ///
     /// # Errors
     ///
@@ -1131,7 +1603,7 @@ impl Grads {
     ///   traced leaf that never reached the differentiated tensor.
     pub fn wrt_input(&self, input: &Tensor) -> Result<Tensor> {
         let node = input.node().ok_or(Error::NotTraced { op: "wrt_input" })?;
-        let key = node.key.ok_or_else(|| Error::InvalidArg {
+        let key = node.key().ok_or_else(|| Error::InvalidArg {
             op: "wrt_input",
             msg: format!(
                 "expected the leaf returned by traced(), got the output of `{}`",

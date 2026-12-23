@@ -13,7 +13,7 @@
 mod fmt;
 pub(crate) mod ops;
 
-use crate::autograd::{self, BackwardCtx, BackwardOptions, Grads};
+use crate::autograd::{self, BackwardCtx, BackwardOptions, Grads, Saved};
 use crate::backend::cpu::host::try_from_fn;
 use crate::backend::{ReduceOp, View, dispatch};
 use crate::device::Device;
@@ -62,14 +62,17 @@ impl Tensor {
         }))
     }
 
-    /// This untraced value, reporting `source`'s deferred bounds checks as its
-    /// own when read (see `BackendOps::inherit_checks`).
+    /// This value, reporting `source`'s deferred bounds checks as its own when
+    /// read (see `BackendOps::inherit_checks`). It keeps its place in the graph.
     pub(crate) fn inheriting_checks(self, source: &Tensor) -> Result<Tensor> {
-        debug_assert!(self.node().is_none());
         let backend = dispatch::backend(self.device());
         Ok(
             match backend.inherit_checks(self.storage(), source.storage())? {
-                Some(storage) => Tensor::from_parts(storage, self.layout().clone()),
+                Some(storage) => Tensor(Arc::new(Inner {
+                    storage,
+                    layout: self.layout().clone(),
+                    node: self.node().cloned(),
+                })),
                 None => self,
             },
         )
@@ -245,13 +248,14 @@ impl Tensor {
     /// saved, for as long as this tensor lives. A training step that is done
     /// with its loss should call [`into_backward`](Tensor::into_backward).
     ///
-    /// # Gradients are first-order
+    /// # Differentiating a gradient
     ///
     /// The returned gradients are plain values that carry no graph. A loss term
     /// built from one, such as a gradient penalty, is a constant to a later
-    /// `backward`: it contributes no second-order terms to any parameter's
-    /// gradient, and if nothing else in that loss is traced the call is an
-    /// [`Error::NotTraced`](crate::Error::NotTraced).
+    /// `backward` and contributes nothing to any parameter's gradient. To
+    /// differentiate through a gradient, ask for a traced one with
+    /// [`BackwardOptions::with_create_graph`], or use a transform from
+    /// [`func`](crate::func).
     ///
     /// # Errors
     ///
@@ -297,7 +301,8 @@ impl Tensor {
     }
 
     /// [`backward`](Tensor::backward) with explicit [`BackwardOptions`]: a
-    /// starting cotangent other than ones, or anomaly detection.
+    /// starting cotangent other than ones, anomaly detection, or gradients that
+    /// can be differentiated again.
     ///
     /// # Errors
     ///
@@ -315,6 +320,10 @@ impl Tensor {
     /// [`backward_with`](Tensor::backward_with), consuming the tensor as
     /// [`into_backward`](Tensor::into_backward) does.
     ///
+    /// Under [`with_create_graph`](BackwardOptions::with_create_graph) the
+    /// traced gradients still refer to the graph, so it is freed when they are
+    /// dropped and not during the walk.
+    ///
     /// # Errors
     ///
     /// As [`backward_with`](Tensor::backward_with).
@@ -331,16 +340,39 @@ impl Tensor {
     /// `backward` receives a [`BackwardCtx`] and the cotangent `g`, which has
     /// `value`'s shape, dtype and device. It returns one entry per input, in
     /// order: the gradient, with exactly that input's shape, dtype and device,
-    /// or `None` for an input that receives none. An input that carries no
-    /// graph needs no gradient: [`ctx.needs(i)`](BackwardCtx::needs) is false
-    /// for it, and whatever the rule returns in its place is ignored without
-    /// being looked at. When no input carries a graph, neither does the
-    /// result, and `backward` is dropped.
+    /// or `None` for an input that receives none. Not every input needs its
+    /// gradient, one that carries no graph for example:
+    /// [`ctx.needs(i)`](BackwardCtx::needs) is false for it, and whatever the
+    /// rule returns in its place is ignored without being looked at. When no
+    /// input carries a graph, neither does the result, and `backward` is
+    /// dropped.
     ///
-    /// Prefer to capture [`detach`](Tensor::detach)ed copies of the tensors the
-    /// rule reads. A traced capture works and yields the same gradients, but it
+    /// # What the rule may depend on
+    ///
+    /// List every tensor that the *value* depends on differentiably in
+    /// `inputs`. One that is left out gets no gradient from this op, and
+    /// nothing can notice.
+    ///
+    /// Capture [`detach`](Tensor::detach)ed copies of the tensors the rule
+    /// reads. A traced capture yields the same first-order gradients, but it
     /// keeps the graph behind that tensor alive for as long as this op is, and
     /// makes the rule's own arithmetic record a graph that is then discarded.
+    ///
+    /// # Second derivatives
+    ///
+    /// The gradient this defines is first-order. A backward pass that
+    /// [creates a graph](BackwardOptions::with_create_graph), and the transforms
+    /// in [`func`](crate::func), can compute and use it. But the engine cannot
+    /// tell how the rule computes it, so *differentiating* that gradient with
+    /// respect to anything that `inputs` or the cotangent depend on is an
+    /// [`Error::NotDifferentiable`](crate::Error::NotDifferentiable) naming
+    /// `op`, and not a second derivative that misses a term. In such a pass
+    /// `None` counts as a gradient of zero, and is guarded like any other.
+    ///
+    /// The guarantee does not reach further than `inputs`: how the gradient
+    /// depends on a tensor that was only captured goes unnoticed. Use
+    /// [`with_differentiable_gradient`](Tensor::with_differentiable_gradient)
+    /// where second derivatives matter.
     ///
     /// # Errors
     ///
@@ -403,7 +435,86 @@ impl Tensor {
     where
         F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        autograd::with_gradient(op, value, inputs, backward)
+        autograd::with_custom_rule(op, value, inputs, true, |_| backward)
+    }
+
+    /// [`with_gradient`](Tensor::with_gradient) for a gradient that can itself
+    /// be differentiated, by a backward pass that ran
+    /// [`with_create_graph`](BackwardOptions::with_create_graph).
+    ///
+    /// `backward` additionally receives the inputs, in order. It must compute
+    /// the gradients from *those* tensors and `g`, with operations of this
+    /// crate: when a graph is being created they are traced, and the
+    /// computation is what gets differentiated. The op keeps all of its inputs
+    /// alive to be able to pass them.
+    ///
+    /// The engine relies on the rule for the rest:
+    ///
+    /// - Every tensor the gradients depend on differentiably must be one of
+    ///   `inputs`, and be read from there. A captured copy of an input, or a
+    ///   value computed from one in advance, silently drops its second-order
+    ///   term.
+    /// - Any other tensor the closure captures must be
+    ///   [`detach`](Tensor::detach)ed. A traced one is neither an input nor a
+    ///   constant: whether the result depends on it would vary with what else
+    ///   is being differentiated.
+    /// - The gradients must be linear in `g`, without a shortcut for special
+    ///   values of it. `None`, or a tensor that was not computed from `g` and
+    ///   the inputs, is a constant to the next backward pass, and
+    ///   [`func::jvp`](crate::func::jvp) differentiates with respect to `g`.
+    ///
+    /// Everything else, errors included, is as for
+    /// [`with_gradient`](Tensor::with_gradient).
+    ///
+    /// # Errors
+    ///
+    /// As [`with_gradient`](Tensor::with_gradient).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::BackwardOptions;
+    /// use rstorch::prelude::*;
+    ///
+    /// fn cube(x: &Tensor) -> Result<Tensor> {
+    ///     let value = x.detach().pow(3.0)?;
+    ///     Tensor::with_differentiable_gradient("cube", &value, &[x], |_, inputs, g| {
+    ///         let x = &inputs[0];
+    ///         Ok(vec![Some(x.mul(x)?.mul_scalar(3.0)?.mul(g)?)])
+    ///     })
+    /// }
+    ///
+    /// let x = Tensor::from_vec(vec![2.0f32], [1], &Device::Cpu)?.traced()?;
+    /// let traced = BackwardOptions::new().with_create_graph(true);
+    /// let slope = cube(&x)?.backward_with(&traced)?.wrt_input(&x)?;
+    /// assert_eq!(slope.to_vec::<f32>()?, vec![12.0]); // 3x²
+    /// let curvature = slope.backward()?.wrt_input(&x)?;
+    /// assert_eq!(curvature.to_vec::<f32>()?, vec![12.0]); // 6x
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn with_differentiable_gradient<F>(
+        op: &'static str,
+        value: &Tensor,
+        inputs: &[&Tensor],
+        backward: F,
+    ) -> Result<Tensor>
+    where
+        F: Fn(&BackwardCtx<'_>, &[Tensor], &Tensor) -> Result<Vec<Option<Tensor>>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        autograd::with_custom_rule(op, value, inputs, false, |_| {
+            let saved: Vec<Saved> = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| Saved::input(i, input))
+                .collect();
+            move |ctx, g| {
+                let inputs: Vec<Tensor> = saved.iter().map(|saved| saved.get(ctx)).collect();
+                backward(ctx, &inputs, g)
+            }
+        })
     }
 
     /// A detached copy: shares this tensor's storage and layout but carries
@@ -417,6 +528,15 @@ impl Tensor {
     #[must_use]
     pub fn detach(&self) -> Tensor {
         self.detach_shallow()
+    }
+
+    /// [`detach`](Tensor::detach) that reuses this handle when it carries no
+    /// graph in the first place.
+    pub(crate) fn untraced(&self) -> Tensor {
+        match self.node() {
+            Some(_) => self.detach(),
+            None => self.clone(),
+        }
     }
 
     /// Internal shallow detach used by the detached-output capture rule:
@@ -999,13 +1119,10 @@ impl Tensor {
     ///   [`Error::Unsupported`](crate::Error::Unsupported) on a
     ///   [`Bool`](crate::DType::Bool) tensor, which has no sum.
     ///
-    /// # Not a differentiable op
+    /// # Gradient
     ///
-    /// `sum_to` is a plain value-level reduction: it deliberately does **not**
-    /// go through the `record` seam, because it exists to be called *inside*
-    /// backward closures, on an already-computed cotangent. Do not use it on a
-    /// forward path — gradients would silently stop there. (Forward code wants
-    /// `sum`/`sum_keepdim`.)
+    /// Recorded as one op, whose backward is the broadcast it is the transpose
+    /// of. That only matters inside a backward pass that creates a graph.
     pub(crate) fn sum_to(&self, target_dims: &[usize]) -> Result<Tensor> {
         let src = self.dims();
         let mismatch = || Error::ShapeMismatch {
@@ -1039,17 +1156,27 @@ impl Tensor {
             return Ok(self.clone());
         }
 
+        let recorded = |out: Tensor| {
+            autograd::record("sum_to", out, &[self], |_| {
+                let src = src.to_vec();
+                move |_, g| Ok(vec![Some(g.broadcast_to(src.clone())?)])
+            })
+        };
+
         if target_dims.iter().all(|&t| t == 1) {
             // Everything collapses, so there is one total to round. Errors are
             // named after the kernel, as on the axis-by-axis path.
             let total = ops::reduce::total_all("reduce", &self.detach(), false)?;
             let layout = Layout::contiguous(target_dims)?;
-            return Ok(Tensor::from_parts(total.storage().clone(), layout));
+            return Ok(recorded(Tensor::from_parts(
+                total.storage().clone(),
+                layout,
+            )));
         }
 
         let dtype = self.dtype();
         let accumulation_dtype = dtype.accumulation_dtype();
-        let mut cur = self.clone();
+        let mut cur = self.untraced();
         if accumulation_dtype != dtype {
             cur = cur.to_dtype(accumulation_dtype)?;
         }
@@ -1076,7 +1203,7 @@ impl Tensor {
         // reduction output as `target_dims` simply puts them back.
         let layout = Layout::contiguous(target_dims)?;
         debug_assert_eq!(layout.num_elements(), cur.num_elements());
-        Ok(Tensor::from_parts(cur.storage().clone(), layout))
+        Ok(recorded(Tensor::from_parts(cur.storage().clone(), layout)))
     }
 }
 

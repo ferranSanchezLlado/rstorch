@@ -62,6 +62,7 @@ pub(crate) mod storage;
 
 // ---- subsystems ----------------------------------------------------------
 pub mod data;
+pub mod func;
 /// Experimental runtime control for deferred and fused element-wise execution.
 pub mod lazy;
 pub mod models;

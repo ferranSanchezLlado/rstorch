@@ -52,7 +52,22 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `Tensor::backward_with` and `Tensor::into_backward_with` take
   `BackwardOptions`: `with_cotangent` starts the backward pass from a given
   tensor instead of ones, and `with_anomaly_detection` stops at the first NaN or
-  infinite gradient with an `Error::NonFiniteGrad` that names the op.
+  infinite gradient with an `Error::NonFiniteGrad` that names the op. The options
+  hold the cotangent as it was given, including the graph of a traced one, until
+  they are dropped.
+- Gradients can be differentiated, to any order.
+  `BackwardOptions::with_create_graph` returns traced gradients, so gradient
+  penalties and other losses built from derivatives train with their
+  second-order terms. Every built-in operation supports it, except that the
+  differentiable gradient of `prod` is `Unsupported` outside the CPU. The
+  gradient of a rule attached with `Tensor::with_gradient` can be used but not differentiated:
+  that is an `Error::NotDifferentiable` naming the operation.
+  `Tensor::with_differentiable_gradient` defines one that can.
+- `func::{grad, vjp, jvp, hvp, jacobian, hessian}` differentiate a closure with
+  respect to its argument. They nest, and their results stay differentiable in
+  whatever else the closure used, such as model parameters.
+- `testing::check_second_grad` checks second derivatives against finite
+  differences.
 - `Grads::all_finite` reports whether a step diverged, with one device read per
   device and accumulation dtype the gradients span.
 - `CharTokenizer` and `BpeTokenizer` can be saved to and loaded from a versioned
