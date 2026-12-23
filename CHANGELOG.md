@@ -58,8 +58,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - Gradients can be differentiated, to any order.
   `BackwardOptions::with_create_graph` returns traced gradients, so gradient
   penalties and other losses built from derivatives train with their
-  second-order terms. Every built-in operation supports it. The gradient of a
-  rule attached with `Tensor::with_gradient` can be used but not differentiated:
+  second-order terms. Every built-in operation supports it, except that the
+  differentiable gradient of `prod` is `Unsupported` outside the CPU. The
+  gradient of a rule attached with `Tensor::with_gradient` can be used but not differentiated:
   that is an `Error::NotDifferentiable` naming the operation.
   `Tensor::with_differentiable_gradient` defines one that can.
 - `func::{grad, vjp, jvp, hvp, jacobian, hessian}` differentiate a closure with

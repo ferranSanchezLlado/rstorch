@@ -139,7 +139,8 @@ compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
 I64/Bool storage. Individual operations can support fewer dtype combinations
-and return `Error::Unsupported` for the rest.
+and return `Error::Unsupported` for the rest. Higher-order derivatives work on
+every device, except through `prod`, which needs its operand on the CPU for them.
 
 Metal accumulates the gradients of repeated indices with unordered atomic adds,
 and so does CUDA for dense F32 tables, so an embedding gradient can differ in

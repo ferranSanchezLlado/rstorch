@@ -693,8 +693,13 @@ impl BackwardOptions {
     ///
     /// # What supports it
     ///
-    /// Every operation of this crate can be differentiated again, to any order.
-    /// The gradient of one defined with [`Tensor::with_gradient`] can be used
+    /// On the CPU, every operation of this crate can be differentiated again, to
+    /// any order. On the other devices all but [`prod`](crate::Tensor::prod)
+    /// can: this backward pass is an
+    /// [`Error::Unsupported`](crate::Error::Unsupported) where it meets one, and
+    /// the operand has to be moved to the CPU first.
+    ///
+    /// The gradient of an operation defined with [`Tensor::with_gradient`] can be used
     /// but not differentiated: a backward pass that tries to is an
     /// [`Error::NotDifferentiable`](crate::Error::NotDifferentiable) naming the
     /// operation. Define it with
@@ -704,11 +709,9 @@ impl BackwardOptions {
     /// # Cost and accuracy
     ///
     /// Every gradient computation saves what differentiating it takes, like a
-    /// second forward pass. Two operations stand out: the gradient of
-    /// [`prod`](crate::Tensor::prod) is computed on the host, and
-    /// differentiating the gradient of
-    /// [`max_pool2d`](crate::Tensor::max_pool2d) takes a kernel's area times
-    /// the memory of its output.
+    /// second forward pass. Differentiating the gradient of
+    /// [`max_pool2d`](crate::Tensor::max_pool2d) stands out, with a kernel's
+    /// area times the memory of its output.
     ///
     /// The gradients agree with the ordinary ones up to rounding, not always
     /// bit for bit: [`prod`](crate::Tensor::prod) and

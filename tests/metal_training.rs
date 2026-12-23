@@ -372,53 +372,59 @@ fn non_finite_gradients_are_detected_on_metal() -> Result<()> {
     Ok(())
 }
 
+/// The ordinary gradient of `prod` runs on the device. The differentiable one
+/// has no kernel, and moving the operand is up to the caller.
+fn assert_prod_is_first_order_only() -> Result<()> {
+    let create_graph = BackwardOptions::new().with_create_graph(true);
+    let values = vec![2.0f32, 0.0, -3.0, 0.5, 4.0, 1.5];
+    let on = |device: &Device| Tensor::from_vec(values.clone(), [2, 3], device)?.traced();
+    let (cpu, x) = (on(&Device::Cpu)?, on(&METAL)?);
+    for dtype in [DType::F32, DType::F16] {
+        let slope = |x: &Tensor| x.to_dtype(dtype)?.prod(1)?.backward()?.wrt_input(x);
+        assert_eq!(slope(&x)?.device(), METAL);
+        assert_eq!(slope(&x)?.to_vec::<f32>()?, slope(&cpu)?.to_vec::<f32>()?);
+
+        let refused = x.to_dtype(dtype)?.prod(1)?.backward_with(&create_graph);
+        match refused.err() {
+            Some(Error::Unsupported {
+                op,
+                device,
+                dtype: got,
+                ..
+            }) => {
+                assert_eq!(op, "differentiable gradient of prod");
+                assert_eq!((device, got), (METAL, dtype));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(
+        func::hessian(|x| x.prod_all(), &x.detach()),
+        Err(Error::Unsupported { .. })
+    ));
+
+    // Moved by the caller, it works, and the result is back on the device.
+    let moved = |x: &Tensor| x.to_device(&Device::Cpu)?.prod(1)?.sum_all();
+    let hessian = func::hessian(moved, &x.detach())?;
+    assert_eq!(hessian.device(), METAL);
+    let expected = func::hessian(moved, &cpu.detach())?;
+    assert_eq!(hessian.to_vec::<f32>()?, expected.to_vec::<f32>()?);
+    Ok(())
+}
+
 #[test]
-fn traced_prod_and_pooling_match_the_cpu_at_the_edge_of_the_range() -> Result<()> {
+fn a_differentiable_prod_gradient_is_refused_instead_of_read_back() -> Result<()> {
     if !gpu::available() {
         return Ok(());
     }
-    // A Metal kernel flushes subnormal products to zero, and an F32 product
-    // overflows, where the second derivatives are neither.
-    let lines: [&[f32]; 7] = [
-        &[1e-25, 1e-25, 1.0],
-        &[1e25, 1e25, 1.0],
-        &[1e-12; 5],
-        &[1e-3; 14],
-        &[1e-10; 5],
-        &[0.0625, 0.0625, 0.0625, 256.0, 256.0],
-        &[
-            2.273_737e-13,
-            2.273_737e-13,
-            2.273_737e-13,
-            3.689_349e19,
-            3.689_349e19,
-        ],
-    ];
-    let create_graph = BackwardOptions::new().with_create_graph(true);
-    for line in lines {
-        let run = |device: &Device, dtype: DType| -> Result<Vec<f32>> {
-            let x = Tensor::from_vec(line.to_vec(), [line.len()], device)?.to_dtype(dtype)?;
-            let hessian = func::hessian(|x| x.prod(0), &x)?;
-            let x = x.traced()?;
-            let slope = x.prod(0)?.backward_with(&create_graph)?.wrt_input(&x)?;
-            Tensor::cat(&[&hessian.reshape([line.len() * line.len()])?, &slope], 0)?
-                .to_dtype(DType::F32)?
-                .to_vec::<f32>()
-        };
-        for dtype in [DType::F32, DType::F16] {
-            if dtype == DType::F16 && line[0] != 0.0625 {
-                continue; // The elements themselves are out of range.
-            }
-            let (cpu, metal) = (run(&Device::Cpu, dtype)?, run(&METAL, dtype)?);
-            assert!(metal.iter().any(|v| *v != 0.0), "{metal:?}");
-            for (k, (cpu, metal)) in cpu.iter().zip(&metal).enumerate() {
-                // Metal flushes subnormal numbers, and only those may differ.
-                let same = cpu == metal || (cpu - metal).abs() < f32::MIN_POSITIVE;
-                assert!(same, "{line:?} in {dtype}, {k}: {metal} vs {cpu}");
-            }
-        }
-    }
+    assert_prod_is_first_order_only()
+}
 
+#[test]
+fn second_order_pooling_picks_the_winners_of_the_kernel() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
     // Ties, infinities, the lowest finite value and NaN, with padding around.
     let (inf, low) = (f32::INFINITY, f32::MIN);
     let image = vec![

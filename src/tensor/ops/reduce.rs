@@ -313,6 +313,15 @@ fn axis_reduce(
                     let g_kd = with_axis(g, axis, keepdim)?;
                     let xd = saved.get(ctx);
                     if ctx.creates_graph() {
+                        // No accelerator has a kernel for this, and a tensor is
+                        // never read back to the host behind the caller's back.
+                        if xd.device() != Device::Cpu {
+                            return Err(Error::unsupported(
+                                "differentiable gradient of prod",
+                                xd.device(),
+                                xd.dtype(),
+                            ));
+                        }
                         let wide = xd.dtype().accumulation_dtype();
                         let others = prod_derivative(&xd.to_dtype(wide)?, axis, &[])?;
                         let dx = g_kd.to_dtype(wide)?.mul(&others)?;
@@ -356,11 +365,13 @@ fn axis_reduce(
 ///
 /// The products of part of a line can leave the dtype's range where the answer
 /// does not, whatever order they are taken in, and so can the first derivative
-/// where the second does not. So a line is evaluated as one step on the host,
-/// in numbers whose exponent cannot overflow.
+/// where the second does not. So a line is evaluated in one step, in numbers
+/// whose exponent cannot overflow.
+///
+/// CPU tensors only, in their accumulation dtype.
 fn prod_derivative(x: &Tensor, axis: usize, slots: &[Tensor]) -> Result<Tensor> {
+    debug_assert_eq!(x.device(), Device::Cpu);
     let host = |t: &Tensor| -> Result<Vec<f64>> {
-        let t = t.detach().to_device(&Device::Cpu)?;
         match t.dtype() {
             DType::F64 => t.to_vec::<f64>(),
             _ => Ok(t.to_vec::<f32>()?.into_iter().map(f64::from).collect()),
@@ -907,10 +918,12 @@ impl Tensor {
     /// which would be `0/0` exactly where the interesting answer is.
     ///
     /// Under [`with_create_graph`](crate::BackwardOptions::with_create_graph)
-    /// it is computed on the host, on every device: that is where numbers with
-    /// enough range are, and without them higher derivatives would be lost to
-    /// intermediate overflow. The tensor is read back and the gradient uploaded
-    /// once per backward pass.
+    /// it is differentiable on the CPU only. On any other device that backward
+    /// pass is an [`Error::Unsupported`], and so is a transform in
+    /// [`func`](crate::func) that needs the gradient traced: one of second
+    /// order, or any whose function uses trainable parameters. Move the operand
+    /// first, `x.to_device(&Device::Cpu)?.prod(axis)?`, which gradients of every
+    /// order flow back through.
     ///
     /// ```
     /// use rstorch::{Device, Tensor};
