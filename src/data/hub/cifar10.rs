@@ -100,9 +100,9 @@ impl Cifar10 {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if the file cannot be read or is not gzip, and
-    /// [`Error::Data`] if it is not a tar archive holding every file of the
-    /// split, or as [`from_records`](Self::from_records).
+    /// [`Error::Io`] if the file cannot be opened. [`Error::Data`] if it is not
+    /// a gzipped tar archive holding every file of the split, or as
+    /// [`from_records`](Self::from_records).
     #[cfg(feature = "hub")]
     pub fn from_archive(path: impl AsRef<std::path::Path>, split: Cifar10Split) -> Result<Cifar10> {
         let file = std::io::BufReader::new(std::fs::File::open(path)?);
@@ -273,13 +273,18 @@ fn read_tar_members(archive: impl std::io::Read, wanted: &[&str]) -> Result<Vec<
     use std::io::Read as _;
     const BLOCK: u64 = 512;
 
+    let unreadable = |source: std::io::Error| {
+        let problem = match source.kind() {
+            std::io::ErrorKind::UnexpectedEof => "the archive is truncated",
+            _ => "the archive cannot be unpacked",
+        };
+        Error::data_with(format!("{problem}: {source}"), source)
+    };
     let mut archive = archive.take(MAX_UNPACKED_BYTES);
     let mut found: Vec<Option<Vec<u8>>> = vec![None; wanted.len()];
     while found.iter().any(Option::is_none) {
         let mut header = [0u8; BLOCK as usize];
-        archive
-            .read_exact(&mut header)
-            .map_err(|source| Error::data_with("the tar archive is truncated", source))?;
+        archive.read_exact(&mut header).map_err(unreadable)?;
         // The end of the archive is marked by blocks of zeros.
         if header == [0; BLOCK as usize] {
             break;
@@ -298,12 +303,12 @@ fn read_tar_members(archive: impl std::io::Read, wanted: &[&str]) -> Result<Vec<
         let read = match wanted.iter().position(|&wanted| wanted == name) {
             Some(slot) => {
                 let mut bytes = Vec::new();
-                let read = member.read_to_end(&mut bytes)? as u64;
+                let read = member.read_to_end(&mut bytes).map_err(unreadable)? as u64;
                 bytes.truncate(size as usize);
                 found[slot] = Some(bytes);
                 read
             }
-            None => std::io::copy(&mut member, &mut std::io::sink())?,
+            None => std::io::copy(&mut member, &mut std::io::sink()).map_err(unreadable)?,
         };
         if read != stored {
             return Err(Error::data(format!(
@@ -413,6 +418,11 @@ mod tests {
             assert!(read(&good[..900], &["b.bin"]).is_err());
             assert!(read(&good[..100], &["a.bin"]).is_err());
             assert!(read(&[b'x'; 512], &["a.bin"]).is_err());
+
+            let gzip = flate2::read::GzDecoder::new(&b"not gzip, whatever its name"[..]);
+            let error = read_tar_members(gzip, &["a.bin"]).unwrap_err();
+            assert!(matches!(error, Error::Data { .. }), "{error:?}");
+            assert!(error.to_string().contains("gzip"), "{error}");
         }
 
         /// Downloads 170 MB into the default cache, unless it is there.
