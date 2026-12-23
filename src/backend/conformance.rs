@@ -492,13 +492,13 @@ pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
     report
 }
 
-/// The ops that exist **only** in the CPU kernel set.
+/// The ops an accelerator may have no kernel for yet.
 ///
 /// Not a contract and not a capability declaration: a hole, written down.
-/// Metal, WGPU, and CUDA implement none of these and return
-/// [`Error::Unsupported`], so every row naming one would otherwise land in
-/// `Report::skipped` and fail all three lane tests, which require that set to
-/// be empty.
+/// A backend without them returns [`Error::Unsupported`], so every row naming
+/// one would otherwise land in `Report::skipped` and fail its lane test, which
+/// requires that set to be empty. WGPU is not held to this list: it declares
+/// what it has in `wgpu_supports`.
 ///
 /// This list *is* the record of that hole — it is the only place the crate
 /// admits it, so it is deliberately one explicit list of named variants rather

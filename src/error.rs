@@ -17,8 +17,8 @@
 //! `#[track_caller]` location on the operator sugar mean something, and it
 //! stays true if execution is ever deferred. The *execution* errors —
 //! [`Error::Unsupported`] and [`Error::Backend`] — surface at or before the
-//! next materialization instead: backends batch work (Metal encodes dispatches
-//! into a command buffer and flushes on a threshold), so a kernel failure can
+//! next materialization instead: backends batch work (Metal and WGPU encode
+//! dispatches into a command buffer and flush on a threshold), so a failure can
 //! be observed at a later `to_vec`, device transfer, save, or explicit
 //! [`Device::synchronize`](crate::Device::synchronize) rather than at the
 //! operation that queued it. Both carry `op`, so the failing operation is named
