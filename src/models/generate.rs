@@ -1,10 +1,13 @@
-//! Choosing tokens from logits: [`GenerateOptions`] and [`sample`].
+//! Choosing tokens from logits: [`GenerateOptions`], [`sample`], and the
+//! [`generate_tokens`] loop around them.
 //!
-//! Nothing here knows about a particular model. A sampler reads the logits on
-//! the host, so it behaves the same on every device.
+//! Nothing here knows about a particular model: the loop asks a closure for
+//! logits. Sampling reads them on the host, so it behaves the same on every
+//! device.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 use crate::dtype::{DType, Element};
 use crate::error::{Error, Result};
@@ -202,7 +205,7 @@ pub fn sample(
             ),
         });
     }
-    let mut values = host_values(logits)?;
+    let mut values = host_values(OP, logits)?;
     values
         .chunks_exact_mut(vocab)
         .enumerate()
@@ -213,8 +216,118 @@ pub fn sample(
         .collect()
 }
 
+/// Extend each row of `prompt` with sampled tokens, for any model that can turn
+/// token ids into logits.
+///
+/// `prompt` is a non-empty `I64` tensor `[batch, sequence]`. `next_logits`
+/// receives the ids the model has not seen yet, first the whole prompt and then
+/// one `[batch, 1]` tensor per step, and returns `[batch, sequence, vocab]`
+/// logits, of which only the last position is read. A model with a key/value
+/// cache keeps it in the closure. Keeping the sequence within the model's
+/// context length is also up to the caller.
+///
+/// `on_token` sees every token as it is chosen, with the row it belongs to,
+/// which is how a caller streams output. A row ends when it produces a stop
+/// token, when `on_token` returns [`ControlFlow::Break`] for it, or after
+/// [`max_new_tokens`](GenerateOptions::max_new_tokens). The token that ends a
+/// row is kept, so a last token that is a stop token tells why it ended.
+///
+/// The result holds the new ids of each row, without the prompt. Rows may differ
+/// in length: one that has ended draws nothing more from `rng` and is no longer
+/// reported, while the others continue.
+///
+/// # Errors
+///
+/// As [`sample`], plus [`Error::RankMismatch`] or [`Error::InvalidArg`] for a
+/// prompt or logits of the wrong shape, and whatever `next_logits` returns.
+///
+/// # Examples
+///
+/// ```
+/// use std::ops::ControlFlow;
+///
+/// use rstorch::models::{GenerateOptions, generate_tokens};
+/// use rstorch::{Device, Rng, Tensor};
+///
+/// // A "model" over five tokens that always continues n with n + 1.
+/// let model = |ids: &Tensor| ids.add_scalar(1.0)?.one_hot(5);
+/// let prompt = Tensor::from_vec(vec![0i64, 1], [1, 2], &Device::Cpu)?;
+/// let options = GenerateOptions::new(10).with_top_k(1).with_stop_tokens(&[4]);
+///
+/// let mut streamed = Vec::new();
+/// let mut on_token = |_row: usize, id: i64| {
+///     streamed.push(id);
+///     ControlFlow::Continue(())
+/// };
+/// let rows = generate_tokens(&prompt, &options, &mut Rng::seed(0), Some(&mut on_token), model)?;
+/// assert_eq!(rows, [[2, 3, 4]]);
+/// assert_eq!(streamed, [2, 3, 4]);
+/// # Ok::<(), rstorch::Error>(())
+/// ```
+pub fn generate_tokens(
+    prompt: &Tensor,
+    options: &GenerateOptions,
+    rng: &mut Rng,
+    mut on_token: Option<&mut dyn FnMut(usize, i64) -> ControlFlow<()>>,
+    mut next_logits: impl FnMut(&Tensor) -> Result<Tensor>,
+) -> Result<Vec<Vec<i64>>> {
+    const OP: &str = "generate_tokens";
+    options.validate(OP)?;
+    let (batch, prompt_len) = prompt.dims2()?;
+    if batch == 0 || prompt_len == 0 {
+        return Err(Error::InvalidArg {
+            op: OP,
+            msg: format!("the prompt must not be empty, got {}", prompt.shape()),
+        });
+    }
+
+    let mut rows: Vec<Vec<i64>> = prompt
+        .to_vec::<i64>()?
+        .chunks_exact(prompt_len)
+        .map(<[i64]>::to_vec)
+        .collect();
+    let mut ended = vec![false; batch];
+    let mut input = prompt.clone();
+    for _ in 0..options.max_new_tokens {
+        let logits = next_logits(&input)?;
+        let (got, positions, vocab) = logits.dims3()?;
+        if got != batch || positions == 0 || vocab == 0 {
+            return Err(Error::InvalidArg {
+                op: OP,
+                msg: format!(
+                    "expected non-empty [{batch}, sequence, vocab] logits, got {}",
+                    logits.shape()
+                ),
+            });
+        }
+        let mut logits = host_values(OP, &logits.narrow(1, positions - 1, 1)?)?;
+        for (row, logits) in logits.chunks_exact_mut(vocab).enumerate() {
+            if ended[row] {
+                continue;
+            }
+            let id = sample_row(OP, logits, &rows[row], options, rng)?;
+            rows[row].push(id);
+            let quit = on_token
+                .as_mut()
+                .is_some_and(|on_token| on_token(row, id).is_break());
+            ended[row] = quit || options.stop_tokens.contains(&id);
+        }
+        if ended.iter().all(|&ended| ended) {
+            break;
+        }
+        // An ended row repeats its last token, only to keep the batch
+        // rectangular.
+        let last = rows.iter().map(|row| row[row.len() - 1]).collect();
+        input = Tensor::from_vec(last, [batch, 1], &prompt.device())?;
+    }
+    Ok(rows
+        .into_iter()
+        .map(|mut row| row.split_off(prompt_len))
+        .collect())
+}
+
 /// The float tensor `logits` on the host, widened to `f64`.
-fn host_values(logits: &Tensor) -> Result<Vec<f64>> {
+fn host_values(op: &'static str, logits: &Tensor) -> Result<Vec<f64>> {
     fn read<T: Element + Into<f64>>(logits: &Tensor) -> Result<Vec<f64>> {
         Ok(logits.to_vec::<T>()?.into_iter().map(Into::into).collect())
     }
@@ -224,7 +337,7 @@ fn host_values(logits: &Tensor) -> Result<Vec<f64>> {
         DType::F32 => read::<f32>(logits),
         DType::F64 => logits.to_vec::<f64>(),
         other => Err(Error::InvalidArg {
-            op: "sample",
+            op,
             msg: format!("logits must have a float dtype, got {other}"),
         }),
     }

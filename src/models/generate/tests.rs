@@ -202,3 +202,76 @@ fn options_and_operands_out_of_range_are_errors() {
     assert_invalid(&row(&[]), &[], &options());
     assert_invalid(&logits.reshape([1, 1, 2]).unwrap(), &[], &options());
 }
+
+/// Logits that put all weight on `next(row)`, whatever the input.
+fn certain(batch: usize, vocab: usize, next: impl Fn(usize) -> usize) -> Result<Tensor> {
+    let mut logits = vec![0.0f32; batch * vocab];
+    for row in 0..batch {
+        logits[row * vocab + next(row)] = 1e3;
+    }
+    Tensor::from_vec(logits, [batch, 1, vocab], &Device::Cpu)
+}
+
+#[test]
+fn rows_end_independently_and_the_model_sees_only_new_ids() {
+    let prompt = Tensor::from_vec(vec![5i64, 5, 6, 6], [2, 2], &Device::Cpu).unwrap();
+    // Row 0 counts 0, 1, 2, ... and row 1 counts 3, 4, 5, ...
+    let (mut step, mut inputs, mut streamed) = (0, Vec::new(), Vec::new());
+    let mut on_token = |row: usize, id: i64| {
+        streamed.push((row, id));
+        if id == 5 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let options = GenerateOptions::new(9).with_stop_tokens(&[1, 8]);
+    let mut rng = Rng::seed(3);
+    let rows = generate_tokens(&prompt, &options, &mut rng, Some(&mut on_token), |ids| {
+        inputs.push(ids.to_vec::<i64>()?);
+        step += 1;
+        certain(2, 9, |row| step - 1 + 3 * row)
+    })
+    .unwrap();
+
+    // The stop token ends row 0 and the callback ends row 1; both are kept.
+    assert_eq!(rows, [vec![0, 1], vec![3, 4, 5]]);
+    assert_eq!(streamed, [(0, 0), (1, 3), (0, 1), (1, 4), (1, 5)]);
+    assert_eq!(inputs, [vec![5, 5, 6, 6], vec![0, 3], vec![1, 4]]);
+    // One draw per token, none for a row that has ended.
+    let mut expected = Rng::seed(3);
+    for _ in 0..5 {
+        expected.uniform(0.0, 1.0);
+    }
+    assert_eq!(rng.state(), expected.state());
+}
+
+#[test]
+fn the_penalty_counts_the_prompt_and_every_new_token() {
+    let prompt = Tensor::from_vec(vec![2i64], [1, 1], &Device::Cpu).unwrap();
+    let options = GenerateOptions::new(3)
+        .with_temperature(0.0)
+        .with_repetition_penalty(10.0);
+    let logits = Tensor::from_vec(vec![2.0f32, 3.0, 4.0, 1.0], [1, 1, 4], &Device::Cpu).unwrap();
+    let rows = generate_tokens(&prompt, &options, &mut Rng::seed(0), None, |_| {
+        Ok(logits.clone())
+    })
+    .unwrap();
+    assert_eq!(rows, [[1, 0, 3]]);
+}
+
+#[test]
+fn the_loop_rejects_bad_prompts_options_and_logits() {
+    let run = |prompt: &Tensor, options: &GenerateOptions, logits: Result<Tensor>| {
+        let mut logits = Some(logits);
+        generate_tokens(prompt, options, &mut Rng::seed(0), None, |_| {
+            logits.take().expect("one step at most")
+        })
+    };
+    let prompt = Tensor::from_vec(vec![0i64], [1, 1], &Device::Cpu).unwrap();
+    assert!(run(&prompt, &options(), certain(1, 3, |_| 0)).is_ok());
+    assert!(run(&prompt, &options(), certain(2, 3, |_| 0)).is_err());
+    assert!(run(&prompt, &options().with_top_p(2.0), certain(1, 3, |_| 0)).is_err());
+    let empty = prompt.narrow(1, 0, 0).unwrap();
+    assert!(run(&empty, &options(), certain(1, 3, |_| 0)).is_err());
+}

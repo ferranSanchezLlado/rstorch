@@ -1,11 +1,13 @@
 //! A config-driven decoder-only transformer with incremental KV caching.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
+use crate::models::generate::{GenerateOptions, generate_tokens};
 use crate::nn::{
     Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, init,
     scaled_dot_product_attention,
@@ -676,7 +678,8 @@ impl DecoderTransformer {
     ///
     /// The prompt populates the cache in one [`prefill`](Self::prefill); each
     /// generated token then attends to those cached projections. The returned
-    /// tensor has shape `[batch, prompt_len + max_new_tokens]`.
+    /// tensor has shape `[batch, prompt_len + max_new_tokens]`. For sampling,
+    /// stop tokens or streaming see [`generate_with`](Self::generate_with).
     ///
     /// # Errors
     ///
@@ -711,23 +714,7 @@ impl DecoderTransformer {
         max_new_tokens: usize,
         op: &'static str,
     ) -> Result<(Tensor, KvCache)> {
-        let (_batch, prompt_len) = checked_tokens(prompt, self.config.max_seq_len, op)?;
-        let total = prompt_len
-            .checked_add(max_new_tokens)
-            .ok_or_else(|| Error::InvalidArg {
-                op,
-                msg: "generated sequence length overflow".to_string(),
-            })?;
-        if total > self.config.max_seq_len {
-            return Err(Error::InvalidArg {
-                op,
-                msg: format!(
-                    "prompt plus generation is {total}, above max_seq_len {}",
-                    self.config.max_seq_len
-                ),
-            });
-        }
-
+        self.check_generation(prompt, max_new_tokens, op)?;
         let mut cache = self.empty_cache();
         let mut tokens = prompt.clone();
         let mut logits = self.prefill(prompt, &mut cache, Mode::EVAL)?;
@@ -737,6 +724,93 @@ impl DecoderTransformer {
             logits = self.logits_cached(&next, &mut cache, Mode::EVAL)?;
         }
         Ok((tokens, cache))
+    }
+
+    /// Sample up to [`max_new_tokens`](GenerateOptions::max_new_tokens) tokens
+    /// after each row of `prompt`, stopping early at a stop token.
+    ///
+    /// Returns the new ids of each row, without the prompt and including the
+    /// stop token that ended it, so rows may differ in length. `on_token` is
+    /// called with the row and the id of every token as soon as it is chosen;
+    /// returning [`ControlFlow::Break`] ends that row. See [`generate_tokens`]
+    /// for the details, and to generate from another kind of model.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArg`] if an option is out of range, the model produces a
+    /// logit that is NaN or infinite, or the prompt plus `max_new_tokens`
+    /// exceeds `max_seq_len`, even if a stop token would end the output before
+    /// that. Otherwise as [`prefill`](Self::prefill).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ops::ControlFlow;
+    ///
+    /// use rstorch::models::{DecoderTransformer, GenerateOptions, TransformerConfig};
+    /// use rstorch::{Device, Rng, Tensor};
+    ///
+    /// let mut rng = Rng::seed(0);
+    /// let config = TransformerConfig::new(16, 32, 4, 2, 1);
+    /// let mut model = DecoderTransformer::new(config, &Device::Cpu, &mut rng)?;
+    /// let prompt = Tensor::from_vec(vec![1i64, 2, 3], [1, 3], &Device::Cpu)?;
+    /// let options = GenerateOptions::new(20).with_temperature(0.8).with_top_k(5);
+    ///
+    /// let rows = model.generate_with(&prompt, &options, &mut rng, None)?;
+    /// assert_eq!(rows[0].len(), 20);
+    ///
+    /// // Print tokens as they arrive, and give up after three.
+    /// let mut count = 0;
+    /// let mut print = |_row: usize, id: i64| {
+    ///     print!("{id} ");
+    ///     count += 1;
+    ///     if count == 3 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    /// };
+    /// let rows = model.generate_with(&prompt, &options, &mut rng, Some(&mut print))?;
+    /// assert_eq!(rows[0].len(), 3);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn generate_with(
+        &mut self,
+        prompt: &Tensor,
+        options: &GenerateOptions,
+        rng: &mut Rng,
+        on_token: Option<&mut dyn FnMut(usize, i64) -> ControlFlow<()>>,
+    ) -> Result<Vec<Vec<i64>>> {
+        self.check_generation(
+            prompt,
+            options.max_new_tokens(),
+            "DecoderTransformer::generate_with",
+        )?;
+        let mut cache = self.empty_cache();
+        generate_tokens(prompt, options, rng, on_token, |ids| {
+            self.prefill(ids, &mut cache, Mode::EVAL)
+        })
+    }
+
+    /// Check that `prompt` is a batch of tokens with room for `max_new_tokens`
+    /// more, and return the total length.
+    fn check_generation(
+        &self,
+        prompt: &Tensor,
+        max_new_tokens: usize,
+        op: &'static str,
+    ) -> Result<usize> {
+        let max_seq_len = self.config.max_seq_len;
+        let (_batch, prompt_len) = checked_tokens(prompt, max_seq_len, op)?;
+        let total = prompt_len
+            .checked_add(max_new_tokens)
+            .ok_or_else(|| Error::InvalidArg {
+                op,
+                msg: "generated sequence length overflow".to_string(),
+            })?;
+        if total > max_seq_len {
+            return Err(Error::InvalidArg {
+                op,
+                msg: format!("prompt plus generation is {total}, above max_seq_len {max_seq_len}"),
+            });
+        }
+        Ok(total)
     }
 
     /// Atomically save model configuration and model tensor state in the
