@@ -5,8 +5,8 @@ use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
 use crate::backend::conformance::{self, Call, generated};
 use crate::backend::{FusedOp, View, dispatch};
 use crate::layout::Layout;
-use crate::nn::{Forward, Linear, Mode, Param};
-use crate::optim::AdamW;
+use crate::nn::{Forward, Linear, Mode, Module, Param, Visitor, VisitorMut};
+use crate::optim::{Adam, AdamW, Sgd};
 use crate::rng::Rng;
 use crate::{DType, Device, Error, Tensor};
 
@@ -239,6 +239,82 @@ fn subnormals_count_as_zero() {
     let Some(_lane) = hardware_lane() else { return };
     let zero = conformance::treats_subnormals_as_zero(METAL).unwrap();
     assert_eq!(zero, [true, true, true]);
+}
+
+/// Parameters that are views of a larger table: its head, its middle, and a
+/// transposed part. The dense one before them would be updated already if one of
+/// the others failed the step.
+struct Views {
+    params: [Param; 4],
+}
+
+impl Module for Views {
+    fn visit(&self, v: &mut Visitor) {
+        for (name, param) in ["dense", "head", "middle", "transposed"]
+            .iter()
+            .zip(&self.params)
+        {
+            v.param(name, param);
+        }
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        for (name, param) in ["dense", "head", "middle", "transposed"]
+            .iter()
+            .zip(&mut self.params)
+        {
+            v.param(name, param);
+        }
+    }
+}
+
+#[test]
+fn optimizers_step_parameters_that_are_views() {
+    type Step = Box<dyn FnMut(&mut Views, crate::Grads) -> crate::Result<()>>;
+    let Some(_lane) = hardware_lane() else { return };
+    let sgd = |mut opt: Sgd| -> Step { Box::new(move |model, grads| opt.step(model, grads)) };
+    let adam = |mut opt: Adam| -> Step { Box::new(move |model, grads| opt.step(model, grads)) };
+    let optimizer = |kind| match kind {
+        "Sgd" => sgd(Sgd::new(0.1)),
+        "Sgd with momentum" => sgd(Sgd::new(0.1).momentum(0.9)),
+        "Adam" => adam(Adam::new(0.1)),
+        _ => adam(AdamW::new(0.1, 0.01)),
+    };
+    let run = |kind, dtype, device: &Device| {
+        let table = small_integers(dtype, &[6, 5], device);
+        let mut model = Views {
+            params: [
+                table.contiguous().unwrap(),
+                table.narrow(0, 0, 2).unwrap(),
+                table.narrow(0, 2, 3).unwrap(),
+                table.narrow(0, 1, 4).unwrap().transpose(0, 1).unwrap(),
+            ]
+            .map(Param::new),
+        };
+        let mut step = optimizer(kind);
+        for _ in 0..3 {
+            let terms = model.params.each_ref().map(|param| {
+                let x = param.get(Mode::TRAIN);
+                x.mul(&x).unwrap().sum_all().unwrap()
+            });
+            let [a, b, c, d] = &terms;
+            let loss = a.add(b).unwrap().add(c).unwrap().add(d).unwrap();
+            step(&mut model, loss.backward().unwrap()).unwrap();
+        }
+        (table, model.params.map(|param| param.value().clone()))
+    };
+    for kind in ["Sgd", "Sgd with momentum", "Adam", "AdamW"] {
+        for dtype in [DType::F32, DType::F16] {
+            let (cpu_table, cpu) = run(kind, dtype, &Device::Cpu);
+            let (metal_table, metal) = run(kind, dtype, &METAL);
+            let tol = if dtype == DType::F16 { 2e-3 } else { 1e-5 };
+            for (at, (c, m)) in cpu.iter().zip(&metal).enumerate() {
+                assert_eq!(c.shape(), m.shape());
+                assert_floats_match(&format!("{kind} {dtype} parameter {at}"), c, m, tol);
+            }
+            assert_floats_match("the table itself", &cpu_table, &metal_table, 0.0);
+        }
+    }
 }
 
 /// A documented divergence from the CPU, which adds F32 values in F64: here they

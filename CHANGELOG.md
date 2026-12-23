@@ -288,6 +288,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `tanh` on WGPU over Metal is 1 for large positive inputs. It was 0 around 44
   and NaN from 44.5 up, in both F32 and F16. Its gradient and everything built
   on it, such as `Rnn`, `Lstm` and `Gru`, were affected.
+- `Sgd`, `Adam` and `AdamW` on Metal can step an `F32` parameter that is the head
+  of a larger tensor, such as `Param::new(table.narrow(0, 0, 4)?)`. The step
+  failed with an `Error::Backend` after updating the parameters before it, and
+  read past the end of the gradient.
 - `argmax` and `argmin` of `F16` values on WGPU over Metal select the first NaN,
   as they do in `F32` and on the other devices. They used to ignore every NaN
   after the first element.

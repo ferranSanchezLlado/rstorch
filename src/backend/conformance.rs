@@ -766,10 +766,6 @@ fn known_bug(device: Device, case: &Case) -> Option<&'static str> {
                 (inv_std.layout.strides() != dense.strides())
                     .then_some("the backward row kernels ignore the strides of `inv_std`")
             }
-            (Call::Fused(FusedOp::SgdStep | FusedOp::AdamStep, _), operands) => operands
-                .iter()
-                .any(|o| o.layout.is_contiguous() && o.host.len() != o.layout.num_elements())
-                .then_some("the optimizer steps run over whole buffers instead of the views"),
             _ => None,
         };
     }
@@ -1253,6 +1249,32 @@ fn push_fused(cases: &mut Vec<Case>) {
             ],
         ));
     }
+
+    // The parameter is the head of a longer buffer, and the gradient is not: a
+    // kernel sized by the buffer returns too much and reads past the gradient.
+    let head = || {
+        let layout = Layout::contiguous([2]).expect("conformance table: head layout");
+        floats_strided(DType::F32, &[1.0, 2.0, 3.0, 4.0], layout)
+    };
+    let two = |data: &[f32; 2]| f32s(&[2], data);
+    cases.push(Case::new(
+        "fused.SgdStep.f32.head_of_a_buffer".to_string(),
+        Call::Fused(FusedOp::SgdStep, vec![0.1, 0.9, 0.01]),
+        vec![head(), two(&[0.5, -1.0]), two(&[0.1, 0.2])],
+    ));
+    cases.push(Case::new(
+        "fused.AdamStep.f32.head_of_a_buffer".to_string(),
+        Call::Fused(
+            FusedOp::AdamStep,
+            vec![0.1, 0.9, 0.999, 1e-8, 0.0, 0.19, 0.002, 0.0],
+        ),
+        vec![
+            head(),
+            two(&[0.5, -1.0]),
+            two(&[0.1, 0.2]),
+            two(&[0.2, 0.3]),
+        ],
+    ));
 
     // The non-float dtypes: every fused variant must decline them *loudly*,
     // which is the `FloatAcc` gate working. A backend that quietly computed
@@ -2391,11 +2413,6 @@ fn push_known_bugs(cases: &mut Vec<Case>) {
         let name = name.to_owned();
         cases.push(Case::with_outcome(name, call, operands, Outcome::KnownBug));
     };
-    // The first `len` elements of a longer buffer.
-    let head = |data: &[f32], len: usize| {
-        let layout = Layout::contiguous([len]).expect("conformance table: head layout");
-        floats_strided(DType::F32, data, layout)
-    };
     let one_std = Layout::from_parts(Shape::from([2, 1]), Box::from([0usize, 1]), 0)
         .expect("conformance table: broadcast statistics layout");
     push(
@@ -2406,24 +2423,6 @@ fn push_known_bugs(cases: &mut Vec<Case>) {
             f32s(&[2, 1], &[1.0, 1.0]),
             floats_strided(DType::F32, &[2.0, 0.5], one_std),
             f32s(&[1], &[1.0]),
-        ],
-    );
-    push(
-        "fused.SgdStep.f32.head_of_a_buffer",
-        Call::Fused(FusedOp::SgdStep, vec![0.1, 0.0, 0.0]),
-        vec![head(&[1.0, 2.0, 3.0], 1), f32s(&[1], &[0.5])],
-    );
-    push(
-        "fused.AdamStep.f32.head_of_a_buffer",
-        Call::Fused(
-            FusedOp::AdamStep,
-            vec![0.1, 0.9, 0.999, 1e-8, 0.0, 0.19, 0.002, 0.0],
-        ),
-        vec![
-            head(&[1.0, 2.0, 3.0], 1),
-            f32s(&[1], &[0.5]),
-            f32s(&[1], &[0.1]),
-            f32s(&[1], &[0.2]),
         ],
     );
 }
