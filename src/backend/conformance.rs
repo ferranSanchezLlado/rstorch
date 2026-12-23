@@ -688,20 +688,17 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
 /// for the fix. A row that starts matching fails the lane until its entry here
 /// is deleted.
 fn known_divergence(device: Device, name: &str) -> bool {
-    match device {
-        // The contiguous last-axis scatter kernel is chosen without checking
-        // that the index grid has as many rows as the destination, and wraps
-        // around the grid for the rest.
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        Device::Metal(_) => matches!(
+    // Metal's contiguous last-axis scatter kernel is chosen without checking
+    // that the index grid has as many rows as the destination, and wraps
+    // around the grid for the rest.
+    device.to_string().starts_with("metal")
+        && matches!(
             name,
             "scatter_add.f16.small_grid.axis1"
                 | "scatter_add.f32.small_grid.axis1"
                 | "scatter_add.f16.empty_grid"
                 | "scatter_add.f32.empty_grid"
-        ),
-        _ => false,
-    }
+        )
 }
 
 /// Run the suite against the backend registered for `device`.
