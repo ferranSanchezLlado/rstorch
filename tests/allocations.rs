@@ -6,8 +6,8 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rstorch::lazy::{Fusion, set_fusion};
+use rstorch::prelude::*;
 use rstorch::testing::{CountingAllocator, allocation_stats, reset_allocation_stats};
-use rstorch::{Device, Tensor};
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
@@ -20,6 +20,16 @@ const HARNESS_NOISE: usize = 64 << 10;
 
 fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The most bytes `run` had live at once, on top of those live before it.
+fn peak_of<T>(run: impl FnOnce() -> T) -> usize {
+    let before = allocation_stats().live_bytes;
+    reset_allocation_stats();
+    let result = run();
+    let peak = allocation_stats().peak_bytes;
+    drop(result);
+    peak.saturating_sub(before)
 }
 
 #[test]
@@ -95,4 +105,23 @@ fn dropped_lazy_chains_leave_no_live_bytes() {
         after.abs_diff(before) < HARNESS_NOISE,
         "live bytes grew from {before} to {after} over 20000 dropped nodes"
     );
+}
+
+/// The causal mask of a cached step covers the new positions, not the square of
+/// everything cached: a long prompt fed in chunks would pay that every time.
+#[test]
+fn extending_a_long_cache_allocates_for_the_new_rows_only() {
+    let _serial = serial();
+    const CONTEXT: usize = 1024;
+    let config = TransformerConfig::new(8, CONTEXT, 4, 1, 1).with_feed_forward_dim(4);
+    let mut model = DecoderTransformer::new(config, &Device::Cpu, &mut Rng::seed(0)).unwrap();
+    let ids = Tensor::zeros([1, CONTEXT], DType::I64, &Device::Cpu).unwrap();
+    let mut cache = model.empty_cache();
+    let prompt = ids.narrow(1, 0, CONTEXT - 2).unwrap();
+    model.prefill(&prompt, &mut cache, Mode::EVAL).unwrap();
+
+    let next = ids.narrow(1, 0, 2).unwrap();
+    let peak = peak_of(|| model.prefill(&next, &mut cache, Mode::EVAL).unwrap());
+    assert_eq!(cache.len(), CONTEXT);
+    assert!(peak < CONTEXT * CONTEXT / 2, "{peak} bytes for two tokens");
 }

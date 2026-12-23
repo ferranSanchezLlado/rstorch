@@ -592,7 +592,7 @@ impl DecoderTransformer {
         // The new positions are the last rows of the full causal mask: each is
         // blocked from what comes after it. A single one needs no mask.
         let mask = if sequence > 1 {
-            Some(Tensor::causal_mask(end, &device)?.narrow(0, start, sequence)?)
+            Some(Tensor::causal_mask_from(start, end, &device)?)
         } else {
             None
         };

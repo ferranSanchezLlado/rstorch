@@ -352,18 +352,26 @@ impl Tensor {
     /// As [`index_range`](Self::index_range): [`Error::InvalidArg`] if `t`
     /// is not exactly representable as an `f64` range bound.
     pub fn causal_mask(t: usize, device: &Device) -> Result<Tensor> {
+        Tensor::causal_mask_from(0, t, device)
+    }
+
+    /// The rows `start..t` of [`causal_mask`](Tensor::causal_mask), without
+    /// building the ones before them: what queries that follow `start` cached
+    /// positions need.
+    pub(crate) fn causal_mask_from(start: usize, t: usize, device: &Device) -> Result<Tensor> {
         let positions = Tensor::index_range(t, device)?;
-        let square = Shape::from([t, t]);
+        let rows = positions.layout().narrow(0, start, t - start)?;
+        let shape = Shape::from([t - start, t]);
         // Query index down the rows, key index across the columns: two
         // zero-copy stride-0 views of the same `[t]` buffer.
-        let queries = positions.layout().unsqueeze(1)?.broadcast_to(&square)?;
-        let keys = positions.layout().unsqueeze(0)?.broadcast_to(&square)?;
+        let queries = rows.unsqueeze(1)?.broadcast_to(&shape)?;
+        let keys = positions.layout().unsqueeze(0)?.broadcast_to(&shape)?;
         let storage = dispatch::backend(*device).compare(
             CmpOp::Gt,
             View::ready(positions.storage(), &keys)?,
             View::ready(positions.storage(), &queries)?,
         )?;
-        Ok(Tensor::from_parts(storage, Layout::contiguous(square)?))
+        Ok(Tensor::from_parts(storage, Layout::contiguous(shape)?))
     }
 
     // ---- triangular masks, one-hot, flip, sort -----------------------
