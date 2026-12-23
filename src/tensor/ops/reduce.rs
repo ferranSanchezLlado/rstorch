@@ -272,65 +272,66 @@ fn axis_reduce(
         require_non_empty(op, x, axis)?;
     }
     let out = reduce_values(op, kind, x, axis, keepdim)?;
-    let src_dims = x.dims().to_vec();
-    let backward: BackwardFn = match kind {
-        ReduceOp::Sum => {
-            Box::new(move |g| Ok(vec![Some(spread(g, axis, keepdim, &src_dims, None)?)]))
+    let od = out.clone();
+    Ok(record(op, out, &[x], |_| -> BackwardFn {
+        let src_dims = x.dims().to_vec();
+        match kind {
+            ReduceOp::Sum => {
+                Box::new(move |_, g| Ok(vec![Some(spread(g, axis, keepdim, &src_dims, None)?)]))
+            }
+            ReduceOp::Mean => {
+                let scale = 1.0 / src_dims[axis] as f64;
+                Box::new(move |_, g| {
+                    Ok(vec![Some(spread(
+                        g,
+                        axis,
+                        keepdim,
+                        &src_dims,
+                        Some(scale),
+                    )?)])
+                })
+            }
+            ReduceOp::Max | ReduceOp::Min => {
+                let xd = x.detach();
+                Box::new(move |_, g| Ok(vec![Some(route_to_extrema(g, &xd, &od, axis, keepdim)?)]))
+            }
+            // ∂∏/∂xₖ = ∏_{j≠k} xⱼ. A product is multilinear, so that is finite
+            // everywhere — including at a zero, where it is generally *not* zero.
+            // Dividing the whole product by xₖ computes it only when the line
+            // holds no zero; at a zero that division is 0/0. So the leave-one-out
+            // product is built directly: multiply the non-zero elements, then
+            // pick per element on how many zeros the line has — none (every
+            // position gets ∏/xₖ), exactly one (only the zero position gets the
+            // product of the others), or two or more (every position gets zero,
+            // since every leave-one-out product still contains a zero).
+            ReduceOp::Prod => {
+                let xd = x.detach();
+                Box::new(move |_, g| {
+                    let g_kd = with_axis(g, axis, keepdim)?;
+                    let ones = xd.ones_like()?;
+                    let zeros = xd.zeros_like()?;
+                    let is_zero = xd.eq(&zeros)?;
+                    // Zeros replaced by the multiplicative identity: the product
+                    // of this is ∏ over the non-zero elements, and dividing by it
+                    // is always safe.
+                    let safe = is_zero.where_cond(&ones, &xd)?;
+                    let nonzero_prod = reduce_values(op, ReduceOp::Prod, &safe, axis, true)?;
+                    // Counted in the accumulation dtype so a long f16/bf16 line
+                    // cannot round its own zero count.
+                    let wide = xd.to_dtype(xd.dtype().accumulation_dtype())?;
+                    let indicator = is_zero.where_cond(&wide.ones_like()?, &wide.zeros_like()?)?;
+                    let count = reduce_values(op, ReduceOp::Sum, &indicator, axis, true)?;
+                    let exactly_one = count.eq(&count.ones_like()?)?;
+                    let none = count.eq(&count.zeros_like()?)?;
+                    let keep = is_zero.where_cond(
+                        &exactly_one.where_cond(&ones, &zeros)?,
+                        &none.where_cond(&ones, &zeros)?,
+                    )?;
+                    Ok(vec![Some(g_kd.mul(&nonzero_prod)?.div(&safe)?.mul(&keep)?)])
+                })
+            }
         }
-        ReduceOp::Mean => {
-            let scale = 1.0 / src_dims[axis] as f64;
-            Box::new(move |g| {
-                Ok(vec![Some(spread(
-                    g,
-                    axis,
-                    keepdim,
-                    &src_dims,
-                    Some(scale),
-                )?)])
-            })
-        }
-        ReduceOp::Max | ReduceOp::Min => {
-            let xd = x.detach();
-            let od = out.detach();
-            Box::new(move |g| Ok(vec![Some(route_to_extrema(g, &xd, &od, axis, keepdim)?)]))
-        }
-        // ∂∏/∂xₖ = ∏_{j≠k} xⱼ. A product is multilinear, so that is finite
-        // everywhere — including at a zero, where it is generally *not* zero.
-        // Dividing the whole product by xₖ computes it only when the line
-        // holds no zero; at a zero that division is 0/0. So the leave-one-out
-        // product is built directly: multiply the non-zero elements, then
-        // pick per element on how many zeros the line has — none (every
-        // position gets ∏/xₖ), exactly one (only the zero position gets the
-        // product of the others), or two or more (every position gets zero,
-        // since every leave-one-out product still contains a zero).
-        ReduceOp::Prod => {
-            let xd = x.detach();
-            Box::new(move |g| {
-                let g_kd = with_axis(g, axis, keepdim)?;
-                let ones = xd.ones_like()?;
-                let zeros = xd.zeros_like()?;
-                let is_zero = xd.eq(&zeros)?;
-                // Zeros replaced by the multiplicative identity: the product
-                // of this is ∏ over the non-zero elements, and dividing by it
-                // is always safe.
-                let safe = is_zero.where_cond(&ones, &xd)?;
-                let nonzero_prod = reduce_values(op, ReduceOp::Prod, &safe, axis, true)?;
-                // Counted in the accumulation dtype so a long f16/bf16 line
-                // cannot round its own zero count.
-                let wide = xd.to_dtype(xd.dtype().accumulation_dtype())?;
-                let indicator = is_zero.where_cond(&wide.ones_like()?, &wide.zeros_like()?)?;
-                let count = reduce_values(op, ReduceOp::Sum, &indicator, axis, true)?;
-                let exactly_one = count.eq(&count.ones_like()?)?;
-                let none = count.eq(&count.zeros_like()?)?;
-                let keep = is_zero.where_cond(
-                    &exactly_one.where_cond(&ones, &zeros)?,
-                    &none.where_cond(&ones, &zeros)?,
-                )?;
-                Ok(vec![Some(g_kd.mul(&nonzero_prod)?.div(&safe)?.mul(&keep)?)])
-            })
-        }
-    };
-    Ok(record(op, out, &[x], backward))
+    }))
 }
 
 /// Reduce every axis to a rank-0 scalar, one axis at a time from the last to
@@ -797,13 +798,10 @@ impl Tensor {
         let Some(out) = try_fused_softmax(self, ax)? else {
             return composed_softmax(OP, self, ax);
         };
-        let y = out.detach();
-        Ok(record(
-            OP,
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(softmax_backward(g, &y, ax)?)])),
-        ))
+        let y = out.clone();
+        Ok(record(OP, out, &[self], |_| {
+            move |_, g| Ok(vec![Some(softmax_backward(g, &y, ax)?)])
+        }))
     }
 
     /// Log-softmax over `axis`: `(xᵢ − max x) − ln Σ exp(x − max x)`.
