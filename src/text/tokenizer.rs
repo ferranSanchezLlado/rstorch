@@ -679,8 +679,10 @@ fn load_vocabulary<V: DeserializeOwned, T>(
 /// the number of entries each byte of the file stands for.
 pub(super) fn read_file(path: &Path, cost: fn(u8) -> usize) -> Result<Vec<u8>> {
     let bytes = read_capped(path, MAX_FILE_BYTES as u64).map_err(|err| match err {
-        Error::Io(_) => err,
-        err => Error::tokenizer_with(format!("cannot read {}", path.display()), err),
+        Error::Persistence { msg, .. } => {
+            Error::tokenizer(format!("cannot read {}: {msg}", path.display()))
+        }
+        err => err,
     })?;
     check_size(path, &bytes, cost, MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
     Ok(bytes)
@@ -886,8 +888,22 @@ mod tests {
     fn device_files_are_refused_unread() {
         let error = CharTokenizer::load("/dev/zero").unwrap_err();
         assert!(matches!(error, Error::Tokenizer { .. }), "{error:?}");
-        let cause = std::error::Error::source(&error).unwrap().to_string();
-        assert!(cause.contains("not a regular file"), "{cause}");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused_with_the_limit() {
+        let name = format!("rstorch-oversized-{}.json", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Sparse, and refused by its length alone.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_FILE_BYTES as u64 + 1).unwrap();
+        let error = CharTokenizer::load(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(error, Error::Tokenizer { .. }), "{error:?}");
+        let error = error.to_string();
+        assert!(error.contains(&MAX_FILE_BYTES.to_string()), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
     }
 
     #[test]
