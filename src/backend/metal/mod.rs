@@ -16,7 +16,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState, MTLCopyAllDevices,
-    MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
 use crate::backend::{
@@ -145,6 +145,9 @@ struct Context {
     raw: MetalDevice,
     queue: MetalCommandQueue,
     library: MetalLibrary,
+    /// Whether the GPU multiplies `simdgroup` matrices, which the `gemm`
+    /// shaders are built on. Without it matmul uses the tiled kernel.
+    simdgroup_matrix: bool,
     pipelines: Mutex<HashMap<PipelineKey, Arc<MetalPipeline>>>,
     submission: Mutex<Submission>,
     pool: Mutex<BufferPool>,
@@ -172,12 +175,16 @@ struct Context {
 /// no incorrect value can be observed in the meantime: the host cannot see any
 /// result without passing through the check.
 ///
-/// The shader's own per-thread guards are unchanged and still clamp reads, so a
+/// The shader's own per-thread guards refuse a bad index as well, so a
 /// bad index is never a memory-safety question — only a reporting one.
 struct Validation {
-    /// Two `i64` per slot — `[failed, offending_index]` — written by the
-    /// validation kernel at a per-slot byte offset. Fixed capacity so it is
-    /// never reallocated while a command buffer still references it.
+    /// One `u32` per slot: the first failing position, or [`NO_FAILURE`].
+    /// Fixed capacity so it is never reallocated while a command buffer still
+    /// references it.
+    ///
+    /// Every slot not in `pending` holds [`NO_FAILURE`]. The kernel only ever
+    /// lowers a slot, so [`collect_validations`] restores that before releasing
+    /// one, while the queue is drained and nothing on the GPU can be using it.
     status: Arc<MetalBuffer>,
     /// Host-side descriptors, one per encoded slot, in program order.
     pending: Vec<PendingValidation>,
@@ -188,14 +195,19 @@ struct PendingValidation {
     op: &'static str,
     axis: usize,
     bound: usize,
+    /// The checked indices. Holding the buffer keeps the allocator from
+    /// recycling it before a failing position is turned back into its value.
+    indices: Arc<MetalBuffer>,
+    layout: Layout,
 }
 
 /// Slots in the validation status buffer. Reaching this many un-read checks
 /// forces an early drain, which simply restores the old synchronous cost for
 /// that one op rather than losing a verdict.
 const VALIDATION_SLOTS: usize = 256;
-/// Bytes per slot: two `i64`.
-const VALIDATION_SLOT_BYTES: u64 = 16;
+/// The value of a slot whose check has not failed. Never a position: a dispatch
+/// is capped at [`MAX_GRID_SIZE`] threads.
+const NO_FAILURE: u32 = u32::MAX;
 
 struct Submission {
     open: Option<OpenBuffer>,
@@ -258,7 +270,14 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
                 format!("invalid Metal device ordinal {ordinal}; no such device is available")
             })?
             .into();
+        // Every Apple-silicon Mac. Intel Macs and virtual machines are not in
+        // this family and may accept a shader they cannot run, so they also get
+        // the language version that keeps the newer atomics out.
+        let apple7 = raw.supportsFamily(MTLGPUFamily::Apple7);
         let options = MTLCompileOptions::new();
+        if !apple7 {
+            options.setLanguageVersion(MTLLanguageVersion::Version2_3);
+        }
         let source = NSString::from_str(SOURCE);
         let library: MetalLibrary = raw
             .newLibraryWithSource_options_error(&source, Some(&options))
@@ -268,19 +287,28 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             .newCommandQueue()
             .ok_or_else(|| "Metal failed to create a command queue".to_owned())?
             .into();
-        let status = Arc::new(
-            raw.newBufferWithLength_options(
-                VALIDATION_SLOTS * VALIDATION_SLOT_BYTES as usize,
+        let status: MetalBuffer = raw
+            .newBufferWithLength_options(
+                VALIDATION_SLOTS * size_of::<u32>(),
                 MTLResourceOptions::StorageModeShared,
             )
             .ok_or_else(|| "Metal failed to allocate the validation buffer".to_owned())?
-            .into(),
-        );
+            .into();
+        // SAFETY: a shared buffer of exactly this many `u32`s that no command
+        // buffer has seen yet.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                status.contents().cast::<u32>().as_ptr(),
+                VALIDATION_SLOTS,
+            )
+        }
+        .fill(NO_FAILURE);
         Ok(Arc::new(Context {
             ordinal,
             raw,
             queue,
             library,
+            simdgroup_matrix: apple7,
             pipelines: Mutex::new(HashMap::new()),
             submission: Mutex::new(Submission {
                 open: None,
@@ -288,7 +316,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             }),
             pool: Mutex::new(BufferPool::default()),
             validation: Mutex::new(Validation {
-                status,
+                status: Arc::new(status),
                 pending: Vec::new(),
             }),
         }))
@@ -724,6 +752,11 @@ fn checked_product(op: &'static str, values: impl IntoIterator<Item = usize>) ->
 }
 
 fn set_bytes<T>(encoder: &MetalEncoderRef, index: u64, values: &[T]) {
+    if values.is_empty() {
+        // A rank-0 layout or an unbatched matmul. The shader reads none of it,
+        // but Metal requires every declared argument to be bound.
+        return set_bytes(encoder, index, &[0u64]);
+    }
     let bytes = NonNull::new(values.as_ptr().cast::<c_void>().cast_mut())
         .expect("slice pointers are non-null");
     // SAFETY: `bytes` is valid for the supplied length and Metal copies it
@@ -731,6 +764,12 @@ fn set_bytes<T>(encoder: &MetalEncoderRef, index: u64, values: &[T]) {
     unsafe {
         encoder.setBytes_length_atIndex(bytes, std::mem::size_of_val(values), index as usize);
     }
+}
+
+/// Pass a dims or strides slice as the shader's `ulong` array.
+fn set_words(encoder: &MetalEncoderRef, index: u64, values: &[usize]) {
+    let words: Vec<u64> = values.iter().map(|&value| value as u64).collect();
+    set_bytes(encoder, index, &words);
 }
 
 fn layout_args(encoder: &MetalEncoderRef, start: u64, layout: &Layout) {
@@ -754,6 +793,16 @@ fn layout_args(encoder: &MetalEncoderRef, start: u64, layout: &Layout) {
     }
     set_bytes(encoder, start + 2, &[layout.rank() as u32]);
     set_bytes(encoder, start + 3, &[layout.offset() as u64]);
+}
+
+/// The host twin of the shader's `view_offset`.
+fn storage_index(layout: &Layout, mut logical: usize) -> usize {
+    let mut at = layout.offset();
+    for (&dim, &stride) in layout.dims().iter().zip(layout.strides()).rev() {
+        at += logical % dim * stride;
+        logical /= dim;
+    }
+    at
 }
 
 fn is_row_major(layout: &Layout) -> bool {
@@ -802,8 +851,7 @@ fn op_code_binary(op: BinaryOp) -> u32 {
         BinaryOp::Div => 3,
         BinaryOp::Maximum => 4,
         BinaryOp::Minimum => 5,
-        // No Metal shader; every caller declines `Pow` before reaching here.
-        BinaryOp::Pow => unreachable!("guarded by the caller"),
+        BinaryOp::Pow => 6,
     }
 }
 
@@ -818,17 +866,14 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         UnaryOp::Sigmoid => 6,
         UnaryOp::Neg => 7,
         UnaryOp::Abs => 8,
+        UnaryOp::Sign => 9,
+        UnaryOp::Recip => 10,
+        UnaryOp::Floor => 11,
+        UnaryOp::Ceil => 12,
+        UnaryOp::Round => 13,
+        UnaryOp::Erf => 14,
         // No Metal shader; `unary` declines these before reaching here.
-        UnaryOp::Sign
-        | UnaryOp::Recip
-        | UnaryOp::Floor
-        | UnaryOp::Ceil
-        | UnaryOp::Round
-        | UnaryOp::Erf
-        | UnaryOp::Softplus
-        | UnaryOp::Expm1 => {
-            unreachable!("guarded by the caller")
-        }
+        UnaryOp::Softplus | UnaryOp::Expm1 => unreachable!("guarded by the caller"),
     }
 }
 
@@ -950,20 +995,25 @@ fn validate_indices(
             continue;
         }
 
-        let slot = validation.pending.len();
         let status = Arc::clone(&validation.status);
-        let offset = slot as u64 * VALIDATION_SLOT_BYTES;
-        let result = encode(&context, &pipe, 1, &[&input.buffer, &status], |encoder| {
+        let offset = (validation.pending.len() * size_of::<u32>()) as u64;
+        let len = indices.layout().num_elements();
+        let resources = [&input.buffer, &status];
+        let result = encode(&context, &pipe, len, &resources, |encoder| {
             encoder.set_buffer(0, Some(&input.buffer), 0);
             encoder.set_buffer(1, Some(&status), offset);
             layout_args(encoder, 2, indices.layout());
-            set_bytes(encoder, 6, &[indices.layout().num_elements() as u64]);
+            set_bytes(encoder, 6, &[len as u64]);
             set_bytes(encoder, 7, &[bound as u64]);
         });
         if result.is_ok() {
-            validation
-                .pending
-                .push(PendingValidation { op, axis, bound });
+            validation.pending.push(PendingValidation {
+                op,
+                axis,
+                bound,
+                indices: Arc::clone(&input.buffer),
+                layout: indices.layout().clone(),
+            });
         }
         return result;
     }
@@ -979,31 +1029,35 @@ fn collect_validations(validation: &mut Validation) -> Result<()> {
     if validation.pending.is_empty() {
         return Ok(());
     }
-    // SAFETY: `status` is a `StorageModeShared` buffer of exactly
-    // `VALIDATION_SLOTS * 2` `i64`s, so `contents()` is a non-null,
-    // CPU-readable, 8-byte-aligned pointer to that many elements. The caller
-    // has waited for every command buffer to complete, so the GPU is no longer
-    // writing it, and the slice does not outlive the borrow of `validation`.
-    // Only the first `pending.len()` slots have been written by a kernel; the
-    // loop below reads no further.
-    let words = unsafe {
-        std::slice::from_raw_parts(
-            validation.status.contents().cast::<i64>().as_ptr(),
-            VALIDATION_SLOTS * 2,
+    let pending = std::mem::take(&mut validation.pending);
+    // SAFETY: `status` is a `StorageModeShared` buffer of `VALIDATION_SLOTS`
+    // `u32`s, and `pending` never outgrows it. The caller has waited for every
+    // command buffer to complete and still holds the validation lock, without
+    // which no new check can be encoded, so nothing else touches the slots.
+    let slots = unsafe {
+        std::slice::from_raw_parts_mut(
+            validation.status.contents().cast::<u32>().as_ptr(),
+            pending.len(),
         )
     };
-    let failure = validation
-        .pending
+    let failure = pending
         .iter()
-        .enumerate()
-        .find(|(slot, _)| words[slot * 2] != 0)
-        .map(|(slot, check)| Error::IndexOutOfBounds {
-            op: check.op,
-            index: words[slot * 2 + 1],
-            axis: check.axis,
-            size: check.bound,
+        .zip(&*slots)
+        .find(|&(_, &position)| position != NO_FAILURE)
+        .map(|(check, &position)| {
+            let at = storage_index(&check.layout, position as usize);
+            // SAFETY: `position` is a logical index the kernel read through this
+            // same layout, so `at` is in bounds of the retained `i64` buffer,
+            // which no completed or future command writes.
+            let index = unsafe { check.indices.contents().cast::<i64>().add(at).read() };
+            Error::IndexOutOfBounds {
+                op: check.op,
+                index,
+                axis: check.axis,
+                size: check.bound,
+            }
         });
-    validation.pending.clear();
+    slots.fill(NO_FAILURE);
     failure.map_or(Ok(()), Err)
 }
 
@@ -1131,6 +1185,26 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
             .filter(|&i| rb[i] != 1)
             .map_or(0, |i| rhs.strides()[i] as u64);
     }
+    // Fold batch axes the rhs is broadcast over into the rows when the lhs
+    // walks them as one run: `[B, S, D] @ [D, E]`, every `Linear`, is a single
+    // `[B * S, D]` product rather than `B` small ones.
+    let mut rows = m as u64;
+    let mut row_stride = lhs.strides()[lr - 2] as u64;
+    while let (Some(&dim), Some(&step), Some(&0)) =
+        (batch.last(), lhs_batch.last(), rhs_batch.last())
+    {
+        if dim != 1 {
+            if rows == 1 {
+                row_stride = step;
+            } else if step != rows * row_stride {
+                break;
+            }
+            rows *= dim;
+        }
+        batch.pop();
+        lhs_batch.pop();
+        rhs_batch.pop();
+    }
     let batches = batch.iter().try_fold(1usize, |count, &dim| {
         count
             .checked_mul(dim as usize)
@@ -1140,7 +1214,7 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
             })
     })?;
     let len = batches
-        .checked_mul(m)
+        .checked_mul(rows as usize)
         .and_then(|value| value.checked_mul(n))
         .ok_or_else(|| Error::InvalidArg {
             op: "matmul",
@@ -1151,12 +1225,12 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
         lhs_batch,
         rhs_batch,
         params: [
-            m as u64,
+            rows,
             k as u64,
             n as u64,
             lhs.offset() as u64,
             rhs.offset() as u64,
-            lhs.strides()[lr - 2] as u64,
+            row_stride,
             lhs.strides()[lr - 1] as u64,
             rhs.strides()[rr - 2] as u64,
             rhs.strides()[rr - 1] as u64,
@@ -1474,7 +1548,8 @@ impl MetalBackend {
         encode(&context, &pipe, p.len, &resources, |encoder| {
             encoder.set_buffer(0, Some(&p.buffer), 0);
             encoder.set_buffer(1, Some(&g.buffer), 0);
-            encoder.set_buffer(2, velocity.map(|value| &**value.buffer), 0);
+            // Every argument must be bound, though the first step reads no velocity.
+            encoder.set_buffer(2, Some(&velocity.unwrap_or(p).buffer), 0);
             encoder.set_buffer(3, Some(&next.buffer), 0);
             encoder.set_buffer(4, Some(&next_velocity.buffer), 0);
             set_bytes(encoder, 5, &[p.len as u64]);
@@ -1567,6 +1642,142 @@ impl MetalBackend {
             Storage::Metal(next_m),
             Storage::Metal(next_v),
         ])
+    }
+
+    /// `simdgroup_matrix` allows the `gemm` shader, which needs GPU support.
+    fn matmul_with(&self, lhs: View<'_>, rhs: View<'_>, simdgroup_matrix: bool) -> Result<Storage> {
+        let dtype = same_dtype("matmul", &[lhs, rhs])?;
+        if dtype == DType::Bool {
+            return Err(unsupported("matmul", lhs));
+        }
+        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
+        let context = context(self.ordinal)?;
+        check_context("matmul", &context, &[lhs, rhs])?;
+        let a = metal_storage("matmul", self.ordinal, lhs)?;
+        let b = metal_storage("matmul", self.ordinal, rhs)?;
+        let output = output_for(&context, dtype, plan.len)?;
+        let float = matches!(dtype, DType::F16 | DType::F32);
+        let sizes = &plan.params[..3];
+        // The blocked shaders, with the square of output and the threads one
+        // group works on. `gemm` counts rows, columns, and depth in 32 bits;
+        // the tiled one costs more than it saves on a partial tile.
+        let blocked = if !float || plan.len == 0 {
+            None
+        } else if simdgroup_matrix && sizes.iter().all(|&size| size <= i32::MAX as u64) {
+            Some(("gemm", 32, [128, 1]))
+        } else if sizes.iter().all(|&size| size >= 16) {
+            Some(("matmul_tiled", 16, [16, 16]))
+        } else {
+            None
+        };
+        let set_args = |encoder: &MetalEncoderRef| {
+            encoder.set_buffer(0, Some(&a.buffer), 0);
+            encoder.set_buffer(1, Some(&b.buffer), 0);
+            encoder.set_buffer(2, Some(&output.buffer), 0);
+            set_bytes(encoder, 3, &plan.batch);
+            set_bytes(encoder, 4, &plan.lhs_batch);
+            set_bytes(encoder, 5, &plan.rhs_batch);
+            set_bytes(encoder, 6, &[plan.batch.len() as u32]);
+            set_bytes(encoder, 7, &plan.params);
+            set_bytes(encoder, 8, &[plan.len as u64]);
+        };
+        let resources = [&a.buffer, &b.buffer, &output.buffer];
+        if let Some((name, block, [width, height])) = blocked {
+            encode_threadgroups(
+                &context,
+                &*pipeline_typed(&context, name, dtype)?,
+                MTLSize {
+                    width: (plan.params[2] as usize).div_ceil(block),
+                    height: (plan.params[0] as usize).div_ceil(block),
+                    depth: plan.batches,
+                },
+                MTLSize {
+                    width,
+                    height,
+                    depth: 1,
+                },
+                &resources,
+                set_args,
+            )?;
+        } else {
+            let pipe = pipeline_typed(&context, "matmul", dtype)?;
+            encode(&context, &pipe, plan.len, &resources, set_args)?;
+        }
+        Ok(Storage::Metal(output))
+    }
+
+    /// The shared body of `index_add` and `scatter_add`: copy `x`, then let one
+    /// thread per element of the index grid `dims` add its `src` value into the
+    /// slot its index names. `F16` accumulates in an `F32` copy and narrows once.
+    ///
+    /// The additions are atomic but unordered, so when several indices name one
+    /// slot the last bits of a float sum can differ between runs. That is the
+    /// bargain CUDA's `index_add_axis0_atomic` already makes; the alternative,
+    /// scanning every index once per output row, costs `rows * indices`.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate(
+        &self,
+        op: &'static str,
+        x: View<'_>,
+        axis: usize,
+        dims: &[usize],
+        indices: View<'_>,
+        idx_strides: &[usize],
+        src: View<'_>,
+    ) -> Result<Storage> {
+        #[repr(C)]
+        struct ScatterParams {
+            idx_offset: u64,
+            src_offset: u64,
+            bound: u64,
+            len: u64,
+            rank: u32,
+            axis: u32,
+        }
+        let context = context(self.ordinal)?;
+        let dtype = x.dtype();
+        let wide = if dtype == DType::F16 {
+            self.cast(x, DType::F32)?
+        } else {
+            self.copy_strided(x)?
+        };
+        let dense = Layout::contiguous(x.layout().shape().clone())?;
+        let output = metal_storage(op, self.ordinal, View::new(&wide, &dense))?;
+        let index = metal_storage(op, self.ordinal, indices)?;
+        let source = metal_storage(op, self.ordinal, src)?;
+        let len = checked_product(op, dims.iter().copied())?;
+        encode(
+            &context,
+            &*pipeline_typed(&context, "scatter_add", dtype)?,
+            len,
+            &[&index.buffer, &source.buffer, &output.buffer],
+            |encoder| {
+                encoder.set_buffer(0, Some(&index.buffer), 0);
+                encoder.set_buffer(1, Some(&source.buffer), 0);
+                encoder.set_buffer(2, Some(&output.buffer), 0);
+                set_words(encoder, 3, dims);
+                set_words(encoder, 4, idx_strides);
+                set_words(encoder, 5, src.layout().strides());
+                set_words(encoder, 6, dense.strides());
+                set_bytes(
+                    encoder,
+                    7,
+                    &[ScatterParams {
+                        idx_offset: indices.layout().offset() as u64,
+                        src_offset: src.layout().offset() as u64,
+                        bound: x.layout().dims()[axis] as u64,
+                        len: len as u64,
+                        rank: dims.len() as u32,
+                        axis: axis as u32,
+                    }],
+                );
+            },
+        )?;
+        if dtype == DType::F16 {
+            self.cast(View::new(&wide, &dense), DType::F16)
+        } else {
+            Ok(wide)
+        }
     }
 }
 
@@ -1838,16 +2049,16 @@ impl BackendOps for MetalBackend {
         // which does not exist, and reports a shader-lookup `Backend` error.
         // Every sibling entry point (`binary_scalar`, `unary`, `matmul`,
         // `conv`, `index_add`, `scatter_add`) already guards the same way.
-        // `Pow` has no Metal shader yet — a loud decline, not a silent CPU
-        // fallback.
-        if lhs.dtype() == DType::Bool || matches!(op, BinaryOp::Pow) {
+        // Integer `Pow` is out of contract on every backend.
+        if lhs.dtype() == DType::Bool || (lhs.dtype() == DType::I64 && matches!(op, BinaryOp::Pow))
+        {
             return Err(unsupported("binary", lhs));
         }
         encode_binary(self, "binary", lhs, rhs, lhs.dtype(), op_code_binary(op))
     }
     fn binary_scalar(&self, op: BinaryOp, x: View<'_>, scalar: f64) -> Result<Storage> {
         supported_dtype("binary_scalar", x.dtype(), x.device())?;
-        if x.dtype() == DType::Bool || matches!(op, BinaryOp::Pow) {
+        if x.dtype() == DType::Bool || (x.dtype() == DType::I64 && matches!(op, BinaryOp::Pow)) {
             return Err(unsupported("binary_scalar", x));
         }
         let context = context(self.ordinal)?;
@@ -1880,13 +2091,8 @@ impl BackendOps for MetalBackend {
         supported_dtype("unary", x.dtype(), x.device())?;
         if x.dtype() == DType::Bool
             || (x.dtype() == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs))
-            // No Metal shader yet for these — a loud decline, not a silent
-            // CPU fallback.
-            || matches!(
-                op,
-                UnaryOp::Sign | UnaryOp::Recip | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round | UnaryOp::Erf
-                    | UnaryOp::Softplus | UnaryOp::Expm1
-            )
+            // The op layer composes these from other ops off the CPU.
+            || matches!(op, UnaryOp::Softplus | UnaryOp::Expm1)
         {
             return Err(unsupported("unary", x));
         }
@@ -2004,9 +2210,7 @@ impl BackendOps for MetalBackend {
     }
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         supported_dtype("reduce", x.dtype(), x.device())?;
-        // No Metal shader yet for `Prod` — a loud decline, not a silent CPU
-        // fallback.
-        if matches!(x.dtype(), DType::Bool) || matches!(op, ReduceOp::Prod) {
+        if x.dtype() == DType::Bool {
             return Err(unsupported("reduce", x));
         }
         let context = context(self.ordinal)?;
@@ -2014,8 +2218,11 @@ impl BackendOps for MetalBackend {
         let input = metal_storage("reduce", self.ordinal, x)?;
         let len = reduced_len(x.layout(), axis);
         let output = output_for(&context, x.dtype(), len)?;
-        let parallel =
-            matches!(x.dtype(), DType::F16 | DType::F32) && x.layout().dims()[axis] >= 64;
+        // A product is never split: regrouped factors can overflow in one part
+        // and underflow in another, turning a finite answer into `inf * 0`.
+        let parallel = !matches!(op, ReduceOp::Prod)
+            && matches!(x.dtype(), DType::F16 | DType::F32)
+            && x.layout().dims()[axis] >= 64;
         let pipe = pipeline_typed(
             &context,
             if parallel {
@@ -2030,7 +2237,7 @@ impl BackendOps for MetalBackend {
             ReduceOp::Mean => 1,
             ReduceOp::Max => 2,
             ReduceOp::Min => 3,
-            ReduceOp::Prod => unreachable!("guarded above"),
+            ReduceOp::Prod => 4,
         };
         let resources = [&input.buffer, &output.buffer];
         let set_args = |encoder: &MetalEncoderRef| {
@@ -2091,66 +2298,8 @@ impl BackendOps for MetalBackend {
         Ok(Storage::Metal(output))
     }
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
-        let dtype = same_dtype("matmul", &[lhs, rhs])?;
-        if dtype == DType::Bool {
-            return Err(unsupported("matmul", lhs));
-        }
-        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
-        let context = context(self.ordinal)?;
-        check_context("matmul", &context, &[lhs, rhs])?;
-        let a = metal_storage("matmul", self.ordinal, lhs)?;
-        let b = metal_storage("matmul", self.ordinal, rhs)?;
-        let output = output_for(&context, dtype, plan.len)?;
-        // A partial 16x16 tile costs more than the scalar kernel for the tiny
-        // projections used by small transformers. Keep that latency path while
-        // tiling matrices large enough to reuse each loaded value.
-        let tiled = matches!(dtype, DType::F16 | DType::F32)
-            && plan.params[0] >= 16
-            && plan.params[1] >= 16
-            && plan.params[2] >= 16;
-        let pipe = pipeline_typed(
-            &context,
-            if tiled { "matmul_tiled" } else { "matmul" },
-            dtype,
-        )?;
-        let set_args = |encoder: &MetalEncoderRef| {
-            encoder.set_buffer(0, Some(&a.buffer), 0);
-            encoder.set_buffer(1, Some(&b.buffer), 0);
-            encoder.set_buffer(2, Some(&output.buffer), 0);
-            set_bytes(encoder, 3, &plan.batch);
-            set_bytes(encoder, 4, &plan.lhs_batch);
-            set_bytes(encoder, 5, &plan.rhs_batch);
-            set_bytes(encoder, 6, &[plan.batch.len() as u32]);
-            set_bytes(encoder, 7, &plan.params);
-            set_bytes(encoder, 8, &[plan.len as u64]);
-        };
-        if tiled && plan.len != 0 {
-            encode_threadgroups(
-                &context,
-                &pipe,
-                MTLSize {
-                    width: plan.params[2].div_ceil(16) as usize,
-                    height: plan.params[0].div_ceil(16) as usize,
-                    depth: plan.batches,
-                },
-                MTLSize {
-                    width: 16,
-                    height: 16,
-                    depth: 1,
-                },
-                &[&a.buffer, &b.buffer, &output.buffer],
-                set_args,
-            )?;
-        } else {
-            encode(
-                &context,
-                &pipe,
-                plan.len,
-                &[&a.buffer, &b.buffer, &output.buffer],
-                set_args,
-            )?;
-        }
-        Ok(Storage::Metal(output))
+        let gemm = context(self.ordinal)?.simdgroup_matrix;
+        self.matmul_with(lhs, rhs, gemm)
     }
     fn index_select(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
         supported_dtype("index_select", x.dtype(), x.device())?;
@@ -2207,11 +2356,9 @@ impl BackendOps for MetalBackend {
                 encoder.set_buffer(2, Some(&output.buffer), 0);
                 if contiguous_axis0 {
                     set_bytes(encoder, 3, &[len as u64]);
-                    set_bytes(
-                        encoder,
-                        4,
-                        &[x.layout().num_elements().div_ceil(x.layout().dims()[0]) as u64],
-                    );
+                    let inner: usize = x.layout().dims()[1..].iter().product();
+                    set_bytes(encoder, 4, &[inner as u64]);
+                    set_bytes(encoder, 5, &[x.layout().dims()[0] as u64]);
                 } else {
                     layout_args(encoder, 3, x.layout());
                     layout_args(encoder, 7, indices.layout());
@@ -2267,57 +2414,17 @@ impl BackendOps for MetalBackend {
             axis,
             x.layout().dims()[axis],
         )?;
-        let xv = metal_storage("index_add", self.ordinal, x)?;
-        let iv = metal_storage("index_add", self.ordinal, indices)?;
-        let sv = metal_storage("index_add", self.ordinal, src)?;
-        let output = output_for(&context, dtype, x.layout().num_elements())?;
-        let contiguous_axis0 = axis == 0
-            && x.layout().is_contiguous()
-            && indices.layout().is_contiguous()
-            && dtype != DType::F16;
-        let pipe = pipeline_typed(
-            &context,
-            if contiguous_axis0 {
-                "index_add_axis0"
-            } else {
-                "index_add"
-            },
-            dtype,
-        )?;
-        encode(
-            &context,
-            &pipe,
-            if contiguous_axis0 {
-                x.layout().dims()[0]
-            } else {
-                output.len
-            },
-            &[&xv.buffer, &iv.buffer, &sv.buffer, &output.buffer],
-            |encoder| {
-                encoder.set_buffer(0, Some(&xv.buffer), 0);
-                encoder.set_buffer(1, Some(&iv.buffer), 0);
-                encoder.set_buffer(2, Some(&sv.buffer), 0);
-                encoder.set_buffer(3, Some(&output.buffer), 0);
-                if contiguous_axis0 {
-                    set_bytes(encoder, 4, &[x.layout().dims()[0] as u64]);
-                    set_bytes(encoder, 5, &[indices.layout().num_elements() as u64]);
-                    set_bytes(
-                        encoder,
-                        6,
-                        &[x.layout().num_elements().div_ceil(x.layout().dims()[0]) as u64],
-                    );
-                    layout_args(encoder, 7, src.layout());
-                } else {
-                    layout_args(encoder, 4, x.layout());
-                    layout_args(encoder, 8, indices.layout());
-                    layout_args(encoder, 12, src.layout());
-                    set_bytes(encoder, 16, &[axis as u32]);
-                    set_bytes(encoder, 17, &[output.len as u64]);
-                    set_bytes(encoder, 18, &[src.layout().num_elements() as u64]);
-                }
-            },
-        )?;
-        Ok(Storage::Metal(output))
+        let mut idx_strides = vec![0; x.layout().rank()];
+        idx_strides[axis] = indices.layout().strides()[0];
+        self.accumulate(
+            "index_add",
+            x,
+            axis,
+            src.layout().dims(),
+            indices,
+            &idx_strides,
+            src,
+        )
     }
     fn gather(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
         supported_dtype("gather", x.dtype(), x.device())?;
@@ -2363,9 +2470,15 @@ impl BackendOps for MetalBackend {
         let xv = metal_storage("gather", self.ordinal, x)?;
         let iv = metal_storage("gather", self.ordinal, indices)?;
         let output = output_for(&context, x.dtype(), indices.layout().num_elements())?;
+        // The fast shader takes row `r` of the index grid from row `r` of `x`,
+        // so past the leading axis the two have to have the same rows.
         let contiguous_last = axis + 1 == x.layout().rank()
             && x.layout().is_contiguous()
-            && indices.layout().is_contiguous();
+            && indices.layout().is_contiguous()
+            && x.layout().dims()[..axis]
+                .iter()
+                .skip(1)
+                .eq(indices.layout().dims()[..axis].iter().skip(1));
         let pipe = pipeline_typed(
             &context,
             if contiguous_last {
@@ -2464,56 +2577,83 @@ impl BackendOps for MetalBackend {
             axis,
             x.layout().dims()[axis],
         )?;
-        let xv = metal_storage("scatter_add", self.ordinal, x)?;
-        let iv = metal_storage("scatter_add", self.ordinal, indices)?;
-        let sv = metal_storage("scatter_add", self.ordinal, src)?;
-        let output = output_for(&context, dtype, x.layout().num_elements())?;
-        let contiguous_last = axis + 1 == x.layout().rank()
-            && x.layout().is_contiguous()
-            && indices.layout().is_contiguous()
-            && indices.layout().dims() == src.layout().dims();
-        let pipe = pipeline_typed(
-            &context,
-            if contiguous_last {
-                "scatter_add_last"
-            } else {
-                "scatter_add"
-            },
-            dtype,
-        )?;
-        encode(
-            &context,
-            &pipe,
-            output.len,
-            &[&xv.buffer, &iv.buffer, &sv.buffer, &output.buffer],
-            |encoder| {
-                encoder.set_buffer(0, Some(&xv.buffer), 0);
-                encoder.set_buffer(1, Some(&iv.buffer), 0);
-                encoder.set_buffer(2, Some(&sv.buffer), 0);
-                encoder.set_buffer(3, Some(&output.buffer), 0);
-                if contiguous_last {
-                    set_bytes(encoder, 4, &[output.len as u64]);
-                    set_bytes(encoder, 5, &[x.layout().dims()[axis] as u64]);
-                    set_bytes(encoder, 6, &[indices.layout().dims()[axis] as u64]);
-                    layout_args(encoder, 7, src.layout());
-                } else {
-                    layout_args(encoder, 4, x.layout());
-                    layout_args(encoder, 8, indices.layout());
-                    layout_args(encoder, 12, src.layout());
-                    set_bytes(encoder, 16, &[axis as u32]);
-                    set_bytes(encoder, 17, &[output.len as u64]);
-                    // The *index grid*'s element count, not `src`'s.
-                    set_bytes(encoder, 18, &[indices.layout().num_elements() as u64]);
-                }
-            },
-        )?;
-        Ok(Storage::Metal(output))
+        self.accumulate(
+            "scatter_add",
+            x,
+            axis,
+            indices.layout().dims(),
+            indices,
+            indices.layout().strides(),
+            src,
+        )
     }
-    /// No device sort kernel yet: loud
-    /// [`Error::Unsupported`](crate::Error::Unsupported), never a host
-    /// round-trip behind the caller's back.
-    fn arg_sort(&self, x: View<'_>, _axis: usize, _descending: bool) -> Result<Storage> {
-        Err(unsupported("arg_sort", x))
+    fn arg_sort(&self, x: View<'_>, axis: usize, descending: bool) -> Result<Storage> {
+        #[repr(C)]
+        struct SortParams {
+            offset: u64,
+            stride: u64,
+            len: u32,
+            axis_len: u32,
+            out_stride: u32,
+            rank: u32,
+            axis: u32,
+            width: u32,
+            descending: u32,
+        }
+        supported_dtype("arg_sort", x.dtype(), x.device())?;
+        check_axis("arg_sort", x, axis)?;
+        if x.dtype() == DType::Bool {
+            return Err(unsupported("arg_sort", x));
+        }
+        let context = context(self.ordinal)?;
+        check_context("arg_sort", &context, &[x])?;
+        let input = metal_storage("arg_sort", self.ordinal, x)?;
+        let dims = x.layout().dims();
+        let len = x.layout().num_elements();
+        let output = output_for(&context, DType::I64, len)?;
+        let pipe = pipeline_typed(&context, "arg_sort", x.dtype())?;
+        // A line of one element still needs a pass to write its position.
+        let passes = dims[axis].max(2).next_power_of_two().ilog2();
+        let scratch = output_for(&context, DType::I64, if passes > 1 { len } else { 1 })?;
+        for pass in 0..passes {
+            // Alternate buffers so that the last pass lands in `output`.
+            let (from, to) = if (passes - pass) % 2 == 1 {
+                (&scratch.buffer, &output.buffer)
+            } else {
+                (&output.buffer, &scratch.buffer)
+            };
+            encode(
+                &context,
+                &pipe,
+                len,
+                &[&input.buffer, from, to],
+                |encoder| {
+                    encoder.set_buffer(0, Some(&input.buffer), 0);
+                    encoder.set_buffer(1, Some(from), 0);
+                    encoder.set_buffer(2, Some(to), 0);
+                    set_words(encoder, 3, dims);
+                    set_words(encoder, 4, x.layout().strides());
+                    // `encode` has refused any `len` past `u32::MAX` by now,
+                    // and every other count divides it.
+                    set_bytes(
+                        encoder,
+                        5,
+                        &[SortParams {
+                            offset: x.layout().offset() as u64,
+                            stride: x.layout().strides()[axis] as u64,
+                            len: len as u32,
+                            axis_len: dims[axis] as u32,
+                            out_stride: dims[axis + 1..].iter().product::<usize>() as u32,
+                            rank: dims.len() as u32,
+                            axis: axis as u32,
+                            width: 1 << pass,
+                            descending: u32::from(descending),
+                        }],
+                    );
+                },
+            )?;
+        }
+        Ok(Storage::Metal(output))
     }
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {
         let Some(input) = inputs.first() else {
@@ -2778,844 +2918,4 @@ impl BackendOps for MetalBackend {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::sync::{Mutex, MutexGuard, atomic::Ordering};
-
-    use super::{COMMIT_THRESHOLD, INSTRUMENTATION};
-    use crate::backend::{FusedOp, View, dispatch};
-    use crate::layout::Layout;
-    use crate::nn::{Forward, Linear, Mode, Param};
-    use crate::optim::AdamW;
-    use crate::rng::Rng;
-    use crate::{DType, Device, Error, Tensor};
-
-    const METAL: Device = Device::Metal(0);
-    static HARDWARE_LANE: Mutex<()> = Mutex::new(());
-
-    /// Serialize hardware tests, but make ordinary no-GPU development runs
-    /// pass cleanly. A poisoned lane means an earlier hardware test already
-    /// reported the real failure; skipping the rest avoids a misleading
-    /// cascade of `PoisonError`s.
-    pub(crate) fn hardware_lane() -> Option<MutexGuard<'static, ()>> {
-        if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_some() {
-            eprintln!("skipping Metal hardware test: RSTORCH_SKIP_METAL_TESTS is set");
-            return None;
-        }
-        let guard = match HARDWARE_LANE.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                eprintln!("skipping Metal hardware test: shared hardware lane is poisoned");
-                return None;
-            }
-        };
-        Tensor::zeros([1], DType::F32, &METAL).unwrap_or_else(|error| {
-            panic!(
-                "Metal is enabled but device initialization failed: {error}. Set \
-                 RSTORCH_SKIP_METAL_TESTS=1 only when this test environment intentionally has no Metal device"
-            )
-        });
-        Some(guard)
-    }
-
-    #[test]
-    fn storage_transfer_and_strided_copy_run_on_hardware() {
-        let Some(_lane) = hardware_lane() else { return };
-        let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], &METAL)
-            .expect("Metal device 0 must exist in the hardware lane");
-        assert_eq!(x.device(), METAL);
-        assert_eq!(x.dtype(), DType::F32);
-        assert_eq!(
-            x.transpose(0, 1).unwrap().to_vec::<f32>().unwrap(),
-            vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
-        );
-    }
-
-    #[test]
-    fn cat_and_stack_are_device_side() {
-        let Some(_lane) = hardware_lane() else { return };
-        let a = Tensor::from_vec(vec![1i64, 2], [2], &METAL).unwrap();
-        let b = Tensor::from_vec(vec![3i64, 4], [2], &METAL).unwrap();
-        assert_eq!(
-            Tensor::cat(&[&a, &b], 0).unwrap().to_vec::<i64>().unwrap(),
-            vec![1, 2, 3, 4]
-        );
-        assert_eq!(
-            Tensor::stack(&[&a, &b], 1)
-                .unwrap()
-                .to_vec::<i64>()
-                .unwrap(),
-            vec![1, 3, 2, 4]
-        );
-    }
-
-    #[test]
-    fn invalid_ordinal_is_a_structured_backend_error() {
-        let err = Tensor::zeros([1], DType::F32, &Device::Metal(usize::MAX));
-        assert!(matches!(
-            err,
-            Err(Error::Backend {
-                op: "metal_device",
-                ..
-            })
-        ));
-    }
-
-    /// `expected` names the backend that was asked for; `got` names the
-    /// storage that actually turned up. Reporting `view.device()` on both
-    /// sides printed "expected cpu, got cpu" and never mentioned Metal at
-    /// all, so the two sides are pinned here to differ. `copy_strided`
-    /// rejects before it touches the device, so this leaves no bounds
-    /// verdict queued for a sibling test to trip over.
-    #[test]
-    fn device_mismatch_names_the_backend_that_was_asked_for() {
-        let Some(_lane) = hardware_lane() else { return };
-        let host = Tensor::from_vec(vec![1.0f32, 2.0], [2], &Device::Cpu).unwrap();
-        let Err(error) = dispatch::backend(METAL).copy_strided(host.view()) else {
-            panic!("the Metal backend must not read CPU storage")
-        };
-        assert_eq!(
-            error.to_string(),
-            "copy_strided: device mismatch: expected metal:0, got cpu"
-        );
-        let Error::DeviceMismatch { op, expected, got } = error else {
-            panic!("a CPU view must be refused with a device mismatch")
-        };
-        assert_eq!(op, "copy_strided");
-        assert_eq!(expected, METAL);
-        assert_eq!(got, Device::Cpu);
-        assert_ne!(expected, got);
-    }
-
-    #[test]
-    fn required_backend_table_matches_cpu() {
-        let Some(_lane) = hardware_lane() else { return };
-        let report = crate::backend::conformance::run_device(METAL);
-        eprintln!(
-            "Metal conformance: {} matched, {} expected unsupported, {} unexpected skips, {} failed",
-            report.matched.len(),
-            report.expected_unsupported.len(),
-            report.skipped.len(),
-            report.failures.len()
-        );
-        assert!(
-            report.skipped.is_empty(),
-            "unexpected skips: {:?}",
-            report.skipped
-        );
-        assert!(
-            report.failures.is_empty(),
-            "Metal conformance failures:\n{}",
-            report.failures.join("\n")
-        );
-    }
-
-    /// A dtype this backend cannot honor must be an `Unsupported`, never any
-    /// other error.
-    ///
-    /// The whole "loudly declined vs. actually failed" distinction the
-    /// conformance runner draws — and the op layer's fallback to a composed
-    /// form for a fused variant — keys off this one error variant. `binary`
-    /// used to fall through to the shared `encode_binary` path for `Bool`,
-    /// where the missing `binary_bool` shader surfaced as a `Backend`
-    /// shader-lookup error instead; the harness never noticed, because the CPU
-    /// reference declines the same row first and the runner short-circuits on
-    /// whichever side reports `Unsupported`.
-    #[test]
-    fn declined_dtypes_report_unsupported_and_not_another_error() {
-        let Some(_lane) = hardware_lane() else { return };
-        let mask = Tensor::from_vec(vec![true, false, true, true], [2, 2], &METAL).unwrap();
-        let other = Tensor::from_vec(vec![true, true, false, true], [2, 2], &METAL).unwrap();
-        for (label, result) in [
-            ("add", mask.add(&other)),
-            ("sub", mask.sub(&other)),
-            ("mul", mask.mul(&other)),
-            ("div", mask.div(&other)),
-            ("maximum", mask.maximum(&other)),
-            ("minimum", mask.minimum(&other)),
-            ("add_scalar", mask.add_scalar(1.0)),
-            ("neg", mask.neg()),
-            ("matmul", mask.matmul(&other)),
-            ("sum", mask.sum(0)),
-            ("argmax", mask.argmax(0)),
-        ] {
-            match result {
-                Err(Error::Unsupported { .. }) => {}
-                Err(other) => panic!("{label} on Bool must be Unsupported, got {other:?}"),
-                Ok(_) => panic!("{label} on Bool must be declined"),
-            }
-        }
-        // …and a dtype the device has no storage for is refused at the door.
-        for dtype in [DType::BF16, DType::F64] {
-            assert!(matches!(
-                Tensor::zeros([2], dtype, &METAL),
-                Err(Error::Unsupported { .. })
-            ));
-        }
-    }
-
-    /// `tanh` saturates to ±1 at the infinities, on both backends.
-    ///
-    /// MSL evaluates `tanh`'s positive branch as `(exp(2x)-1)/(exp(2x)+1)`,
-    /// which is `inf/inf` — a NaN — at `+inf`, while `-inf` correctly gives
-    /// `-1`. The asymmetry is what makes it survive casual testing: a
-    /// saturated activation turned into a NaN on Metal and into a `1.0` on
-    /// CPU, so the same model diverged on one backend only. NaN must still
-    /// propagate.
-    #[test]
-    fn saturating_tanh_matches_the_cpu_through_the_overflow_region() {
-        let Some(_lane) = hardware_lane() else { return };
-        // The finite values matter as much as the infinities: MSL's tanh
-        // returned a silently wrong *0* on [43.75, 44.25] and NaN from 44.5 up,
-        // both of which an infinity-only test walks straight past. This steps
-        // through the whole broken region and across the saturation threshold
-        // the kernel now uses.
-        let mut data = vec![f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -0.0];
-        let mut probe = 9.0f32;
-        while probe <= 45.0 {
-            data.push(probe);
-            data.push(-probe);
-            probe += 0.25;
-        }
-        let n = data.len();
-        let run = |device: &Device| {
-            Tensor::from_vec(data.clone(), [n], device)
-                .unwrap()
-                .tanh()
-                .unwrap()
-                .to_device(&Device::Cpu)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-        };
-        let cpu = run(&Device::Cpu);
-        let metal = run(&METAL);
-
-        // Metal must agree with the CPU reference bit for bit. Note tanh(9) is
-        // 0.99999994 in f32, not 1.0, so "saturates" is only asserted where it
-        // is actually true — the differential is what covers the rest.
-        for (i, &v) in data.iter().enumerate() {
-            if cpu[i].is_nan() && metal[i].is_nan() {
-                continue;
-            }
-            assert_eq!(
-                cpu[i].to_bits(),
-                metal[i].to_bits(),
-                "tanh({v}): cpu {} vs metal {}",
-                cpu[i],
-                metal[i]
-            );
-        }
-        assert_eq!(cpu[0], 1.0, "tanh(+inf) must saturate to 1");
-        assert_eq!(cpu[1], -1.0, "tanh(-inf) must saturate to -1");
-        assert!(cpu[2].is_nan(), "tanh(NaN) must stay NaN");
-        assert_eq!(cpu[3], 0.0, "tanh(0) must be 0");
-        assert_eq!(
-            cpu[4].to_bits(),
-            (-0.0f32).to_bits(),
-            "tanh(-0) keeps its sign"
-        );
-        // The values that were wrong before: 0 on [43.75, 44.25], NaN above.
-        for (i, &v) in data.iter().enumerate().skip(5) {
-            if v.abs() >= 10.0 {
-                let want = if v > 0.0 { 1.0 } else { -1.0 };
-                assert_eq!(metal[i], want, "tanh({v}) must saturate to {want}");
-            }
-        }
-    }
-
-    #[test]
-    fn async_submission_batches_defers_waits_and_reaps() {
-        let Some(_lane) = hardware_lane() else { return };
-        let before_dispatch = INSTRUMENTATION.dispatches.load(Ordering::Relaxed);
-        let before_commit = INSTRUMENTATION.commits.load(Ordering::Relaxed);
-        let before_wait = INSTRUMENTATION.waits.load(Ordering::Relaxed);
-        let mut value = Tensor::ones([16], DType::F32, &METAL).unwrap();
-        for _ in 0..COMMIT_THRESHOLD + 8 {
-            value = value.add_scalar(1.0).unwrap();
-        }
-        assert_eq!(
-            INSTRUMENTATION.waits.load(Ordering::Relaxed),
-            before_wait,
-            "device-ordered operations must not wait"
-        );
-        assert!(
-            INSTRUMENTATION.commits.load(Ordering::Relaxed) > before_commit,
-            "the threshold must commit without waiting"
-        );
-        assert_eq!(
-            value.to_vec::<f32>().unwrap(),
-            vec![(COMMIT_THRESHOLD + 9) as f32; 16]
-        );
-        assert!(INSTRUMENTATION.waits.load(Ordering::Relaxed) > before_wait);
-        assert!(
-            INSTRUMENTATION.dispatches.load(Ordering::Relaxed) - before_dispatch
-                >= COMMIT_THRESHOLD + 8
-        );
-        assert!(
-            INSTRUMENTATION
-                .max_dispatches_per_buffer
-                .load(Ordering::Relaxed)
-                >= COMMIT_THRESHOLD
-        );
-        let context = super::context(0).unwrap();
-        let submission = context.submission.lock().unwrap();
-        assert!(submission.open.is_none());
-        assert!(
-            submission.pending.is_empty(),
-            "host read must reap pending buffers"
-        );
-        drop(submission);
-        eprintln!(
-            "async counters: dispatches={}, commits={}, waits={}, max_dispatches_per_buffer={}, max_pending={}",
-            INSTRUMENTATION.dispatches.load(Ordering::Relaxed) - before_dispatch,
-            INSTRUMENTATION.commits.load(Ordering::Relaxed) - before_commit,
-            INSTRUMENTATION.waits.load(Ordering::Relaxed) - before_wait,
-            INSTRUMENTATION
-                .max_dispatches_per_buffer
-                .load(Ordering::Relaxed),
-            INSTRUMENTATION.max_pending.load(Ordering::Relaxed),
-        );
-    }
-
-    #[test]
-    fn cat_and_stack_do_not_cross_the_host_boundary() {
-        let Some(_lane) = hardware_lane() else { return };
-        let input_count = INSTRUMENTATION.transfer_in.load(Ordering::Relaxed);
-        let output_count = INSTRUMENTATION.transfer_out.load(Ordering::Relaxed);
-        let a = Tensor::ones([2, 3], DType::F32, &METAL).unwrap();
-        let b = Tensor::full([2, 3], 2.0, DType::F32, &METAL).unwrap();
-        let cat = Tensor::cat(&[&a, &b], 0).unwrap();
-        let stack = Tensor::stack(&[&a, &b], 1).unwrap();
-        assert_eq!(cat.device(), METAL);
-        assert_eq!(stack.device(), METAL);
-        assert_eq!(
-            INSTRUMENTATION.transfer_in.load(Ordering::Relaxed),
-            input_count
-        );
-        assert_eq!(
-            INSTRUMENTATION.transfer_out.load(Ordering::Relaxed),
-            output_count
-        );
-    }
-
-    #[test]
-    fn fused_mixed_layer_norm_and_optimizers_match_cpu() {
-        let Some(_lane) = hardware_lane() else { return };
-        let metal = dispatch::backend(METAL);
-        let cpu = dispatch::backend(Device::Cpu);
-
-        let x = Tensor::from_vec(
-            vec![
-                half::f16::from_f32(1.0),
-                half::f16::from_f32(2.0),
-                half::f16::from_f32(4.0),
-                half::f16::from_f32(-1.0),
-                half::f16::from_f32(0.5),
-                half::f16::from_f32(3.0),
-            ],
-            [2, 3],
-            &METAL,
-        )
-        .unwrap();
-        let weight = Tensor::ones([3], DType::F16, &METAL).unwrap();
-        let bias = Tensor::zeros([3], DType::F16, &METAL).unwrap();
-        let outputs = metal
-            .fused(
-                FusedOp::LayerNorm,
-                &[x.view(), weight.view(), bias.view()],
-                &[1e-5, 1.0],
-            )
-            .unwrap();
-        assert_eq!(outputs.len(), 3);
-        assert_eq!(outputs[0].dtype(), DType::F16);
-        assert_eq!(outputs[1].dtype(), DType::F32);
-        assert_eq!(outputs[2].dtype(), DType::F32);
-
-        let layouts = [
-            Layout::contiguous([2, 3]).unwrap(),
-            Layout::contiguous([2, 3]).unwrap(),
-            Layout::contiguous([2, 1]).unwrap(),
-        ];
-        let y = metal
-            .transfer_out(View::new(&outputs[0], &layouts[0]))
-            .unwrap();
-        let xhat = metal
-            .transfer_out(View::new(&outputs[1], &layouts[1]))
-            .unwrap();
-        let inv = metal
-            .transfer_out(View::new(&outputs[2], &layouts[2]))
-            .unwrap();
-        assert_eq!(y.dtype(), DType::F16);
-        assert_eq!(xhat.dtype(), DType::F32);
-        assert_eq!(inv.dtype(), DType::F32);
-
-        let host_param = crate::storage::CpuStorage::F16(std::sync::Arc::new(vec![
-            half::f16::from_f32(1.0),
-            half::f16::from_f32(2.0),
-        ]));
-        let host_grad = crate::storage::CpuStorage::F16(std::sync::Arc::new(vec![
-            half::f16::from_f32(0.5),
-            half::f16::from_f32(-0.25),
-        ]));
-        for backend in [cpu, metal] {
-            let p = backend.transfer_in(host_param.clone()).unwrap();
-            let g = backend.transfer_in(host_grad.clone()).unwrap();
-            let layout = Layout::contiguous([2]).unwrap();
-            let next = backend
-                .fused(
-                    FusedOp::SgdStep,
-                    &[View::new(&p, &layout), View::new(&g, &layout)],
-                    &[0.1, 0.9, 0.0],
-                )
-                .unwrap();
-            assert_eq!(next.len(), 2);
-            let values = backend.transfer_out(View::new(&next[0], &layout)).unwrap();
-            let crate::storage::CpuStorage::F16(values) = values else {
-                panic!("fused SGD changed parameter dtype")
-            };
-            assert!((values[0].to_f32() - 0.950_2).abs() < 2e-3);
-            assert!((values[1].to_f32() - 2.025).abs() < 2e-3);
-        }
-    }
-
-    #[test]
-    fn conv_and_pool_backward_execute_on_metal() {
-        let Some(_lane) = hardware_lane() else { return };
-        let x = Tensor::from_vec(
-            vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
-            [1, 1, 3, 3],
-            &METAL,
-        )
-        .unwrap()
-        .traced()
-        .unwrap();
-        let w = Tensor::from_vec(vec![1.0f32, -1.0, 0.5, 2.0], [1, 1, 2, 2], &METAL)
-            .unwrap()
-            .traced()
-            .unwrap();
-        let loss = x
-            .conv2d(&w, (1, 1), (0, 0), (1, 1))
-            .unwrap()
-            .sum_all()
-            .unwrap();
-        let grads = loss.backward().unwrap();
-        assert_eq!(
-            grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
-            vec![1.0, 0.0, -1.0, 1.5, 2.5, 1.0, 0.5, 2.5, 2.0]
-        );
-        assert_eq!(
-            grads.wrt_input(&w).unwrap().to_vec::<f32>().unwrap(),
-            vec![12.0, 16.0, 24.0, 28.0]
-        );
-
-        let pooled = x.max_pool2d((2, 2), (1, 1), (0, 0)).unwrap();
-        let pool_grads = pooled.sum_all().unwrap().backward().unwrap();
-        assert_eq!(
-            pool_grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
-            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
-        );
-
-        let avg = x.avg_pool2d((2, 2), (1, 1), (0, 0)).unwrap();
-        let avg_grads = avg.sum_all().unwrap().backward().unwrap();
-        assert_eq!(
-            avg_grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
-            vec![0.25, 0.5, 0.25, 0.5, 1.0, 0.5, 0.25, 0.5, 0.25]
-        );
-    }
-
-    /// Bounds violations are reported with the same content as CPU, but at the
-    /// next **host boundary** rather than from the indexing call — see
-    /// [`Validation`] for why the synchronous check was removed.
-    ///
-    /// Each case therefore encodes the bad op, then forces a host read and
-    /// expects the verdict there. Collecting a verdict also clears the queue,
-    /// so the cases do not contaminate each other.
-    #[test]
-    fn index_family_reports_public_bounds_errors() {
-        let Some(_lane) = hardware_lane() else { return };
-        let backend = dispatch::backend(METAL);
-        let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
-
-        // Read any device tensor back; the pending verdict surfaces here.
-        let host_boundary = || x.to_vec::<f32>();
-
-        for index in [-1i64, 3] {
-            let indices = Tensor::from_vec(vec![index], [1], &METAL).unwrap();
-            // The op itself now succeeds: it has only *encoded* the check.
-            let selected = x.index_select(0, &indices).unwrap();
-            assert!(matches!(
-                selected.to_vec::<f32>(),
-                Err(Error::IndexOutOfBounds {
-                    op: "index_select",
-                    index: got,
-                    axis: 0,
-                    size: 3,
-                }) if got == index
-            ));
-
-            let base = Tensor::zeros([3], DType::F32, &METAL).unwrap();
-            let src = Tensor::ones([1], DType::F32, &METAL).unwrap();
-            backend
-                .index_add(base.view(), 0, indices.view(), src.view())
-                .expect("index_add encodes its check rather than resolving it");
-            assert!(matches!(
-                host_boundary(),
-                Err(Error::IndexOutOfBounds { op: "index_add", index: got, .. }) if got == index
-            ));
-        }
-
-        let matrix = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &METAL).unwrap();
-        for index in [-1i64, 2] {
-            let bad = Tensor::from_vec(vec![0i64, index], [1, 2], &METAL).unwrap();
-            let gathered = matrix.gather(1, &bad).unwrap();
-            assert!(matches!(
-                gathered.to_vec::<f32>(),
-                Err(Error::IndexOutOfBounds { op: "gather", index: got, .. }) if got == index
-            ));
-
-            let src = Tensor::ones([1, 2], DType::F32, &METAL).unwrap();
-            backend
-                .scatter_add(matrix.view(), 1, bad.view(), src.view())
-                .expect("scatter_add encodes its check rather than resolving it");
-            assert!(matches!(
-                host_boundary(),
-                Err(Error::IndexOutOfBounds { op: "scatter_add", index: got, .. }) if got == index
-            ));
-        }
-
-        // The queue is clean once every verdict has been collected, so a valid
-        // program that follows is unaffected by the failures above.
-        assert_eq!(host_boundary().unwrap(), vec![1.0, 2.0, 3.0]);
-    }
-
-    /// A single host boundary resolves a whole batch of encoded checks and
-    /// reports the **first** failure in program order, not the last.
-    #[test]
-    fn deferred_bounds_checks_batch_and_report_in_program_order() {
-        let Some(_lane) = hardware_lane() else { return };
-        let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
-        let good = Tensor::from_vec(vec![0i64], [1], &METAL).unwrap();
-        let first_bad = Tensor::from_vec(vec![7i64], [1], &METAL).unwrap();
-        let second_bad = Tensor::from_vec(vec![9i64], [1], &METAL).unwrap();
-
-        // Three indexed ops encoded back to back, none of them synchronizing.
-        let _ = x.index_select(0, &good).unwrap();
-        let _ = x.index_select(0, &first_bad).unwrap();
-        let _ = x.index_select(0, &second_bad).unwrap();
-
-        assert!(matches!(
-            x.to_vec::<f32>(),
-            Err(Error::IndexOutOfBounds { index: 7, .. })
-        ));
-        assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
-    }
-
-    /// [`Device::synchronize`] and [`Tensor::realize`] exist to drain the
-    /// batched queue and surface a deferred verdict *before* a host read.
-    /// The test above forces the queue with `to_vec`, which is the path that
-    /// already worked; these two are the explicit flush, and nothing else
-    /// exercises them on hardware.
-    ///
-    /// Under `hardware_lane()` because the validation queue is device-global:
-    /// a verdict left undrained here would surface inside whichever test ran
-    /// next.
-    #[test]
-    fn an_explicit_flush_reports_a_deferred_bounds_verdict() {
-        let Some(_lane) = hardware_lane() else { return };
-        let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
-        let bad = Tensor::from_vec(vec![7i64], [1], &METAL).unwrap();
-        let _ = x.index_select(0, &bad).unwrap();
-
-        // No host read above: the verdict is encoded but unread, and the
-        // flush is what has to produce it.
-        assert!(matches!(
-            METAL.synchronize(),
-            Err(Error::IndexOutOfBounds { index: 7, .. })
-        ));
-        // Collected, not sticky — the device is usable again.
-        METAL.synchronize().unwrap();
-        assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
-
-        // `Tensor::realize` is the same flush spelled on a tensor.
-        let y = Tensor::from_vec(vec![4.0f32, 5.0], [2], &METAL).unwrap();
-        let worse = Tensor::from_vec(vec![9i64], [1], &METAL).unwrap();
-        let _ = y.index_select(0, &worse).unwrap();
-        assert!(matches!(
-            y.realize(),
-            Err(Error::IndexOutOfBounds { index: 9, .. })
-        ));
-        y.realize().unwrap();
-        assert_eq!(y.to_vec::<f32>().unwrap(), vec![4.0, 5.0]);
-    }
-
-    #[test]
-    fn gelu_matches_cpu_on_adversarial_inputs() {
-        let Some(_lane) = hardware_lane() else { return };
-        let mut values: Vec<f32> = (-12_000..=12_000)
-            .map(|value| value as f32 / 1000.0)
-            .collect();
-        values.extend([
-            -12.0f32,
-            -8.0,
-            -5.0,
-            -3.0,
-            -1.0,
-            -0.1,
-            -1e-4,
-            -f32::EPSILON,
-            0.0,
-            f32::EPSILON,
-            1e-4,
-            0.1,
-            1.0,
-            3.0,
-            5.0,
-            8.0,
-            12.0,
-        ]);
-        let cpu = Tensor::from_vec(values.clone(), [values.len()], &Device::Cpu)
-            .unwrap()
-            .gelu()
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        let metal = Tensor::from_vec(values.clone(), [cpu.len()], &METAL)
-            .unwrap()
-            .gelu()
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        let mut max_abs = 0.0f32;
-        let mut max_ulp = 0u32;
-        for (index, ((&input, &want), &got)) in values.iter().zip(&cpu).zip(&metal).enumerate() {
-            max_abs = max_abs.max((want - got).abs());
-            if input.abs() <= 5.0
-                && want.abs() >= 1e-4
-                && want.is_sign_positive() == got.is_sign_positive()
-            {
-                max_ulp = max_ulp.max(want.to_bits().abs_diff(got.to_bits()));
-            }
-            assert!(
-                (want - got).abs() <= 2.0 * f32::EPSILON * want.abs().max(1.0),
-                "GELU element {index}: expected {want:?}, got {got:?}"
-            );
-        }
-        eprintln!("dense GELU sweep: max_abs={max_abs:e}, max_central_ulp={max_ulp}");
-    }
-
-    #[test]
-    fn float_to_i64_casts_match_rust_saturation() {
-        let Some(_lane) = hardware_lane() else { return };
-        let values = vec![
-            f32::NAN,
-            f32::NEG_INFINITY,
-            f32::INFINITY,
-            f32::from_bits(0xdf00_0000),
-            f32::from_bits(0x5f00_0000),
-            f32::from_bits(0xdeff_ffff),
-            f32::from_bits(0x5eff_ffff),
-            f32::from_bits(0xdf00_0001),
-            f32::from_bits(0x5f00_0001),
-            -123.75,
-            -0.75,
-            0.75,
-            123.75,
-            16_777_216.0,
-        ];
-        let expected = Tensor::from_vec(values.clone(), [values.len()], &Device::Cpu)
-            .unwrap()
-            .to_dtype(DType::I64)
-            .unwrap()
-            .to_vec::<i64>()
-            .unwrap();
-        let got = Tensor::from_vec(values, [expected.len()], &METAL)
-            .unwrap()
-            .to_dtype(DType::I64)
-            .unwrap()
-            .to_vec::<i64>()
-            .unwrap();
-        assert_eq!(got, expected);
-
-        let halves = vec![
-            half::f16::NAN,
-            half::f16::NEG_INFINITY,
-            half::f16::INFINITY,
-            half::f16::from_f32(-123.75),
-            half::f16::from_f32(-0.75),
-            half::f16::from_f32(0.75),
-            half::f16::from_f32(123.75),
-        ];
-        let expected = Tensor::from_vec(halves.clone(), [halves.len()], &Device::Cpu)
-            .unwrap()
-            .to_dtype(DType::I64)
-            .unwrap()
-            .to_vec::<i64>()
-            .unwrap();
-        let got = Tensor::from_vec(halves, [expected.len()], &METAL)
-            .unwrap()
-            .to_dtype(DType::I64)
-            .unwrap()
-            .to_vec::<i64>()
-            .unwrap();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn checked_output_products_reject_overflow_without_allocating() {
-        assert!(matches!(
-            super::checked_product("test_grid", [usize::MAX, 2]),
-            Err(Error::InvalidArg {
-                op: "test_grid",
-                ..
-            })
-        ));
-        assert_eq!(
-            super::checked_product("test_grid", [3, 0, usize::MAX]).unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn synchronization_error_drain_evaluates_every_pending_result() {
-        use std::cell::Cell;
-
-        let evaluated = Cell::new(0usize);
-        let result = super::drain_results((0..3).map(|index| {
-            evaluated.set(evaluated.get() + 1);
-            if index < 2 {
-                Err(Error::Backend {
-                    op: if index == 0 { "first" } else { "second" },
-                    msg: index.to_string(),
-                })
-            } else {
-                Ok(())
-            }
-        }));
-        assert_eq!(evaluated.get(), 3);
-        assert!(matches!(result, Err(Error::Backend { op: "first", .. })));
-    }
-
-    #[test]
-    fn max_pool_first_tie_and_first_nan_own_gradient() {
-        let Some(_lane) = hardware_lane() else { return };
-        for values in [
-            vec![2.0f32, 2.0, 1.0, 0.0],
-            vec![f32::NAN, f32::NAN, 1.0, 0.0],
-        ] {
-            let run = |device| {
-                let x = Tensor::from_vec(values.clone(), [1, 1, 2, 2], &device)
-                    .unwrap()
-                    .traced()
-                    .unwrap();
-                let y = x.max_pool2d((2, 2), (1, 1), (0, 0)).unwrap();
-                let forward = y.to_vec::<f32>().unwrap();
-                let grad = y
-                    .sum_all()
-                    .unwrap()
-                    .backward()
-                    .unwrap()
-                    .wrt_input(&x)
-                    .unwrap()
-                    .to_vec::<f32>()
-                    .unwrap();
-                (forward, grad)
-            };
-            let cpu = run(Device::Cpu);
-            let metal = run(METAL);
-            assert_eq!(cpu.1, metal.1);
-            assert_eq!(metal.1, vec![1.0, 0.0, 0.0, 0.0]);
-            assert_eq!(cpu.0[0].is_nan(), metal.0[0].is_nan());
-        }
-    }
-
-    #[test]
-    fn f16_accumulators_remain_wide_on_hardware() {
-        let Some(_lane) = hardware_lane() else { return };
-        let ones = Tensor::ones([4096], DType::F16, &METAL).unwrap();
-        assert_eq!(ones.sum_all().unwrap().item().unwrap(), 4096.0);
-
-        let indices = Tensor::zeros([4096], DType::I64, &METAL).unwrap();
-        let base = Param::new(Tensor::zeros([1], DType::F16, &METAL).unwrap());
-        let selected = base
-            .get(Mode::TRAIN)
-            .index_select(0, &indices)
-            .unwrap()
-            .sum_all()
-            .unwrap();
-        let grads = selected.backward().unwrap();
-        assert_eq!(grads.wrt(&base).unwrap().item().unwrap(), 4096.0);
-    }
-
-    #[test]
-    fn finite_differences_and_training_step_stay_device_resident() {
-        let Some(_lane) = hardware_lane() else { return };
-        let input = Tensor::from_vec(vec![0.25f32, -0.5, 1.0, 0.75], [2, 2], &METAL).unwrap();
-        crate::testing::check_grad(
-            |xs| xs[0].matmul(&xs[0].transpose(0, 1)?)?.gelu()?.sum_all(),
-            &[input],
-            1e-3,
-            3e-3,
-        )
-        .unwrap();
-
-        #[derive(rstorch::Module)]
-        struct Tiny {
-            linear: Linear,
-        }
-        impl Forward for Tiny {
-            type Output = Tensor;
-
-            fn forward(&mut self, x: &Tensor, mode: Mode) -> crate::Result<Tensor> {
-                self.linear.forward(x, mode)
-            }
-        }
-        let mut model = Tiny {
-            linear: Linear::new(2, 2, &METAL, &mut Rng::seed(3)).unwrap(),
-        };
-        let x = Tensor::from_vec(vec![1.0f32, 0.0, 0.0, 1.0], [2, 2], &METAL).unwrap();
-        let labels = Tensor::from_vec(vec![0i64, 1], [2], &METAL).unwrap();
-        let transfer_in = INSTRUMENTATION.transfer_in.load(Ordering::Relaxed);
-        let transfer_out = INSTRUMENTATION.transfer_out.load(Ordering::Relaxed);
-        let loss = model
-            .forward(&x, Mode::TRAIN)
-            .unwrap()
-            .cross_entropy(&labels)
-            .unwrap();
-        AdamW::new(0.01, 0.0)
-            .step(&mut model, loss.backward().unwrap())
-            .unwrap();
-        // The first Adam step allocates its initial moment state on-device.
-        // This constructor-side write is not a device-to-host fallback.
-        assert_eq!(
-            INSTRUMENTATION.transfer_in.load(Ordering::Relaxed),
-            transfer_in + 1
-        );
-        assert_eq!(
-            INSTRUMENTATION.transfer_out.load(Ordering::Relaxed),
-            transfer_out
-        );
-    }
-
-    #[test]
-    fn multithreaded_streams_remain_ordered() {
-        let Some(_lane) = hardware_lane() else { return };
-        // Collecting first spawns every thread before any join, which is the
-        // point of the test: folding this into one iterator (as clippy
-        // suggests) would spawn-then-immediately-join threads one at a time.
-        #[allow(clippy::needless_collect)]
-        let threads: Vec<_> = (0..4)
-            .map(|thread| {
-                std::thread::spawn(move || {
-                    let mut value = Tensor::full([32], thread as f64, DType::F32, &METAL).unwrap();
-                    for _ in 0..16 {
-                        value = value.add_scalar(1.0).unwrap();
-                    }
-                    value.to_vec::<f32>().unwrap()
-                })
-            })
-            .collect();
-        for (thread, handle) in threads.into_iter().enumerate() {
-            assert_eq!(handle.join().unwrap(), vec![thread as f32 + 16.0; 32]);
-        }
-    }
-}
+pub(crate) mod tests;

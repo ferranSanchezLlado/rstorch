@@ -40,6 +40,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   as Hugging Face `tokenizers`. Files that would be numbered differently, or use
   an unsupported component, are rejected with the reason. This adds one crate
   without dependencies, `unicode-general-category`.
+- `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sort`, and
+  `topk` run on Metal, with the CPU's answers for NaN, signed zeros, rounding
+  ties, and equal keys.
 
 ### Changed
 
@@ -60,6 +63,15 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - The minimum `serde_json` is 1.0.157. Tokenizer files are parsed into
   `serde_json::Value`, which a crafted file could use to overflow the stack in
   earlier releases (RUSTSEC-2026-0650).
+- Metal accumulates `index_select` and `gather` gradients with one atomic add
+  per source element instead of scanning every index per output, for every
+  dtype and layout. When an index repeats, the last bits of a float sum can now
+  differ between runs on Metal, as they already could on CUDA.
+- Metal matmul uses `simdgroup` matrices on Apple silicon, about 3x faster than
+  before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product. With the
+  other changes here, a small transformer's training step is 8-11x faster on an
+  M4 Pro. Other GPUs keep the previous 16x16 tiled kernel.
+- Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 
 ### Fixed
 
@@ -138,6 +150,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   count is now exact under concurrent reallocation.
 - Dropping a deferred (`lazy`) chain releases the layout of every node. It used
   to leak 16 bytes per rank-1 node.
+- `index_select` along axis 0 and `gather` along the last axis of a dense
+  `Bool` tensor failed on Metal with a missing-shader error.
+- `gather` along the last axis with an index smaller than the source on another
+  axis read the wrong rows on Metal, and its gradient was added to the wrong
+  elements. Neither reported an error.
+- `index_select` from an empty axis 0 on Metal is an `Error::IndexOutOfBounds`.
+  It used to panic and leave the device unusable for the rest of the process.
 
 ## [1.0.0] - 2026-09-07
 
