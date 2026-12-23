@@ -319,7 +319,7 @@ fn a_loaded_model_round_trips_through_a_checkpoint() {
 }
 
 /// The published 124M model, against what `generate.py --real` prints. It needs
-/// 548 MB in the cache of `HfRepo` and 1.3 GB of memory:
+/// 548 MB in the cache of `HfRepo`, and somewhat more than that in memory:
 /// `cargo test --test gpt2 --features hub -- --ignored`.
 #[cfg(feature = "hub")]
 #[test]

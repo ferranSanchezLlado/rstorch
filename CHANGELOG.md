@@ -127,6 +127,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   represented exactly, or a tensor that is missing or left over, is an error.
   An output layer that differs from the embedding is kept, as Transformers does.
   See `examples/gpt2.rs`.
+- `DecoderTransformer::reseed_dropout` starts new dropout masks, which a loaded
+  model needs for them to differ between runs.
 
 ### Changed
 

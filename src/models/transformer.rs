@@ -861,6 +861,27 @@ impl DecoderTransformer {
         &self.config
     }
 
+    /// Start new random streams for the dropout layers, split off `rng`, as
+    /// [`new`](Self::new) does. Nothing happens in a model without dropout.
+    ///
+    /// A loaded model needs this for its masks to differ between runs: neither
+    /// a checkpoint nor a GPT-2 file says where the streams were, so the
+    /// loaders always start the same ones.
+    ///
+    /// ```
+    /// use rstorch::models::{DecoderTransformer, TransformerConfig};
+    /// use rstorch::{Device, Rng};
+    ///
+    /// let mut rng = Rng::seed(0);
+    /// let config = TransformerConfig::new(16, 8, 4, 2, 1).with_residual_dropout(0.1);
+    /// let mut model = DecoderTransformer::new(config, &Device::Cpu, &mut rng)?;
+    /// model.reseed_dropout(&mut Rng::seed(1));
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn reseed_dropout(&mut self, rng: &mut Rng) {
+        self.dropouts.reseed(rng);
+    }
+
     /// Create an empty key/value cache owned by this model.
     ///
     /// The returned cache is accepted by [`prefill`](Self::prefill) and
@@ -1220,7 +1241,8 @@ impl DecoderTransformer {
     /// cannot make construction allocate more elements than the file holds.
     ///
     /// Dropout masks are not part of a checkpoint: a loaded model with dropout
-    /// always starts the same sequence of them.
+    /// always starts the same sequence of them, unless
+    /// [`reseed_dropout`](Self::reseed_dropout) starts another.
     ///
     /// # Errors
     ///

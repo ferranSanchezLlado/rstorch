@@ -191,3 +191,106 @@ fn each_dropout_acts_in_training_only() {
         assert_eq!(logits(config, Mode::TRAIN), dropped);
     }
 }
+
+/// `model(config)` with the parameters that `zero` selects set to zero.
+fn zeroed(config: TransformerConfig, zero: impl Fn(&str) -> bool) -> DecoderTransformer {
+    let mut model = model(config);
+    rstorch::nn::init::apply(&mut model, |path, value| {
+        if zero(path) {
+            value.zeros_like()
+        } else {
+            Ok(value.clone())
+        }
+    })
+    .unwrap();
+    model
+}
+
+/// The largest probability there is drops every element, so a model that uses
+/// it computes what one does whose dropped values are zero to begin with.
+#[test]
+fn each_dropout_covers_exactly_its_part_of_the_model() {
+    const ALL: f64 = 1.0 - f64::EPSILON;
+    // With biases everywhere, dropping the input of a layer does not silence it.
+    let config = || config().with_attention_bias(true);
+    let attention = |path: &str| path.contains("attention.out_proj");
+    let feed_forward = |path: &str| path.contains("feed_forward2");
+    let embeddings = |path: &str| path.contains("embedding");
+    let attention_values = |path: &str| path.contains("attention.v_proj");
+    type Zero<'a> = &'a dyn Fn(&str) -> bool;
+    let cases: [(TransformerConfig, Zero<'_>); 3] = [
+        (config().with_residual_dropout(ALL), &|path| {
+            attention(path) || feed_forward(path)
+        }),
+        (config().with_embedding_dropout(ALL), &embeddings),
+        (config().with_attention_dropout(ALL), &attention_values),
+    ];
+    for (dropped, zero) in cases {
+        let context = format!("{dropped:?}");
+        let got = model(dropped).logits(&ids(), Mode::TRAIN).unwrap();
+        let want = zeroed(config(), zero).logits(&ids(), Mode::EVAL).unwrap();
+        let (got, want) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
+        assert_eq!(got, want, "{context}");
+        let plain = model(config()).logits(&ids(), Mode::EVAL).unwrap();
+        assert_ne!(got, plain.to_vec::<f32>().unwrap(), "{context}");
+    }
+}
+
+/// Attention dropout drops a whole source position for a head, not elements of
+/// what the head computes. With one position and one head, that leaves two
+/// outcomes: nothing, or twice the value.
+#[test]
+fn attention_dropout_acts_on_the_weights() {
+    const ROWS: usize = 64;
+    let config = TransformerConfig::new(7, 6, 8, 1, 1);
+    let ids = Tensor::zeros([ROWS, 1], DType::I64, &CPU).unwrap();
+    let mut dropping = model(config.clone().with_attention_dropout(0.5));
+    let logits = dropping.logits(&ids, Mode::TRAIN).unwrap();
+    let logits = logits.to_vec::<f32>().unwrap();
+    let mut outcomes: Vec<&[f32]> = Vec::new();
+    for row in logits.chunks(7) {
+        if !outcomes.contains(&row) {
+            outcomes.push(row);
+        }
+    }
+    assert_eq!(outcomes.len(), 2);
+
+    let mut silent = zeroed(config, |path| path.contains("attention.v_proj"));
+    let silent = silent.logits(&ids, Mode::EVAL).unwrap();
+    assert!(outcomes.contains(&&silent.to_vec::<f32>().unwrap()[..7]));
+}
+
+/// A loaded model repeats the masks of the last one until it is given another
+/// stream, and `reseed_dropout` starts the stream `new` would.
+#[test]
+fn reseeding_starts_another_sequence_of_masks() {
+    let config = config().with_residual_dropout(0.5);
+    let logits = |model: &mut DecoderTransformer| {
+        let logits = model.logits(&ids(), Mode::TRAIN).unwrap();
+        logits.to_vec::<f32>().unwrap()
+    };
+    let name = format!("rstorch-reseed-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let limits = Limits::default();
+    model(config.clone())
+        .save_checkpoint(&path, &limits)
+        .unwrap();
+    let load = || DecoderTransformer::load_checkpoint(&path, &CPU, &limits).unwrap();
+
+    let first = logits(&mut load());
+    assert_eq!(logits(&mut load()), first);
+    let reseeded = |seed| {
+        let mut model = load();
+        model.reseed_dropout(&mut Rng::seed(seed));
+        logits(&mut model)
+    };
+    assert_ne!(reseeded(1), first);
+    assert_ne!(reseeded(1), reseeded(2));
+    assert_eq!(reseeded(1), reseeded(1));
+    std::fs::remove_file(&path).unwrap();
+
+    // Without dropout the generator is not touched, as in `new`.
+    let mut rng = Rng::seed(1);
+    model(self::config()).reseed_dropout(&mut rng);
+    assert_eq!(rng.state(), Rng::seed(1).state());
+}
