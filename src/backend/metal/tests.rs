@@ -1,6 +1,6 @@
 use std::sync::{Mutex, MutexGuard, atomic::Ordering};
 
-use super::{COMMIT_THRESHOLD, INSTRUMENTATION};
+use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
 use crate::backend::{FusedOp, View, dispatch};
 use crate::layout::Layout;
 use crate::nn::{Forward, Linear, Mode, Param};
@@ -935,25 +935,42 @@ fn i64_scatter_carries_between_words() {
 
 /// GPUs outside the Apple7 family compile the shaders as MSL 2.3, the oldest
 /// version with `ulong` buffers, so anything newer has to stay behind
-/// `__METAL_VERSION__`. Nothing else here takes that path on Apple silicon.
+/// `__METAL_VERSION__`. The compare-and-swap that replaces the float atomics
+/// there is a different kernel, so it is run as well as compiled.
 #[test]
-fn shaders_compile_for_older_metal_language_versions() {
+fn shaders_compile_and_accumulate_as_msl_2_3() {
     let Some(_lane) = hardware_lane() else { return };
     let context = super::context(0).unwrap();
-    let source = objc2_foundation::NSString::from_str(super::SOURCE);
-    for version in [
-        objc2_metal::MTLLanguageVersion::Version2_3,
-        objc2_metal::MTLLanguageVersion::Version3_0,
-    ] {
-        let options = super::MTLCompileOptions::new();
-        options.setLanguageVersion(version);
-        super::MTLDevice::newLibraryWithSource_options_error(
-            &*context.raw,
-            &source,
+    let options = super::MTLCompileOptions::new();
+    options.setLanguageVersion(super::MTLLanguageVersion::Version2_3);
+    let library = context
+        .raw
+        .newLibraryWithSource_options_error(
+            &super::NSString::from_str(super::SOURCE),
             Some(&options),
         )
-        .unwrap_or_else(|error| panic!("{version:?}: {error}"));
+        .unwrap_or_else(|error| panic!("{error}"));
+    let function = library
+        .newFunctionWithName(&super::NSString::from_str("scatter_add_f32"))
+        .unwrap();
+    let fallback = context
+        .raw
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+
+    // Stand in for the native pipeline while 4096 threads contend for one slot.
+    let key = super::PipelineKey::Typed("scatter_add", DType::F32);
+    let swap = |pipeline| context.pipelines.lock().unwrap().insert(key, pipeline);
+    let native = swap(std::sync::Arc::new(super::MetalPipeline::from(fallback)));
+    let x = Tensor::ones([2], DType::F32, &METAL).unwrap();
+    let ids = Tensor::zeros([4096], DType::I64, &METAL).unwrap();
+    let src = Tensor::ones([4096], DType::F32, &METAL).unwrap();
+    let out = dispatch::backend(METAL).index_add(x.view(), 0, ids.view(), src.view());
+    match native {
+        Some(native) => drop(swap(native)),
+        None => drop(context.pipelines.lock().unwrap().remove(&key)),
     }
+    assert_eq!(host_i64s(&out.unwrap(), &[2], METAL), [4097, 1]);
 }
 
 /// Every index is checked by its own thread, yet the report has to name the
@@ -1043,6 +1060,8 @@ fn dense_bool_select_and_gather_run_on_metal() {
 fn matmul_kernels_match_cpu_around_every_block_edge() {
     let Some(_lane) = hardware_lane() else { return };
     let metal = super::MetalBackend { ordinal: 0 };
+    // Outside the Apple7 family only the fallback shaders may run.
+    let context = super::context(0).unwrap();
     let operand = |dtype, rows: usize, cols: usize, transposed: bool, device: &Device| {
         if transposed {
             small_integers(dtype, &[cols, rows], device)
@@ -1067,12 +1086,14 @@ fn matmul_kernels_match_cpu_around_every_block_edge() {
                             .unwrap();
                         let lhs = operand(dtype, m, k, lt, &METAL);
                         let rhs = operand(dtype, k, n, rt, &METAL);
-                        for gemm in [true, false] {
-                            let out = metal.matmul_with(lhs.view(), rhs.view(), gemm).unwrap();
+                        for simdgroup_matrix in [context.simdgroup_matrix, false] {
+                            let out = metal
+                                .matmul_with(lhs.view(), rhs.view(), simdgroup_matrix)
+                                .unwrap();
                             assert_eq!(
                                 host_i64s(&out, &[m, n], METAL),
                                 cpu,
-                                "{dtype} {m}x{k}x{n} lhs^T={lt} rhs^T={rt} gemm={gemm}"
+                                "{dtype} {m}x{k}x{n} lhs^T={lt} rhs^T={rt} simdgroup={simdgroup_matrix}"
                             );
                         }
                     }

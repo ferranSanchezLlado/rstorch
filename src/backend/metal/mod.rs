@@ -34,9 +34,6 @@ const COMMIT_THRESHOLD: usize = 64;
 /// Threads per threadgroup to aim for; see [`threads_per_group`].
 const TARGET_THREADS_PER_GROUP: usize = 256;
 const PARALLEL_REDUCTION_WIDTH: usize = 256;
-/// The output tile and threadgroup size of the `gemm` shaders.
-const GEMM_BLOCK: usize = 32;
-const GEMM_THREADS: usize = 128;
 const MAX_GRID_SIZE: usize = u32::MAX as usize;
 type ContextResult = std::result::Result<Arc<Context>, String>;
 type ContextRegistry = Mutex<HashMap<usize, ContextResult>>;
@@ -149,7 +146,7 @@ struct Context {
     queue: MetalCommandQueue,
     library: MetalLibrary,
     /// Whether the GPU multiplies `simdgroup` matrices, which the `gemm`
-    /// shaders are built on. Without it matmul uses the per-element kernel.
+    /// shaders are built on. Without it matmul uses the tiled kernel.
     simdgroup_matrix: bool,
     pipelines: Mutex<HashMap<PipelineKey, Arc<MetalPipeline>>>,
     submission: Mutex<Submission>,
@@ -1645,8 +1642,8 @@ impl MetalBackend {
         ])
     }
 
-    /// `gemm` allows the simdgroup-matrix shader, which needs GPU support.
-    fn matmul_with(&self, lhs: View<'_>, rhs: View<'_>, gemm: bool) -> Result<Storage> {
+    /// `simdgroup_matrix` allows the `gemm` shader, which needs GPU support.
+    fn matmul_with(&self, lhs: View<'_>, rhs: View<'_>, simdgroup_matrix: bool) -> Result<Storage> {
         let dtype = same_dtype("matmul", &[lhs, rhs])?;
         if dtype == DType::Bool {
             return Err(unsupported("matmul", lhs));
@@ -1657,11 +1654,20 @@ impl MetalBackend {
         let a = metal_storage("matmul", self.ordinal, lhs)?;
         let b = metal_storage("matmul", self.ordinal, rhs)?;
         let output = output_for(&context, dtype, plan.len)?;
-        // The shader counts rows, columns, and depth in 32 bits.
-        let gemm = gemm
-            && matches!(dtype, DType::F16 | DType::F32)
-            && plan.params[..3].iter().all(|&dim| dim <= i32::MAX as u64);
-        let pipe = pipeline_typed(&context, if gemm { "gemm" } else { "matmul" }, dtype)?;
+        let float = matches!(dtype, DType::F16 | DType::F32);
+        let sizes = &plan.params[..3];
+        // The blocked shaders, with the square of output and the threads one
+        // group works on. `gemm` counts rows, columns, and depth in 32 bits;
+        // the tiled one costs more than it saves on a partial tile.
+        let blocked = if !float || plan.len == 0 {
+            None
+        } else if simdgroup_matrix && sizes.iter().all(|&size| size <= i32::MAX as u64) {
+            Some(("gemm", 32, [128, 1]))
+        } else if sizes.iter().all(|&size| size >= 16) {
+            Some(("matmul_tiled", 16, [16, 16]))
+        } else {
+            None
+        };
         let set_args = |encoder: &MetalEncoderRef| {
             encoder.set_buffer(0, Some(&a.buffer), 0);
             encoder.set_buffer(1, Some(&b.buffer), 0);
@@ -1674,24 +1680,25 @@ impl MetalBackend {
             set_bytes(encoder, 8, &[plan.len as u64]);
         };
         let resources = [&a.buffer, &b.buffer, &output.buffer];
-        if gemm && plan.len != 0 {
+        if let Some((name, block, [width, height])) = blocked {
             encode_threadgroups(
                 &context,
-                &pipe,
+                &*pipeline_typed(&context, name, dtype)?,
                 MTLSize {
-                    width: (plan.params[2] as usize).div_ceil(GEMM_BLOCK),
-                    height: (plan.params[0] as usize).div_ceil(GEMM_BLOCK),
+                    width: (plan.params[2] as usize).div_ceil(block),
+                    height: (plan.params[0] as usize).div_ceil(block),
                     depth: plan.batches,
                 },
                 MTLSize {
-                    width: GEMM_THREADS,
-                    height: 1,
+                    width,
+                    height,
                     depth: 1,
                 },
                 &resources,
                 set_args,
             )?;
         } else {
+            let pipe = pipeline_typed(&context, "matmul", dtype)?;
             encode(&context, &pipe, plan.len, &resources, set_args)?;
         }
         Ok(Storage::Metal(output))

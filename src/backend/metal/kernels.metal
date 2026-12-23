@@ -217,6 +217,34 @@ NUMERIC_KERNELS(half, float, f16, IDENTITY_F32, FROM_F16, NORMAL_ADD, NORMAL_SUB
 NUMERIC_KERNELS(float, float, f32, IDENTITY_F32, FROM_F32, NORMAL_ADD, NORMAL_SUB, NORMAL_MUL, FLOAT_DIV)
 NUMERIC_KERNELS(long, long, i64, IDENTITY_I64, FROM_I64, WRAP_ADD, WRAP_SUB, WRAP_MUL, INT_DIV)
 
+// The blocked matmul for GPUs without simdgroup matrices: each 16x16 threadgroup
+// shares one tile of either operand at a time.
+#define MATMUL_TILE 16
+#define TILED_MATMUL(TYPE, NAME, FROM_ACC) \
+kernel void matmul_tiled_##NAME( \
+    device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device TYPE* out [[buffer(2)]], \
+    constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
+    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], \
+    uint3 group [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]]) { \
+    threadgroup float lhs_tile[MATMUL_TILE * MATMUL_TILE]; \
+    threadgroup float rhs_tile[MATMUL_TILE * MATMUL_TILE]; \
+    ulong m=p[0],k=p[1],n=p[2],row=ulong(group.y)*MATMUL_TILE+tid.y,col=ulong(group.x)*MATMUL_TILE+tid.x; \
+    ulong li=p[3],ri=p[4]; uint rest=group.z; \
+    for(uint a=br;a>0;--a){ulong c=take_coord(rest,bd[a-1]);li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
+    float acc=0.0f; \
+    for(ulong tile=0;tile<k;tile+=MATMUL_TILE){ \
+        ulong lq=tile+tid.x,rq=tile+tid.y; \
+        lhs_tile[tid.y*MATMUL_TILE+tid.x]=(row<m&&lq<k)?float(lhs[li+row*p[5]+lq*p[6]]):0.0f; \
+        rhs_tile[tid.y*MATMUL_TILE+tid.x]=(rq<k&&col<n)?float(rhs[ri+rq*p[7]+col*p[8]]):0.0f; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for(uint q=0;q<MATMUL_TILE;++q) acc+=lhs_tile[tid.y*MATMUL_TILE+q]*rhs_tile[q*MATMUL_TILE+tid.x]; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    if(row<m&&col<n)out[(group.z*m+row)*n+col]=FROM_ACC(acc); \
+}
+TILED_MATMUL(half, f16, FROM_F16)
+TILED_MATMUL(float, f32, FROM_F32)
+
 // Blocked matmul over 8x8 simdgroup matrices. A threadgroup owns one
 // GEMM_BLOCK-square tile of the output, split between four simdgroups of 2x2
 // matrices each. Its threads pack GEMM_DEPTH columns of `lhs` and rows of `rhs`

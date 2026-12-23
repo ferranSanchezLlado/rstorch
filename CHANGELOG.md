@@ -46,7 +46,7 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - Metal matmul uses `simdgroup` matrices on Apple silicon, about 3x faster than
   before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product. With the
   other changes here, a small transformer's training step is 8-11x faster on an
-  M4 Pro.
+  M4 Pro. Other GPUs keep the previous 16x16 tiled kernel.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 
 ### Fixed
