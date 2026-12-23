@@ -289,12 +289,11 @@ fn every_pool_size_gives_the_same_bits() {
                 let out = pool.install(|| fast(&a, &b, &geo));
                 out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
             };
-            let single = on(1);
-            for threads in [2, 3, 12] {
-                assert!(
-                    on(threads) == single,
-                    "{name} {input:?} on {threads} threads"
-                );
+            // Largest first: `parallel` keeps the first pool size it sees, and
+            // with one thread it would never split anything.
+            let most = on(12);
+            for threads in [3, 2, 1] {
+                assert!(on(threads) == most, "{name} {input:?} on {threads} threads");
             }
         }
     }

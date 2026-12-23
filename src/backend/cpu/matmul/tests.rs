@@ -430,9 +430,11 @@ fn batched_products_give_the_same_bits_on_any_pool() {
                 .map(f32::to_bits)
                 .collect::<Vec<_>>()
         };
-        let single = on(1);
-        for threads in [2, 5, 12] {
-            assert!(on(threads) == single, "{threads} threads");
+        // Largest first: `parallel` keeps the first pool size it sees, and with
+        // one thread it would never split anything.
+        let most = on(12);
+        for threads in [5, 2, 1] {
+            assert!(on(threads) == most, "{threads} threads");
         }
     }
 }
