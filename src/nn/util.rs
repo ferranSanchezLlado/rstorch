@@ -8,9 +8,11 @@
 //! public free-function spelling: two ways to write `state_dict` would be two
 //! ways forever.
 //!
-//! Two halves: the read-only walks ([`num_params`], [`state_dict`]) and the
+//! Three groups: the read-only walks ([`num_params`], [`state_dict`]), the
 //! mutating conversions ([`load_state_dict`], [`to_device`], [`to_dtype`]),
-//! which validate the whole walk before swapping anything.
+//! which validate the whole walk before swapping anything, and the walks that
+//! hand each parameter to the caller ([`for_each_param`],
+//! [`for_each_param_mut`], [`set_frozen`]).
 //!
 //! `state_dict` uses an opaque [`StateDict`] with validated paths and
 //! controlled mutation. Values are `Arc`-cheap clones. The representation is
@@ -18,7 +20,7 @@
 //! Persistence to safetensors is a separate concern owned by
 //! [`persist`](crate::persist).
 //!
-//! **Params vs buffers**: `num_params` counts trainable [`Param`](crate::nn::Param)
+//! **Params vs buffers**: `num_params` counts [`Param`](crate::nn::Param)
 //! elements only; `state_dict`/`load_state_dict`/`to_device`/`to_dtype`
 //! operate on both parameters and non-trainable `Tensor` buffers (`BatchNorm`
 //! running stats), so a moved or checkpointed model stays complete.
@@ -28,28 +30,153 @@
 //! rustdoc renders it (this module is private; only `ModuleExt` is
 //! re-exported).
 //!
-//! Every mutating helper validates the whole walk before it swaps anything
+//! Every converting helper validates the whole walk before it swaps anything
 //! (the in-memory sibling of [`persist::stage`](crate::persist::stage)), so a
 //! rejected load or a failed conversion leaves the model exactly as it was.
 
+use crate::autograd::GradKey;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::nn::Module;
 use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut};
+use crate::nn::{Module, Param};
 use crate::tensor::Tensor;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// Total number of scalar elements across all **trainable parameters** of
-/// `module` (buffers are excluded).
-pub(crate) fn num_params<M: Module + ?Sized>(module: &M) -> usize {
+/// Total number of scalar elements across the parameters of `module` that
+/// `count` accepts (buffers are excluded).
+fn count_elements<M: Module + ?Sized>(module: &M, count: impl Fn(&Param) -> bool) -> usize {
     let mut total = 0usize;
     visit_all(module, &mut |_path, leaf| {
-        if let Leaf::Param(p) = leaf {
+        if let Leaf::Param(p) = leaf
+            && count(p)
+        {
             total += p.value().num_elements();
         }
     });
     total
+}
+
+/// Total number of scalar elements across all parameters of `module`.
+pub(crate) fn num_params<M: Module + ?Sized>(module: &M) -> usize {
+    count_elements(module, |_| true)
+}
+
+/// Total number of scalar elements across the parameters that are not frozen.
+fn num_trainable_params<M: Module + ?Sized>(module: &M) -> usize {
+    count_elements(module, |p| !p.is_frozen())
+}
+
+/// Set the freeze flag of every parameter whose path `matches`, returning how
+/// many matched.
+fn set_frozen<M: Module + ?Sized>(
+    module: &mut M,
+    matches: &mut dyn FnMut(&str) -> bool,
+    frozen: bool,
+) -> usize {
+    let mut matched = 0;
+    visit_all_mut(module, &mut |path, leaf| {
+        if let LeafMut::Param(p) = leaf
+            && matches(path)
+        {
+            matched += 1;
+            if frozen { p.freeze() } else { p.unfreeze() }
+        }
+    });
+    matched
+}
+
+/// Every parameter's identity by path. A walk that emits one parameter twice,
+/// or two under one path, is refused: a caller keeping state per path would mix
+/// them up.
+fn param_keys<M: Module + ?Sized>(
+    op: &'static str,
+    module: &M,
+) -> Result<BTreeMap<String, GradKey>> {
+    let mut keys = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut failure = None;
+    visit_all(module, &mut |path, leaf| {
+        if let Leaf::Param(p) = leaf {
+            let key = p.grad_key();
+            if !seen.insert(key) || keys.insert(path.to_string(), key).is_some() {
+                failure.get_or_insert_with(|| {
+                    Error::invalid_arg(
+                        op,
+                        format!(
+                            "module emits `{path}` twice, or its parameter under another path too"
+                        ),
+                    )
+                });
+            }
+        }
+    });
+    failure.map_or(Ok(keys), Err)
+}
+
+/// Call `f` on every parameter in walk order, up to its first error.
+fn for_each_param<M: Module + ?Sized>(
+    module: &M,
+    f: &mut dyn FnMut(&str, &Param) -> Result<()>,
+) -> Result<()> {
+    param_keys("for_each_param", module)?;
+    let mut failure = None;
+    visit_all(module, &mut |path, leaf| {
+        if let Leaf::Param(p) = leaf
+            && failure.is_none()
+        {
+            failure = f(path, p).err();
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}
+
+/// The mutable [`for_each_param`]. `f` could assign a whole new `Param` through
+/// its reference, which would orphan the optimizer state and gradients kept
+/// under the old identity, so the identity is compared after every call.
+fn for_each_param_mut<M: Module + ?Sized>(
+    module: &mut M,
+    f: &mut dyn FnMut(&str, &mut Param) -> Result<()>,
+) -> Result<()> {
+    const OP: &str = "for_each_param_mut";
+    let mut expected = param_keys(OP, module)?;
+    let mut failure = None;
+    visit_all_mut(module, &mut |path, leaf| {
+        let LeafMut::Param(p) = leaf else {
+            return;
+        };
+        if failure.is_some() {
+            return;
+        }
+        let key = p.grad_key();
+        if expected.remove(path) != Some(key) {
+            failure = Some(Error::invalid_arg(
+                OP,
+                format!("visit and visit_mut disagree about the parameter at `{path}`"),
+            ));
+            return;
+        }
+        failure = f(path, p).err();
+        if failure.is_none() && p.grad_key() != key {
+            failure = Some(Error::invalid_arg(
+                OP,
+                format!(
+                    "the parameter at `{path}` was replaced by another `Param`, which loses its \
+                     gradients and optimizer state; change its value with `Param::set`"
+                ),
+            ));
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    match expected.keys().next() {
+        Some(path) => Err(Error::invalid_arg(
+            OP,
+            format!("`{path}` is emitted by visit but not by visit_mut"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Collect the module's parameters **and buffers** into a validated,
@@ -323,8 +450,8 @@ pub(crate) fn to_dtype<M: Module + ?Sized>(module: &mut M, dtype: DType) -> Resu
     })
 }
 
-/// The discoverable, method-call spelling of this module's five model-level
-/// utilities. Blanket-implemented for every [`Module`], so
+/// The discoverable, method-call spelling of the model-level utilities.
+/// Blanket-implemented for every [`Module`], so
 /// `use rstorch::prelude::*; model.num_params()` resolves without naming
 /// this trait — the whole reason it exists: the underlying functions used to
 /// be free functions in an internal module that `prelude` never exported,
@@ -334,6 +461,16 @@ pub(crate) fn to_dtype<M: Module + ?Sized>(module: &mut M, dtype: DType) -> Resu
 /// available on an erased model — `&mut dyn Module` is the type the optimizer
 /// `step` takes, and a `Box<dyn Module>` is how a heterogeneous zoo is stored.
 /// A `Sized` bound here would have left those holders with no spelling at all.
+/// That is also why the methods taking a closure take it as `&mut dyn FnMut`:
+/// write `model.freeze(&mut |path| path.starts_with("backbone."))`.
+///
+/// A model's own inherent method of the same name takes precedence over the one
+/// here if both take the same kind of `self`. If the model's takes `&mut self`
+/// where this trait takes `&self` ([`for_each_param`](Self::for_each_param),
+/// [`num_trainable_params`](Self::num_trainable_params)), calling it on an owned
+/// `model` picks the trait's. A qualified call is unambiguous either way:
+/// `MyModel::for_each_param(&mut model, ..)` or
+/// `ModuleExt::for_each_param(&model, ..)`.
 ///
 /// The `typed` half of the crate keeps free functions
 /// (`typed::nn::state_dict`) rather than a parallel trait. That is deliberate,
@@ -341,13 +478,131 @@ pub(crate) fn to_dtype<M: Module + ?Sized>(module: &mut M, dtype: DType) -> Resu
 /// `typed::nn` module docs.
 ///
 /// See the [`nn`](crate::nn) module docs for the replication recipe and the
-/// all-or-nothing loading/conversion guarantee every mutating method here
-/// follows.
+/// all-or-nothing guarantee that loading and conversion follow.
 pub trait ModuleExt: Module {
-    /// Total number of scalar elements across all **trainable parameters**
-    /// (buffers are excluded).
+    /// Total number of scalar elements across all [`Param`]s, frozen ones
+    /// included (buffers are excluded).
     fn num_params(&self) -> usize {
         num_params(self)
+    }
+
+    /// Total number of scalar elements across the [`Param`]s that are not
+    /// frozen: what an optimizer step updates.
+    fn num_trainable_params(&self) -> usize {
+        num_trainable_params(self)
+    }
+
+    /// Freeze every parameter whose dotted path `matches`, returning how many
+    /// parameters matched, already frozen ones included. Check the result: `0`
+    /// usually means a typo in the predicate.
+    ///
+    /// This is [`Param::freeze`] by path. From then on a forward pass records
+    /// nothing for the parameter, `backward` does not compute its gradient, and
+    /// an optimizer step leaves it alone, weight decay included, without asking
+    /// for a gradient. The optimizer keeps the parameter's moments and step
+    /// clock as they were; see [`unfreeze`](Self::unfreeze).
+    ///
+    /// The flag belongs to the live model. [`load_state_dict`](Self::load_state_dict),
+    /// [`to_device`](Self::to_device) and [`to_dtype`](Self::to_dtype) keep it,
+    /// but no state dict or checkpoint records it, so freeze again after
+    /// building a new model to load into.
+    ///
+    /// Freezing covers parameters, not behavior: a [`Mode`](crate::nn::Mode)
+    /// that trains still runs dropout and still updates the running statistics
+    /// of a frozen [`BatchNorm2d`](crate::nn::BatchNorm2d). Run a frozen
+    /// backbone under [`Mode::EVAL`](crate::nn::Mode::EVAL) to hold those too.
+    ///
+    /// ```
+    /// use rstorch::prelude::*;
+    ///
+    /// let (dev, mut rng) = (Device::Cpu, Rng::seed(0));
+    /// let mut model = Sequential::new()
+    ///     .push(Linear::new(4, 8, &dev, &mut rng)?)
+    ///     .push(Linear::new(8, 2, &dev, &mut rng)?);
+    /// assert_eq!(model.freeze(&mut |path| path.starts_with("0.")), 2);
+    /// assert_eq!(model.num_trainable_params(), 8 * 2 + 2);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    fn freeze(&mut self, matches: &mut dyn FnMut(&str) -> bool) -> usize {
+        set_frozen(self, matches, true)
+    }
+
+    /// Undo [`freeze`](Self::freeze) for every parameter whose dotted path
+    /// `matches`, returning how many parameters matched.
+    ///
+    /// Training resumes where it stopped: the optimizer continues from the
+    /// moments and step clock the parameter had when it was frozen, as if the
+    /// steps in between had not happened. A parameter that was never updated
+    /// starts fresh.
+    fn unfreeze(&mut self, matches: &mut dyn FnMut(&str) -> bool) -> usize {
+        set_frozen(self, matches, false)
+    }
+
+    /// Call `f` with the dotted path and [`Param`] of every parameter, in walk
+    /// order (the order fields are declared in). The paths are those of
+    /// [`state_dict`](Self::state_dict) and of optimizer groups.
+    ///
+    /// Buffers are not visited; `state_dict` has their values.
+    ///
+    /// # Errors
+    ///
+    /// The first error `f` returns, after which it is not called again.
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg), before the first call,
+    /// if a hand-written [`Module`] emits a parameter or a path twice.
+    ///
+    /// ```
+    /// use rstorch::prelude::*;
+    ///
+    /// let mut model = Linear::new(3, 2, &Device::Cpu, &mut Rng::seed(0))?;
+    /// let x = Tensor::ones([1, 3], DType::F32, &Device::Cpu)?;
+    /// let grads = model.forward(&x, Mode::TRAIN)?.sum_all()?.backward()?;
+    /// // The gradient norm of every layer, for a training log.
+    /// let mut norms = Vec::new();
+    /// model.for_each_param(&mut |path, param| {
+    ///     let grad = grads.wrt(param)?;
+    ///     norms.push(format!("{path} {:.2}", grad.mul(&grad)?.sum_all()?.item()?.sqrt()));
+    ///     Ok(())
+    /// })?;
+    /// assert_eq!(norms, ["weight 2.45", "bias 1.41"]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    fn for_each_param(&self, f: &mut dyn FnMut(&str, &Param) -> Result<()>) -> Result<()> {
+        for_each_param(self, f)
+    }
+
+    /// The mutable [`for_each_param`](Self::for_each_param), for updating
+    /// parameters by path.
+    ///
+    /// `f` may call any `&mut` method of [`Param`]:
+    ///
+    /// - [`Param::set`] replaces the value and keeps the parameter's identity,
+    ///   so its gradients, optimizer moments and step clock stay attached. It
+    ///   rejects another shape. It accepts another dtype or device, with the
+    ///   caveat of [`to_dtype`](Self::to_dtype): existing optimizer moments are
+    ///   not converted and the next step is refused, so do that before the
+    ///   first one.
+    /// - [`Param::freeze`] and [`Param::unfreeze`] behave as
+    ///   [`freeze`](Self::freeze) describes.
+    ///
+    /// Assigning a different `Param` through the reference is an error, because
+    /// the optimizer would silently lose track of the parameter.
+    ///
+    /// This is not a transaction. Parameters visited before an error keep their
+    /// changes, and a wrongly assigned `Param` stays where it was put. To
+    /// update all or nothing, compute the new values with `for_each_param`
+    /// first and only `set` them here.
+    ///
+    /// # Errors
+    ///
+    /// The first error `f` returns, after which it is not called again.
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) if `f` replaces a
+    /// `Param`, or if a hand-written [`Module`] emits a parameter or a path
+    /// twice or its two walks disagree.
+    fn for_each_param_mut(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut Param) -> Result<()>,
+    ) -> Result<()> {
+        for_each_param_mut(self, f)
     }
 
     /// Collect this module's parameters and buffers into a validated,
@@ -874,8 +1129,8 @@ fn restore<M: Module + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nn::Param;
     use crate::nn::visit::{Visitor, VisitorMut};
+    use crate::nn::{Forward, Linear, Mode, Sequential};
 
     fn dev() -> Device {
         Device::Cpu
@@ -962,6 +1217,74 @@ mod tests {
             values(dst.cell.weight.value()),
             values(src.cell.weight.value())
         );
+    }
+
+    #[test]
+    fn a_frozen_parameter_launches_no_gradient_kernels() {
+        let mut rng = crate::Rng::seed(0);
+        let mut linear = |i, o| Linear::new(i, o, &dev(), &mut rng).unwrap();
+        let mut net = Sequential::new().push(linear(3, 4)).push(linear(4, 2));
+        let x = t(&[1.0; 6], &[2, 3]);
+        let mut products = |frozen: &str| {
+            net.unfreeze(&mut |_| true);
+            net.freeze(&mut |path| !frozen.is_empty() && path.starts_with(frozen));
+            let loss = net.forward(&x, Mode::TRAIN).unwrap().sum_all().unwrap();
+            let (_grads, launched) = crate::backend::launches::during(|| loss.backward().unwrap());
+            launched.iter().filter(|kernel| *kernel == "matmul").count()
+        };
+        // One product per weight, and one to carry the cotangent through layer
+        // 1 as long as anything in layer 0 needs it.
+        assert_eq!(products(""), 3);
+        assert_eq!(products("0.weight"), 2);
+        assert_eq!(products("0."), 1);
+        assert_eq!(products("1."), 2);
+    }
+
+    #[test]
+    fn param_walks_refuse_a_malformed_module() {
+        struct Malformed {
+            a: Param,
+            b: Param,
+            read: [(&'static str, bool); 2],
+            write: Vec<&'static str>,
+        }
+        impl Module for Malformed {
+            fn visit(&self, v: &mut Visitor) {
+                for (path, first) in self.read {
+                    v.param(path, if first { &self.a } else { &self.b });
+                }
+            }
+            fn visit_mut(&mut self, v: &mut VisitorMut) {
+                for path in &self.write {
+                    let a = *path == "a";
+                    v.param(path, if a { &mut self.a } else { &mut self.b });
+                }
+            }
+        }
+        let run = |read, write: &[&'static str]| {
+            let mut m = Malformed {
+                a: Param::new(t(&[1.0], &[1])),
+                b: Param::new(t(&[1.0], &[1])),
+                read,
+                write: write.to_vec(),
+            };
+            let shared = m.for_each_param(&mut |_, _| Ok(()));
+            let mut calls = 0;
+            let mutable = m.for_each_param_mut(&mut |_, _| {
+                calls += 1;
+                Ok(())
+            });
+            (shared.is_ok(), mutable.is_ok(), calls)
+        };
+        let good = [("a", true), ("b", false)];
+        assert_eq!(run(good, &["a", "b"]), (true, true, 2));
+        // One parameter under two paths, and two parameters under one.
+        assert_eq!(run([("a", true), ("b", true)], &["a"]), (false, false, 0));
+        assert_eq!(run([("a", true), ("a", false)], &["a"]), (false, false, 0));
+        // A mutable walk that forgets, renames, or repeats a parameter.
+        assert_eq!(run(good, &["a"]), (true, false, 1));
+        assert_eq!(run(good, &["a", "c"]), (true, false, 1));
+        assert_eq!(run(good, &["a", "a", "b"]), (true, false, 1));
     }
 
     #[test]

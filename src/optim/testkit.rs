@@ -281,6 +281,69 @@ pub(crate) fn assert_every_rejection_is_atomic<R: Rule>(build: impl Fn() -> Engi
     check(build(), |opt, _| opt.set_lr(-1.0), refuse);
 }
 
+/// Moments are not converted with their parameter, so a step that would combine
+/// the two is refused before it updates the parameters visited earlier.
+pub(crate) fn assert_state_left_behind_by_a_conversion_is_refused<R: Rule>(
+    build: impl Fn() -> Engine<R>,
+) {
+    type Convert = fn(&Tensor) -> Result<Tensor>;
+    let mut conversions: Vec<Convert> = vec![|t| t.to_dtype(DType::F64)];
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if t(&[1.0]).to_device(&Device::Metal(0)).is_ok() {
+        conversions.push(|t| t.to_device(&Device::Metal(0)));
+    }
+    // One backward pass per parameter, so they need not share a dtype.
+    let grads = |model: &Net| {
+        let mut all = None;
+        model
+            .for_each_param(&mut |_, param| {
+                if !param.is_frozen() {
+                    let grads = param.get(Mode::TRAIN).sum_all()?.backward()?;
+                    all = Some(match all.take() {
+                        Some(sum) => grads.merge(sum)?,
+                        None => grads,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+        all.unwrap()
+    };
+    for convert in conversions {
+        let (mut model, mut opt) = (Net::ones(), build());
+        for _ in 0..2 {
+            step_once(&mut opt, &mut model);
+        }
+        // The last parameter in the walk.
+        let bias = &mut model.head.bias;
+        bias.set(convert(bias.value()).unwrap()).unwrap();
+
+        let before = checkpoint(&opt, &model);
+        let trunk = values(model.trunk.weight.value());
+        let g = grads(&model);
+        let err = opt.step(&mut model, g).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::DTypeMismatch { op: "step", .. } | Error::DeviceMismatch { op: "step", .. }
+            ),
+            "{err}"
+        );
+        assert_eq!(values(model.trunk.weight.value()), trunk, "{err}");
+        assert_eq!(checkpoint(&opt, &model), before, "{err}");
+
+        // It only matters to a step that would update the parameter.
+        model.head.bias.freeze();
+        let g = grads(&model);
+        opt.step(&mut model, g).unwrap();
+        assert_ne!(values(model.trunk.weight.value()), trunk);
+        model.head.bias.unfreeze();
+        // An optimizer without state for it takes the converted parameter.
+        let g = grads(&model);
+        build().step(&mut model, g).unwrap();
+    }
+}
+
 /// The pre-pass's two bailouts are *ordered*, and which one a caller sees is
 /// observable: an exhausted clock outranks an out-of-range hyperparameter even
 /// though the walk meets the bad hyperparameter first (`trunk.weight` leads,

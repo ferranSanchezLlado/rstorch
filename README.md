@@ -62,7 +62,7 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 |---|---|
 | Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
 | Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
-| `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
+| `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, `#[derive(Module)]`, and visiting or freezing parameters by path |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
 | `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |

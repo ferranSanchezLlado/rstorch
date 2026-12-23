@@ -2,6 +2,7 @@
 
 use crate::autograd::Grads;
 use crate::backend::{FusedOp, dispatch};
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::nn::{Module, Param};
 use crate::persist::Envelope;
@@ -199,6 +200,10 @@ impl Rule for AdamRule {
 
     fn buffers(moments: &Moments) -> Vec<(&'static str, &Tensor)> {
         vec![("m", &moments.m), ("v", &moments.v)]
+    }
+
+    fn read_by_update(moments: &Moments, _hyper: AdamGroup, _dtype: DType) -> [Option<&Tensor>; 2] {
+        [Some(&moments.m), Some(&moments.v)]
     }
 
     fn adopt(&mut self, base: &mut AdamGroup, incoming: &Incoming) -> Result<()> {
@@ -572,8 +577,8 @@ mod tests {
         assert_a_step_resolves_each_group_once,
         assert_an_exhausted_clock_outranks_an_invalid_hyperparameter,
         assert_converges_on_a_tiny_regression, assert_every_rejection_is_atomic,
-        assert_next_step_is_refused, assert_state_round_trips, assert_unstable_walks_are_refused,
-        close, with_clocks,
+        assert_next_step_is_refused, assert_state_left_behind_by_a_conversion_is_refused,
+        assert_state_round_trips, assert_unstable_walks_are_refused, close, with_clocks,
     };
 
     /// One update of `model` under `opt`, panicking on anything but success.
@@ -892,6 +897,12 @@ mod tests {
     #[test]
     fn a_rejected_step_leaves_parameters_moments_and_clocks_untouched() {
         assert_every_rejection_is_atomic(|| AdamW::new(0.1, 0.01).engine);
+    }
+
+    #[test]
+    fn a_parameter_converted_after_a_step_is_refused_before_any_update() {
+        assert_state_left_behind_by_a_conversion_is_refused(|| Adam::new(0.1).engine);
+        assert_state_left_behind_by_a_conversion_is_refused(|| AdamW::new(0.1, 0.01).engine);
     }
 
     #[test]
