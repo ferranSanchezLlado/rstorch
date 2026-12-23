@@ -325,9 +325,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   the value it was computed from, whether or not it depends on what was
   selected, so a bad batch cannot update parameters unnoticed.
 - `scaled_dot_product_attention` divides the queries by `√head_dim` instead of
-  the product, which could overflow `F16` where the scores do not and turn the
-  output into NaN. `F32` results change in the last bits, unless `head_dim` is a
-  power of four.
+  their product with the keys, which could overflow `F16` where the scores do
+  not and turn the output into NaN. The backward pass divides the gradient of
+  the scores before multiplying it by the keys or the queries, as it did before.
+  `F32` results change in the last bits, unless `head_dim` is a power of four.
 - `F16` and `BF16` gradients are computed in `F32` and rounded once, for the
   rules that still rounded in between: `recip`, `pow`, `exp`, `sqrt`, `tanh`,
   `sigmoid`, `gelu`, `erf`, `silu`, `prod`, `softmax`, `max` and `min` with

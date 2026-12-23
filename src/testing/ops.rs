@@ -430,6 +430,17 @@ fn table() -> Vec<Entry> {
             },
         )
         .composite(1.0, 16.0),
+        // Large keys and small queries: the gradient has to be divided by √64
+        // before it meets either, or `F16` loses it to overflow or underflow.
+        on(
+            "scaled_dot_product_attention, large",
+            &[&[1, 64], &[4, 64], &[4, 1]],
+            |x| {
+                let (q, k) = (x[0].div_scalar(128.0)?, x[1].mul_scalar(32.0)?);
+                nn::scaled_dot_product_attention(&q, &k, &x[2].mul_scalar(8.0)?, None)
+            },
+        )
+        .composite(1.0, 16.0),
         on("MultiHeadAttention", &[&[1, 3, 4]], |x| {
             let build = |rng: &mut Rng| nn::MultiHeadAttention::new(4, 2, &CPU, rng);
             layer(&x[0], build, |l| l.attend(&x[0], None, Mode::TRAIN))

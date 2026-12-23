@@ -2,6 +2,8 @@
 //! splitting and merging, and gradients.
 
 use super::*;
+use crate::autograd::BackwardOptions;
+use crate::backend::for_each_test_device;
 use crate::nn::ModuleExt;
 use crate::testing::check_grad;
 
@@ -246,6 +248,48 @@ fn reduced_precision_scores_only_overflow_after_the_scale() {
         assert!((1.0..=1.5).contains(&narrow[0]), "{dtype}: {narrow:?}");
         assert!(narrow.iter().all(|x| x.is_finite()), "{dtype}: {narrow:?}");
     }
+}
+
+#[test]
+fn reduced_precision_gradients_only_overflow_after_the_scale() {
+    // The gradient of the query is 32768 in F16, eight times less than the
+    // product with the keys it comes from.
+    for_each_test_device(|device| {
+        let of = |value: f64, dims: [usize; 2]| {
+            let x = Tensor::full(dims, value, DType::F16, &device)?;
+            x.traced()
+        };
+        let Ok(q) = of(0.0, [1, 64]) else {
+            return; // The adapter has no F16.
+        };
+        // Half of the keys point one way and half the other, as do the values,
+        // so that every pair adds to the gradient.
+        let sign = Tensor::from_vec((0..512).map(|i| (i % 2) as f32).collect(), [512, 1], &CPU);
+        let sign = sign
+            .unwrap()
+            .mul_scalar(2.0)
+            .unwrap()
+            .sub_scalar(1.0)
+            .unwrap();
+        let sign = sign
+            .to_dtype(DType::F16)
+            .unwrap()
+            .to_device(&device)
+            .unwrap();
+        let k = of(16.0, [512, 64]).unwrap().mul(&sign).unwrap();
+        let val = of(16.0, [512, 1]).unwrap().mul(&sign).unwrap();
+        let out = scaled_dot_product_attention(&q, &k, &val, None).unwrap();
+        let cotangent = out.detach().full_like(1024.0).unwrap();
+        for create_graph in [false, true] {
+            let options = BackwardOptions::new()
+                .with_cotangent(cotangent.clone())
+                .with_create_graph(create_graph);
+            let grads = out.backward_with(&options).unwrap();
+            let gradient = grads.wrt_input(&q).unwrap().detach();
+            let gradient = gradient.to_dtype(DType::F32).unwrap();
+            assert_eq!(v(&gradient), [32768.0; 64], "{device}");
+        }
+    });
 }
 
 #[test]

@@ -158,12 +158,8 @@ pub(crate) fn attention_with(
     }
 
     // `[.., q_len, head_dim] @ [.., head_dim, kv_len]` — the transpose is a
-    // free layout change, so no copy of the keys is made. The queries are
-    // scaled rather than the product, which can overflow `F16` where the scores
-    // do not.
-    let scores = q
-        .div_scalar((head_dim as f64).sqrt())?
-        .matmul(&k.transpose(-2, -1)?)?;
+    // free layout change, so no copy of the keys is made.
+    let scores = q.matmul_divided(&k.transpose(-2, -1)?, (head_dim as f64).sqrt())?;
     let scores = match mask {
         Some(mask) => {
             check_mask(OP, mask, &scores)?;
