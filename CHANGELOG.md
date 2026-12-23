@@ -185,6 +185,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `gather` along the last axis with an index smaller than the source on another
   axis read the wrong rows on Metal, and its gradient was added to the wrong
   elements. Neither reported an error.
+- The CUDA backend had the same defect in `gather` and its gradient, and for
+  `F16` the gradient kernel could also read past the end of the index buffer.
+  Such shapes now take the general kernels. This change is type-checked for
+  Linux but has not been run on CUDA hardware.
 - `index_select` from an empty axis 0 on Metal is an `Error::IndexOutOfBounds`.
   It used to panic and leave the device unusable for the rest of the process.
 
