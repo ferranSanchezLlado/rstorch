@@ -24,8 +24,8 @@ const POSITIONS: usize = 2;
 /// its tokens to every layer; the existing prefix is attended to directly and is
 /// never projected again.
 ///
-/// Storage grows geometrically up to the model's context length, so appending a
-/// token does not copy the tokens before it. Steps that record gradients are the
+/// Storage grows in powers of two up to the model's context length, so appending
+/// a token does not copy the tokens before it. Steps that record gradients are the
 /// exception: they build a new prefix each time, because the graph holds on to
 /// the old one.
 pub struct KvCache {
@@ -49,9 +49,9 @@ impl KvCache {
         }
     }
 
-    /// Make the first allocation large enough for `positions` positions.
+    /// Allocate room for `positions` positions from the start.
     pub(super) fn with_capacity(mut self, positions: usize) -> KvCache {
-        self.capacity = positions.min(self.max_len);
+        self.capacity = positions;
         self
     }
 
@@ -65,9 +65,14 @@ impl KvCache {
         self.len == 0
     }
 
-    /// Check that this cache came from the model identified by `model_id` and
-    /// has room for `tokens` more positions.
-    pub(super) fn check(&self, op: &'static str, model_id: &Arc<()>, tokens: usize) -> Result<()> {
+    /// Start adding `tokens` positions, after checking that the cache came from
+    /// the model identified by `model_id` and has room for them.
+    pub(super) fn begin(
+        &mut self,
+        op: &'static str,
+        model_id: &Arc<()>,
+        tokens: usize,
+    ) -> Result<CacheStep<'_>> {
         if !Arc::ptr_eq(&self.model_id, model_id) {
             return Err(Error::InvalidArg {
                 op,
@@ -83,16 +88,35 @@ impl KvCache {
                 ),
             });
         }
-        Ok(())
+        let end = self.len + tokens;
+        Ok(CacheStep {
+            // Powers of two, because a backend that pools its buffers by size
+            // would otherwise keep one set for every length ever generated.
+            capacity: end.max(self.capacity).next_power_of_two().min(self.max_len),
+            end,
+            shared: Vec::new(),
+            cache: self,
+        })
     }
+}
 
-    /// Write the `keys` and `values` of the positions after the cached ones into
-    /// `layer`, and return that layer's whole prefix including them.
-    ///
-    /// The new positions only become part of the cache with
-    /// [`commit`](KvCache::commit), once every layer has succeeded. Until then a
-    /// failure leaves the cache as it was: what was written lies past `len`, and
-    /// the next append overwrites it.
+/// Positions being added to a [`KvCache`], layer by layer.
+///
+/// They count as cached once [`commit`](CacheStep::commit) runs, after every
+/// layer has succeeded. Dropping the step instead leaves the cache as it was.
+pub(super) struct CacheStep<'a> {
+    cache: &'a mut KvCache,
+    /// The number of cached positions after this step.
+    end: usize,
+    /// How many positions a buffer allocated by this step holds.
+    capacity: usize,
+    /// New prefixes that a graph may hold on to, with their layer.
+    shared: Vec<(usize, [Tensor; 2])>,
+}
+
+impl CacheStep<'_> {
+    /// Add the `keys` and `values` of the new positions to `layer`, and return
+    /// that layer's whole prefix including them.
     pub(super) fn append(
         &mut self,
         layer: usize,
@@ -100,25 +124,42 @@ impl KvCache {
         values: &Tensor,
         mode: Mode,
     ) -> Result<(Tensor, Tensor)> {
-        // Doubling keeps the total cost of growing proportional to the final
-        // length.
-        let capacity = self.capacity.max(2 * self.len).min(self.max_len);
-        let slots = &mut self.layers[layer];
+        let len = self.cache.len;
+        let [key_rows, value_rows] = &mut self.cache.layers[layer];
         // Attention over traced keys also captures the values, and the other
         // way around, so one traced half makes both of them shared.
-        let shared = mode.records()
+        if mode.records()
             || [keys, values].iter().any(|new| new.node().is_some())
-            || slots.iter().flatten().any(Rows::is_traced);
-        let [key_rows, value_rows] = slots;
+            || [&*key_rows, &*value_rows]
+                .into_iter()
+                .flatten()
+                .any(Rows::is_traced)
+        {
+            let extend = |rows: &Option<Rows>, new: &Tensor| match rows {
+                Some(rows) if len > 0 => {
+                    Tensor::cat(&[&rows.prefix(len)?, new], POSITIONS as isize)
+                }
+                _ => Ok(new.clone()),
+            };
+            let rows = [extend(key_rows, keys)?, extend(value_rows, values)?];
+            self.shared.push((layer, rows.clone()));
+            let [keys, values] = rows;
+            return Ok((keys, values));
+        }
+        // Written past `len`, where the next step overwrites it if this one
+        // fails.
         Ok((
-            append_rows(key_rows, self.len, keys, capacity, shared)?,
-            append_rows(value_rows, self.len, values, capacity, shared)?,
+            write_rows(key_rows, len, keys, self.capacity)?,
+            write_rows(value_rows, len, values, self.capacity)?,
         ))
     }
 
-    /// Count `tokens` appended positions as cached.
-    pub(super) fn commit(&mut self, tokens: usize) {
-        self.len += tokens;
+    /// Count the new positions as cached.
+    pub(super) fn commit(self) {
+        for (layer, rows) in self.shared {
+            self.cache.layers[layer] = rows.map(|rows| Some(Rows::Shared(rows)));
+        }
+        self.cache.len = self.end;
     }
 }
 
@@ -145,15 +186,13 @@ impl Rows {
     }
 }
 
-/// Put `new` after the first `len` positions of `slot` and return them all,
-/// `shared` telling whether a graph may hold on to the result. If this takes a
-/// new buffer, it gets room for `capacity` positions.
-fn append_rows(
+/// Write `new` after the first `len` positions of `slot` and return them all. If
+/// this takes a new buffer, it gets room for `capacity` positions.
+fn write_rows(
     slot: &mut Option<Rows>,
     len: usize,
     new: &Tensor,
     capacity: usize,
-    shared: bool,
 ) -> Result<Tensor> {
     if len == 0 {
         // Anything here was left by a failed first step, perhaps for another
@@ -161,22 +200,13 @@ fn append_rows(
         *slot = None;
     }
     let end = len + new.dims()[POSITIONS];
-    if shared {
-        let rows = match slot {
-            Some(rows) => Tensor::cat(&[&rows.prefix(len)?, new], POSITIONS as isize)?,
-            None => new.clone(),
-        };
-        *slot = Some(Rows::Shared(rows.clone()));
-        return Ok(rows);
-    }
-
     if let Some(Rows::Owned(buffer)) = slot
         && buffer.capacity() >= end
     {
         buffer.write(len, new)?;
         return buffer.prefix(end);
     }
-    let mut buffer = Buffer::allocate(new, capacity.max(end))?;
+    let mut buffer = Buffer::allocate(new, capacity)?;
     if let Some(rows) = slot {
         buffer.write(0, &rows.prefix(len)?)?;
     }
@@ -258,30 +288,44 @@ mod tests {
         }
     }
 
+    /// One committed step of a single-layer cache.
+    fn step(cache: &mut KvCache, keys: &Tensor, values: &Tensor, mode: Mode) -> [Tensor; 2] {
+        let model_id = Arc::clone(&cache.model_id);
+        let mut step = cache.begin("test", &model_id, keys.dims()[2]).unwrap();
+        let (keys, values) = step.append(0, keys, values, mode).unwrap();
+        step.commit();
+        [keys, values]
+    }
+
+    fn assert_same(actual: &Tensor, expected: &Tensor) {
+        assert_eq!(actual.dims(), expected.dims());
+        assert_eq!(
+            actual.to_vec::<f32>().unwrap(),
+            expected.to_vec::<f32>().unwrap()
+        );
+    }
+
     /// The point of the buffer: a step writes its own rows and nothing else.
     #[test]
     fn appending_reuses_the_buffer_until_it_is_full() {
-        let all = rows(2, 12);
-        let mut cache = KvCache::new(1, 12, Arc::new(())).with_capacity(5);
-        let mut addresses = Vec::new();
-        for position in 0..12 {
-            let new = all.narrow(2, position, 1).unwrap();
-            let (keys, values) = cache.append(0, &new, &new, Mode::EVAL).unwrap();
-            let expected = all.narrow(2, 0, position + 1).unwrap();
-            for prefix in [&keys, &values] {
-                assert_eq!(prefix.dims(), expected.dims());
-                assert_eq!(
-                    prefix.to_vec::<f32>().unwrap(),
-                    expected.to_vec::<f32>().unwrap()
-                );
+        let all = rows(2, 24);
+        // Room for 5 is rounded up to 8, and 32 is more than the cache may hold.
+        for (capacity, expected) in [(0, vec![1, 2, 4, 8, 16, 24]), (5, vec![8, 16, 24])] {
+            let mut cache = KvCache::new(1, 24, Arc::new(())).with_capacity(capacity);
+            let (mut capacities, mut previous) = (Vec::new(), std::ptr::null());
+            for position in 0..24 {
+                let new = all.narrow(2, position, 1).unwrap();
+                let prefixes = step(&mut cache, &new, &new, Mode::EVAL);
+                for prefix in &prefixes {
+                    assert_same(prefix, &all.narrow(2, 0, position + 1).unwrap());
+                }
+                if address(&prefixes[0]) != previous {
+                    previous = address(&prefixes[0]);
+                    capacities.push(prefixes[0].storage().len() / (2 * 2 * 3));
+                }
             }
-            addresses.push(address(&keys));
-            drop((keys, values));
-            cache.commit(1);
+            assert_eq!(capacities, expected);
         }
-        // Capacities 5, 10, then the maximum of 12.
-        addresses.dedup();
-        assert_eq!(addresses.len(), 3);
     }
 
     /// Rows that a graph may refer to are never overwritten, and an unrecorded
@@ -291,15 +335,28 @@ mod tests {
         let mut cache = KvCache::new(1, 8, Arc::new(()));
         let new = rows(1, 2);
         let recorded = Mode::EVAL.recorded();
-        let (first, _) = cache.append(0, &new, &new, recorded).unwrap();
-        cache.commit(2);
-        let (second, _) = cache.append(0, &new, &new, recorded).unwrap();
-        cache.commit(2);
+        let [first, _] = step(&mut cache, &new, &new, recorded);
+        let [second, _] = step(&mut cache, &new, &new, recorded);
         assert_ne!(address(&first), address(&second));
         assert!(matches!(cache.layers[0][0], Some(Rows::Shared(_))));
 
-        cache.append(0, &new, &new, Mode::EVAL).unwrap();
+        let [third, _] = step(&mut cache, &new, &new, Mode::EVAL);
         assert!(matches!(cache.layers[0][0], Some(Rows::Owned(_))));
-        assert_eq!(second.to_vec::<f32>().unwrap().len(), 2 * 4 * 3);
+        assert_same(&third.narrow(2, 0, 4).unwrap(), &second);
+    }
+
+    /// A traced prefix keeps both halves in the graph for later steps, even if
+    /// those record nothing themselves.
+    #[test]
+    fn a_traced_half_keeps_the_whole_layer_shared() {
+        let mut cache = KvCache::new(1, 8, Arc::new(()));
+        let new = rows(1, 2);
+        let traced = new.traced().unwrap();
+        step(&mut cache, &traced, &new, Mode::EVAL.recorded());
+        let [keys, _] = step(&mut cache, &new, &new, Mode::EVAL);
+        assert!(keys.node().is_some());
+        for slot in &cache.layers[0] {
+            assert!(matches!(slot, Some(Rows::Shared(_))));
+        }
     }
 }

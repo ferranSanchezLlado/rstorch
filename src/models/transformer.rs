@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::models::cache::KvCache;
+use crate::models::cache::{CacheStep, KvCache};
 use crate::models::generate::{GenerateOptions, generate_tokens};
 use crate::nn::{
     Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, init,
@@ -365,14 +365,12 @@ impl Block {
         x.add(&self.feed_forward2.forward(&hidden, mode)?)
     }
 
-    /// One pass over the positions in `x`, which follow the ones in `cache`.
-    ///
-    /// Adds their keys and values to the cache's layer `layer`, for the caller
-    /// to commit once every layer has succeeded.
+    /// One pass over the positions in `x`, whose keys and values it adds to
+    /// layer `layer` of the cache.
     fn forward_cached(
         &mut self,
         x: &Tensor,
-        cache: &mut KvCache,
+        cache: &mut CacheStep<'_>,
         layer: usize,
         mask: Option<&Tensor>,
         mode: Mode,
@@ -516,6 +514,10 @@ impl DecoderTransformer {
     /// [`Error::InvalidArg`] error for inputs other than a non-empty rank-2
     /// batch. The cache is unchanged after an error.
     ///
+    /// A GPU reports an id outside the vocabulary only when a result is read
+    /// back to the host. By then this call has returned and `cache` counts the
+    /// token, so the cache must be discarded.
+    ///
     /// # Examples
     ///
     /// ```
@@ -555,7 +557,8 @@ impl DecoderTransformer {
     ///
     /// Returns [`Error::InvalidArg`] if the cache belongs to a different model,
     /// is full, or `token_ids` is not one token per batch. The cache is
-    /// unchanged after an error.
+    /// unchanged after an error; for an id outside the vocabulary on a GPU see
+    /// [`prefill`](Self::prefill).
     pub fn logits_cached(
         &mut self,
         token_ids: &Tensor,
@@ -577,8 +580,8 @@ impl DecoderTransformer {
         mode: Mode,
     ) -> Result<Tensor> {
         let (_batch, sequence) = checked_tokens(token_ids, self.config.max_seq_len, op)?;
-        cache.check(op, &self.cache_id, sequence)?;
         let (start, end) = (cache.len(), cache.len() + sequence);
+        let mut step = cache.begin(op, &self.cache_id, sequence)?;
         let device = token_ids.device();
         let positions: Vec<usize> = (start..end).collect();
         let positions = Tensor::index_vec(&positions, &device)?;
@@ -598,13 +601,13 @@ impl DecoderTransformer {
             None
         };
         for (layer, block) in self.blocks.iter_mut().enumerate() {
-            hidden = block.forward_cached(&hidden, cache, layer, mask.as_ref(), mode)?;
+            hidden = block.forward_cached(&hidden, &mut step, layer, mask.as_ref(), mode)?;
         }
         let last = hidden.narrow(1, sequence - 1, 1)?;
         let normalized = self.final_norm.forward(&last, mode)?;
         let logits = self.output.forward(&normalized, mode)?;
 
-        cache.commit(sequence);
+        step.commit();
         Ok(logits)
     }
 
@@ -666,13 +669,15 @@ impl DecoderTransformer {
     /// Returns the new ids of each row, without the prompt and including the
     /// stop token that ended it, so rows may differ in length. `on_token` is
     /// called with the row and the id of every token as soon as it is chosen;
-    /// returning [`ControlFlow::Break`] ends that row. See [`generate_tokens`]
-    /// for the details, and to generate from another kind of model.
+    /// returning [`ControlFlow::Break`] ends that row. Each row samples from its
+    /// own stream, split off `rng`, so its draws do not depend on the other rows.
+    /// See [`generate_tokens`] for the details, and to generate from another kind
+    /// of model.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidArg`] if an option is out of range, the model produces a
-    /// logit that is NaN or infinite, or the prompt plus `max_new_tokens`
+    /// logit that is NaN or positive infinity, or the prompt plus `max_new_tokens`
     /// exceeds `max_seq_len`, even if a stop token would end the output before
     /// that. Otherwise as [`prefill`](Self::prefill).
     ///
@@ -988,10 +993,11 @@ mod tests {
             let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(4)).unwrap();
             let ids: Vec<i64> = (0..2 * context as i64).map(|i| (i * i + 4) % 11).collect();
             let ids = Tensor::from_vec(ids, [2, context], &CPU).unwrap();
-            // On the CPU, because WGPU cannot run the uncached pass.
-            let full = model.logits(&ids, Mode::EVAL).unwrap();
+            let reference = model.logits(&ids, Mode::EVAL).unwrap();
             model.to_device(&device).unwrap();
             let ids = ids.to_device(&device).unwrap();
+            let full = model.logits(&ids, Mode::EVAL).unwrap();
+            assert_close(&full, &reference, &format!("{device}, uncached"));
             let at = |position: usize| full.narrow(1, position, 1).unwrap();
 
             for prompt_len in [1, 2, context - 1, context] {
@@ -1116,6 +1122,67 @@ mod tests {
             .prefill(&ids(&[6, 7], 1), &mut cache, Mode::EVAL)
             .unwrap();
         assert_close(&logits, &full.narrow(1, 3, 1).unwrap(), "after rejections");
+    }
+
+    /// Run `step` while the second block cannot, and expect the failure.
+    fn failing_late(
+        model: &mut DecoderTransformer,
+        step: impl FnOnce(&mut DecoderTransformer) -> Result<Tensor>,
+    ) {
+        let device = model.output.weight().value().device();
+        let mut misfit = Linear::new(3, 3, &device, &mut Rng::seed(0)).unwrap();
+        std::mem::swap(&mut model.blocks[1].feed_forward2, &mut misfit);
+        assert!(step(model).is_err());
+        std::mem::swap(&mut model.blocks[1].feed_forward2, &mut misfit);
+    }
+
+    #[test]
+    fn a_step_that_fails_in_a_late_layer_leaves_no_trace() {
+        for device in devices() {
+            let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(4)).unwrap();
+            model.to_device(&device).unwrap();
+            let ids = Tensor::from_vec(vec![4i64, 5, 6, 7], [1, 4], &device).unwrap();
+            let full = model.logits(&ids, Mode::EVAL).unwrap();
+            let token = ids.narrow(1, 2, 1).unwrap();
+            for mode in [Mode::EVAL, Mode::EVAL.recorded()] {
+                let mut cache = model.empty_cache();
+                // On an empty cache, with another batch size than the next call.
+                let wide = Tensor::from_vec(vec![1i64, 2, 3, 4], [2, 2], &device).unwrap();
+                failing_late(&mut model, |model| model.prefill(&wide, &mut cache, mode));
+                assert!(cache.is_empty());
+                let prompt = ids.narrow(1, 0, 2).unwrap();
+                model.prefill(&prompt, &mut cache, Mode::EVAL).unwrap();
+
+                failing_late(&mut model, |model| {
+                    model.logits_cached(&token, &mut cache, mode)
+                });
+                assert_eq!(cache.len(), 2);
+                let label = format!("{device}, {mode:?}");
+                let step = model.logits_cached(&token, &mut cache, Mode::EVAL).unwrap();
+                assert!(
+                    step.node().is_none(),
+                    "{label}: an untraced step has a graph"
+                );
+                assert_close(&step, &full.narrow(1, 2, 1).unwrap(), &label);
+            }
+        }
+    }
+
+    /// The gradient reaches a recorded prefix through a step that records
+    /// nothing itself.
+    #[test]
+    fn an_unrecorded_step_stays_connected_to_a_recorded_prefix() {
+        let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(4)).unwrap();
+        let ids = Tensor::from_vec(vec![4i64, 5, 6], [1, 3], &CPU).unwrap();
+        let mut cache = model.empty_cache();
+        let prompt = ids.narrow(1, 0, 2).unwrap();
+        model
+            .prefill(&prompt, &mut cache, Mode::EVAL.recorded())
+            .unwrap();
+        let token = ids.narrow(1, 2, 1).unwrap();
+        let step = model.logits_cached(&token, &mut cache, Mode::EVAL).unwrap();
+        let grads = step.sum_all().unwrap().backward().unwrap();
+        assert!(grads.norm().unwrap() > 0.0);
     }
 
     /// The cached prefix stays part of the graph when parameters are recorded.
