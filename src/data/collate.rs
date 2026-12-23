@@ -26,7 +26,8 @@ use crate::tensor::Tensor;
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArg`] (`op: "pad_sequences"`) for no sequences,
+/// [`Error::InvalidArg`] (`op: "pad_sequences"`) for no sequences or for NaN as
+/// the padding of integer ones,
 /// [`Error::RankMismatch`] for a scalar, and [`Error::DTypeMismatch`],
 /// [`Error::DeviceMismatch`] or [`Error::ShapeMismatch`] if a sequence
 /// disagrees with the first on dtype, device, or the axes after the length.
@@ -90,7 +91,8 @@ pub fn pad_sequences(sequences: &[&Tensor], pad_value: f64) -> Result<(Tensor, T
             if dims[0] == 0 {
                 return Ok((*sequence).clone());
             }
-            let padding = Tensor::full(dims, pad_value, first.dtype(), &first.device())?;
+            let padding = Tensor::full(dims, pad_value, first.dtype(), &first.device())
+                .map_err(|e| e.with_op(OP))?;
             Tensor::cat(&[sequence, &padding], 0)
         })
         .collect::<Result<Vec<_>>>()?;

@@ -33,7 +33,7 @@
 //!   same reason the [`Bool`](crate::DType::Bool) operand of `masked_fill`
 //!   and `where_cond` is not listed as a graph input.
 
-use super::{require_dtype, same_device, same_dtype};
+use super::{require_dtype, require_fillable, same_device, same_dtype};
 use crate::autograd::{self, BackwardCtx};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View, dispatch};
 use crate::device::Device;
@@ -1057,12 +1057,7 @@ impl Tensor {
         const OP: &str = "masked_fill";
         require_dtype(OP, mask, DType::Bool)?;
         same_device(OP, self, mask)?;
-        if self.dtype() == DType::I64 && value.is_nan() {
-            return Err(Error::InvalidArg {
-                op: OP,
-                msg: "NaN has no i64 value to fill with".to_string(),
-            });
-        }
+        require_fillable(OP, self.dtype(), value)?;
         let out_shape = self.shape().broadcast_with(mask.shape(), OP)?;
         let xl = self.layout().broadcast_to(&out_shape)?;
         let ml = mask.layout().broadcast_to(&out_shape)?;

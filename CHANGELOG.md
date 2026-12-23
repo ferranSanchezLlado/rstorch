@@ -44,7 +44,7 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   `from_text`.
 - `Tensor::into_backward` runs backward while consuming the loss, so each saved
   activation is freed as soon as its op is differentiated instead of living
-  through the optimizer step.
+  through the optimizer step. The typed tensors have it too.
 - `Tensor::with_gradient` attaches a hand-written backward rule to a value, for
   straight-through estimators, gradient reversal and similar. The rule receives
   a `BackwardCtx` that says which inputs need a gradient, and what it returns is
@@ -133,12 +133,15 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 - Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
   `mul_scalar`, `div_scalar`) returns `Error::InvalidArg` for a NaN, infinite,
-  or out-of-range scalar, and `masked_fill` does for NaN; the operator forms
-  panic with the same message, as they do for any invalid operand. NaN used to
-  act as `0`, and an infinity as the nearest limit. Finite fractions are still
-  truncated toward zero, as before.
+  or out-of-range scalar; the operator forms panic with the same message, as
+  they do for any invalid operand. `masked_fill`, `Tensor::full` and `full_like`
+  return it for NaN, and still turn an infinity into the nearest limit. NaN used
+  to act as `0`, and an infinity in arithmetic as the nearest limit. Finite
+  fractions are still truncated toward zero, as before.
 - `clamp` on an `I64` tensor rounds fractional bounds inwards, so the result
-  stays in the interval: `clamp(2.5, 5.0)` could return `2`.
+  stays in the interval: `clamp(2.5, 5.0)` could return `2`. Bounds with no
+  integer between them, as in `clamp(2.2, 2.8)`, are now `Error::InvalidArg`;
+  every element used to become `2`.
 - A model load that allows missing paths no longer rewrites the leaves the
   checkpoint omits, and a rolled-back load restores buffers with their autograd
   history. Both used to detach traced buffers.

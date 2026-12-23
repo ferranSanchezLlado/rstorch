@@ -978,7 +978,7 @@ fn integer_scalar_arithmetic_truncates_fractions_and_rejects_the_rest() {
 }
 
 #[test]
-fn integer_masked_fill_narrows_its_value() {
+fn integer_fills_narrow_their_value() {
     let x = Tensor::from_vec(vec![2i64, 4], [2], &CPU).unwrap();
     let mask = Tensor::from_vec(vec![true, false], [2], &CPU).unwrap();
     for (value, stored) in [
@@ -989,14 +989,19 @@ fn integer_masked_fill_narrows_its_value() {
     ] {
         let out = x.masked_fill(&mask, value).unwrap();
         assert_eq!(out.to_vec::<i64>().unwrap(), vec![stored, 4], "{value}");
+        let full = Tensor::full([1], value, DType::I64, &CPU).unwrap();
+        assert_eq!(full.to_vec::<i64>().unwrap(), vec![stored], "{value}");
     }
-    assert!(matches!(
-        x.masked_fill(&mask, f64::NAN),
-        Err(Error::InvalidArg {
-            op: "masked_fill",
-            ..
-        })
-    ));
+    for (op, result) in [
+        ("masked_fill", x.masked_fill(&mask, f64::NAN)),
+        ("full", Tensor::full([1], f64::NAN, DType::I64, &CPU)),
+        ("full", x.full_like(f64::NAN)),
+    ] {
+        assert!(
+            matches!(&result, Err(Error::InvalidArg { op: got, .. }) if *got == op),
+            "{op}: {result:?}"
+        );
+    }
 }
 
 /// Truncating a bound can move it outwards: `clamp(2.5, 5.0)` returned `2`.
