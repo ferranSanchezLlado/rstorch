@@ -304,6 +304,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `log_softmax`, `cross_entropy`, `silu` and `softmax` over an axis other than
   the last also compute their `F16` and `BF16` values in `F32`. The loss of a
   confident prediction used to round to zero.
+- The gradient of `prod` on the CPU is right wherever it is representable, at
+  every float dtype. It was derived from the product of the whole line, so
+  `[1e-25, 1e-25, 1]` had a zero gradient and `[1e25, 1e25, 1]` an infinite one
+  in all three places. Other `F32` gradients can change in the last bits, and
+  now equal those of a backward pass that creates a graph. Other devices still
+  need the product of the line's non-zero elements to fit in `F32`.
 
 ## [1.0.0] - 2026-09-07
 

@@ -54,7 +54,7 @@
 //! | `sum(axis)` | broadcast the cotangent back along `axis` |
 //! | `mean(axis)` | the same, scaled by `1/n` |
 //! | `max`/`min(axis)` | route to the winners, splitting ties evenly; a line whose extremum is `NaN` has no winner and gets an all-`NaN` cotangent |
-//! | `prod(axis)` | the leave-one-out product ∏_{j≠k} xⱼ, built from the product over the *non-zero* elements so that a line containing a zero is finite and correct rather than `0/0` |
+//! | `prod(axis)` | the leave-one-out product ∏_{j≠k} xⱼ, never `∏/xₖ`, which is `0/0` in a line containing a zero |
 //! | `var`/`std`, `norm`, `log_softmax` | *composed* from recorded ops (`mean`/`sub`/`mul`/`sum`/`exp`/`div`), so the engine differentiates the composition; the outer root of `std` and `norm` is the exception, a node of its own whose gradient at zero is zero |
 //! | `softmax` | the fused last-axis `F32`/`F64` path records one node with `y · (g − Σ(g · y))`; other variants retain the composed path |
 //! | `argmax`/`argmin` | not differentiable ([`I64`](crate::DType::I64) output); they never reach the record seam |
@@ -306,55 +306,68 @@ fn axis_reduce(
             }
             // ∂∏/∂xₖ = ∏_{j≠k} xⱼ. A product is multilinear, so that is finite
             // everywhere — including at a zero, where it is generally *not* zero.
-            // Dividing the whole product by xₖ computes it only when the line
-            // holds no zero; at a zero that division is 0/0. So the leave-one-out
-            // product is built directly: multiply the non-zero elements, then
-            // pick per element on how many zeros the line has — none (every
-            // position gets ∏/xₖ), exactly one (only the zero position gets the
-            // product of the others), or two or more (every position gets zero,
-            // since every leave-one-out product still contains a zero).
             ReduceOp::Prod => {
                 let saved = Saved::input(0, x);
                 Box::new(move |ctx, g| {
-                    let dtype = g.dtype();
+                    let on_host = saved.get(ctx).device() == Device::Cpu;
+                    if ctx.creates_graph() && !on_host {
+                        // No accelerator has a kernel for this, and a tensor is
+                        // never read back to the host behind the caller's back.
+                        return Err(Error::unsupported(
+                            "differentiable gradient of prod",
+                            g.device(),
+                            g.dtype(),
+                        ));
+                    }
                     let dx = widened(g, |g| {
-                        let g_kd = with_axis(g, axis, keepdim)?;
-                        let xd = saved.wide(ctx)?;
-                        if ctx.creates_graph() {
-                            // No accelerator has a kernel for this, and a tensor is
-                            // never read back to the host behind the caller's back.
-                            if xd.device() != Device::Cpu {
-                                return Err(Error::unsupported(
-                                    "differentiable gradient of prod",
-                                    xd.device(),
-                                    dtype,
-                                ));
-                            }
-                            return g_kd.mul(&prod_derivative(&xd, axis, &[])?);
+                        let (g, x) = (with_axis(g, axis, keepdim)?, saved.wide(ctx)?);
+                        if on_host {
+                            g.mul(&prod_derivative(&x, axis, &[])?)
+                        } else {
+                            prod_backward_on_device(op, &g, &x, axis)
                         }
-                        let ones = xd.ones_like()?;
-                        let zeros = xd.zeros_like()?;
-                        let is_zero = xd.eq(&zeros)?;
-                        // Zeros replaced by the multiplicative identity: the product
-                        // of this is ∏ over the non-zero elements, and dividing by it
-                        // is always safe.
-                        let safe = is_zero.where_cond(&ones, &xd)?;
-                        let nonzero_prod = reduce_values(op, ReduceOp::Prod, &safe, axis, true)?;
-                        let indicator = is_zero.where_cond(&ones, &zeros)?;
-                        let count = reduce_values(op, ReduceOp::Sum, &indicator, axis, true)?;
-                        let exactly_one = count.eq(&count.ones_like()?)?;
-                        let none = count.eq(&count.zeros_like()?)?;
-                        let keep = is_zero.where_cond(
-                            &exactly_one.where_cond(&ones, &zeros)?,
-                            &none.where_cond(&ones, &zeros)?,
-                        )?;
-                        g_kd.mul(&nonzero_prod)?.div(&safe)?.mul(&keep)
                     })?;
                     Ok(vec![Some(dx)])
                 })
             }
         }
     }))
+}
+
+/// The gradient of `prod` along `axis` in terms of the kernels every device has,
+/// for a cotangent `g` that has the axis at size 1.
+///
+/// Dividing the whole product by xₖ gives the product of the others only when
+/// the line holds no zero; at a zero that division is 0/0. So the non-zero
+/// elements are multiplied, and then each element picks on how many zeros its
+/// line has — none (every position gets ∏/xₖ), exactly one (only the zero
+/// position gets the product of the others), or two or more (every position gets
+/// zero, since every leave-one-out product still contains a zero).
+///
+/// Unlike [`prod_derivative`] this is only right where the product of the whole
+/// line is in range. A device has nothing wider than `F32` to form it in.
+fn prod_backward_on_device(
+    op: &'static str,
+    g: &Tensor,
+    x: &Tensor,
+    axis: usize,
+) -> Result<Tensor> {
+    let ones = x.ones_like()?;
+    let zeros = x.zeros_like()?;
+    let is_zero = x.eq(&zeros)?;
+    // Zeros replaced by the multiplicative identity: the product of this is ∏
+    // over the non-zero elements, and dividing by it is always safe.
+    let safe = is_zero.where_cond(&ones, x)?;
+    let nonzero_prod = reduce_values(op, ReduceOp::Prod, &safe, axis, true)?;
+    let indicator = is_zero.where_cond(&ones, &zeros)?;
+    let count = reduce_values(op, ReduceOp::Sum, &indicator, axis, true)?;
+    let exactly_one = count.eq(&count.ones_like()?)?;
+    let none = count.eq(&count.zeros_like()?)?;
+    let keep = is_zero.where_cond(
+        &exactly_one.where_cond(&ones, &zeros)?,
+        &none.where_cond(&ones, &zeros)?,
+    )?;
+    g.mul(&nonzero_prod)?.div(&safe)?.mul(&keep)
 }
 
 /// The derivatives of `prod` along `axis`, of every order: for each element `j`
@@ -370,7 +383,8 @@ fn axis_reduce(
 /// The products of part of a line can leave the dtype's range where the answer
 /// does not, whatever order they are taken in, and so can the first derivative
 /// where the second does not. So a line is evaluated in one step, in numbers
-/// whose exponent cannot overflow.
+/// whose exponent cannot overflow. An ordinary line does not need them for the
+/// first derivative, which every backward pass takes (see [`leave_one_out`]).
 ///
 /// CPU tensors only, in their accumulation dtype.
 fn prod_derivative(x: &Tensor, axis: usize, slots: &[Tensor]) -> Result<Tensor> {
@@ -385,32 +399,41 @@ fn prod_derivative(x: &Tensor, axis: usize, slots: &[Tensor]) -> Result<Tensor> 
     let entries = slots.iter().map(host).collect::<Result<Vec<_>>>()?;
     let n = x.dims()[axis];
     let stride: usize = x.dims()[axis + 1..].iter().product();
-    let mut values = vec![0.0; elements.len()];
-    for first in (0..elements.len()).filter(|i| (i / stride).is_multiple_of(n)) {
-        let line: Vec<usize> = (first..).step_by(stride).take(n).collect();
-        // One element: left in the product, or picked for one slot.
-        let choices = |i: usize| -> Vec<Scaled> {
-            let mut choices = vec![Scaled::ZERO; 1 << entries.len()];
-            choices[0] = Scaled::new(elements[i]);
-            for (slot, entries) in entries.iter().enumerate() {
-                choices[1 << slot] = Scaled::new(entries[i]);
-            }
-            choices
-        };
-        // `sums[filled]` is the total over a run of elements that fill exactly
-        // the slots in the bit set `filled`.
-        let mut empty = vec![Scaled::ZERO; 1 << entries.len()];
-        empty[0] = Scaled::new(1.0);
-        let mut before = Vec::with_capacity(n);
-        let mut sums = empty.clone();
-        for &i in &line {
-            before.push(sums.clone());
-            sums = combine(&sums, &choices(i));
+    let mut values = vec![1.0; elements.len()];
+    // A block is `stride` interleaved lines, each with an entry in these.
+    let (mut run, mut exact) = (vec![0.0; stride], vec![false; stride]);
+    let block = (n * stride).max(1);
+    for (start, values) in (0..).step_by(block).zip(values.chunks_mut(block)) {
+        let elements = &elements[start..start + values.len()];
+        if slots.is_empty() {
+            leave_one_out(elements, values, &mut run, &mut exact);
         }
-        sums = empty;
-        for (&i, before) in line.iter().zip(&before).rev() {
-            values[i] = combine(before, &sums)[(1 << entries.len()) - 1].value();
-            sums = combine(&choices(i), &sums);
+        for offset in (0..stride).filter(|&offset| !exact[offset]) {
+            let line: Vec<usize> = (offset..).step_by(stride).take(n).collect();
+            // One element: left in the product, or picked for one slot.
+            let choices = |i: usize| -> Vec<Scaled> {
+                let mut choices = vec![Scaled::ZERO; 1 << entries.len()];
+                choices[0] = Scaled::new(elements[i]);
+                for (slot, entries) in entries.iter().enumerate() {
+                    choices[1 << slot] = Scaled::new(entries[start + i]);
+                }
+                choices
+            };
+            // `sums[filled]` is the total over a run of elements that fill
+            // exactly the slots in the bit set `filled`.
+            let mut empty = vec![Scaled::ZERO; 1 << entries.len()];
+            empty[0] = Scaled::new(1.0);
+            let mut before = Vec::with_capacity(n);
+            let mut sums = empty.clone();
+            for &i in &line {
+                before.push(sums.clone());
+                sums = combine(&sums, &choices(i));
+            }
+            sums = empty;
+            for (&i, before) in line.iter().zip(&before).rev() {
+                values[i] = combine(before, &sums)[(1 << entries.len()) - 1].value();
+                sums = combine(&choices(i), &sums);
+            }
         }
     }
     let out = match x.dtype() {
@@ -446,6 +469,48 @@ fn prod_derivative(x: &Tensor, axis: usize, slots: &[Tensor]) -> Result<Tensor> 
                 .collect()
         }
     }))
+}
+
+/// Multiply `values` by the product of the other elements of the line, for every
+/// element of a block of as many interleaved lines as `run` and `exact` have
+/// entries. It is formed in plain `f64`s, and `exact` says for which lines that
+/// is good enough: those where no product of a part of the line leaves the
+/// normal range.
+fn leave_one_out(elements: &[f64], values: &mut [f64], run: &mut [f64], exact: &mut [bool]) {
+    let step = |element: f64, value: &mut f64, run: &mut f64, exact: &mut bool| {
+        let before = *run;
+        *value *= before;
+        *run = before * element;
+        // From an element that is zero onwards, zero is right.
+        *exact &= run.is_normal() || element == 0.0 || before == 0.0;
+    };
+    if let [exact] = exact {
+        // A single line, whose running product stays in a register.
+        let (mut run, mut line_exact) = (1.0, true);
+        for (&element, value) in elements.iter().zip(&mut *values) {
+            step(element, value, &mut run, &mut line_exact);
+        }
+        run = 1.0;
+        for (&element, value) in elements.iter().zip(values).rev() {
+            step(element, value, &mut run, &mut line_exact);
+        }
+        *exact = line_exact;
+        return;
+    }
+    let stride = run.len();
+    let n = elements.len() / stride;
+    exact.fill(true);
+    for from_the_end in [false, true] {
+        run.fill(1.0);
+        for i in 0..n {
+            let row = if from_the_end { n - 1 - i } else { i } * stride;
+            let elements = elements[row..][..stride].iter();
+            let lines = elements.zip(&mut values[row..][..stride]);
+            for ((&element, value), (run, exact)) in lines.zip(run.iter_mut().zip(&mut *exact)) {
+                step(element, value, run, exact);
+            }
+        }
+    }
 }
 
 /// The sums over two adjacent runs, from those of each run (see
@@ -909,9 +974,11 @@ impl Tensor {
     /// # Gradient
     /// `∂∏/∂xᵢ = ∏_{j≠i} xⱼ`, the leave-one-out product — finite everywhere,
     /// including on a line containing a zero, where it is the product of the
-    /// other elements at that one position and zero elsewhere. It is built
-    /// from the product over the non-zero elements rather than as `prod / xᵢ`,
-    /// which would be `0/0` exactly where the interesting answer is.
+    /// other elements at that one position and zero elsewhere. On the CPU it is
+    /// also right where the product of the whole line, or of a part of it,
+    /// overflows or underflows. On any other device it is derived from the
+    /// product of the non-zero elements, and is only right where that is in the
+    /// range of [`F32`](crate::DType::F32).
     ///
     /// Under [`with_create_graph`](crate::BackwardOptions::with_create_graph)
     /// it is differentiable on the CPU only. On any other device that backward

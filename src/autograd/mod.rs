@@ -764,12 +764,9 @@ impl BackwardOptions {
     /// overlap.
     ///
     /// The gradients agree with the ordinary ones up to rounding, not always
-    /// bit for bit: [`prod`](crate::Tensor::prod) and
-    /// [`LayerNorm`](crate::nn::LayerNorm) take a formula that can be
-    /// differentiated. In `F32` the difference stays within about 1e-5 of the
-    /// largest entry of the gradient, except where a product leaves the range
-    /// of the dtype on the way: there the ordinary gradient of `prod`
-    /// overflows or underflows and this one does not.
+    /// bit for bit: [`LayerNorm`](crate::nn::LayerNorm) takes a formula that can
+    /// be differentiated. In `F32` the difference stays within about 1e-5 of the
+    /// largest entry of the gradient.
     ///
     /// # Examples
     ///

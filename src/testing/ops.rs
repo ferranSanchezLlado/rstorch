@@ -36,7 +36,7 @@ use super::{check_grad, check_second_grad, from_f64_vec, to_f64_vec};
 use crate::autograd::{BackwardOptions, recorded_during};
 use crate::device::Device;
 use crate::dtype::DType;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::nn::{self, Forward, Mode, Module, ModuleExt};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
@@ -798,11 +798,13 @@ fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
                 let special = with_special(&base[..1], value, 4);
                 special.into_iter().chain(base[1..].to_vec()).collect()
             };
-            let mut cases: Vec<(String, Vec<Tensor>)> = vec![
-                ("permuted".into(), strided(&base, "permuted")),
-                ("infinite".into(), first(f64::INFINITY)),
-                ("NaN".into(), first(f64::NAN)),
-            ];
+            let mut cases: Vec<(String, Vec<Tensor>)> =
+                vec![("permuted".into(), strided(&base, "permuted"))];
+            // The gradient of `prod` is documented to need a finite product here.
+            if !entry.method().starts_with("prod") {
+                cases.push(("infinite".into(), first(f64::INFINITY)));
+                cases.push(("NaN".into(), first(f64::NAN)));
+            }
             for &scale in scales {
                 cases.push((format!("of {scale:e}"), entry.inputs(scale, dtype)));
             }
@@ -811,7 +813,9 @@ fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
                 let there = inputs.iter().map(|x| x.to_device(&device));
                 let there = there.collect::<Result<Vec<Tensor>>>().unwrap();
                 let got = match run(entry, &there, 1.0) {
-                    Err(Error::Unsupported { .. }) if unsupported.contains(&entry.method()) => {
+                    Err(crate::Error::Unsupported { .. })
+                        if unsupported.contains(&entry.method()) =>
+                    {
                         continue;
                     }
                     got => got?,

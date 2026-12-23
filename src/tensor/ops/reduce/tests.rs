@@ -942,11 +942,56 @@ fn grad_prod_builds_the_leave_one_out_product_at_a_zero() {
         grad(&t(&[2.0, 3.0, 0.0, 5.0], [2, 2]), |x| x.prod(1)),
         vec![3.0, 2.0, 5.0, 0.0]
     );
+    // No lines at all.
+    assert_eq!(grad(&t(&[], [3, 0]), |x| x.prod(0)), vec![0.0; 0]);
     // The keepdim spelling goes through the same backward.
     assert_eq!(
         grad(&t(&[2.0, 0.0], [1, 2]), |x| x.prod_keepdim(1)),
         vec![0.0, 2.0]
     );
+}
+
+/// Each gradient here is representable, or is infinite or zero itself, while a
+/// product of part of its line is out of range.
+#[test]
+fn grad_prod_survives_products_out_of_range() {
+    let lines: [&[f64]; 7] = [
+        &[1e-25, 1e-25, 1.0],
+        &[1e25, 1e25, 1.0],
+        &[1e30, 1e30, 1e-30, 1e-30, 2.0],
+        &[1e30, 1e30, 0.0, 1e-30, 1e-30],
+        // Out of the range of the `f64`s an ordinary line is multiplied in.
+        &[
+            1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e38,
+        ],
+        &[
+            1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 0.0, 0.0,
+        ],
+        &[1e-30; 12],
+    ];
+    for line in lines {
+        let n = line.len();
+        // In logarithms, which do not overflow on the way.
+        let want: Vec<f64> = (0..n)
+            .map(|k| (0..n).filter(|&i| i != k).map(|i| line[i].log10()).sum())
+            .map(|size: f64| f64::from(10f64.powf(size) as f32))
+            .collect();
+        // Next to an ordinary line of ones and twos, along either axis.
+        let mut rows: Vec<f32> = line.iter().map(|&x| x as f32).collect();
+        rows.extend((0..n).map(|i| 1.0 + (i % 2) as f32));
+        let x = t(&rows, [2, n]);
+        let rows_first = grad(&x, |x| x.prod(1));
+        let columns_first = grad(&x.transpose(0, 1).unwrap(), |x| x.prod(0));
+        for (k, want) in want.into_iter().enumerate() {
+            for got in [rows_first[k], columns_first[2 * k]].map(f64::from) {
+                let close = (got - want).abs() <= 1e-5 * want + f64::from(f32::MIN_POSITIVE);
+                assert!(got == want || close, "{line:?} at {k}: {got} vs {want}");
+            }
+            let ordinary = 2f32.powi((n / 2) as i32 - (k % 2) as i32);
+            assert_eq!(rows_first[n + k], ordinary);
+            assert_eq!(columns_first[2 * k + 1], ordinary);
+        }
+    }
 }
 
 /// `√` has an infinite slope at zero, but the norm of a zero line and the
