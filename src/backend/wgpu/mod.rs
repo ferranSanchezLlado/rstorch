@@ -28,6 +28,11 @@ const STATUS_BYTES: usize = 16;
 const PARAM_WORDS: usize = 64;
 /// Dispatches recorded before a batch is submitted without being waited for.
 const BATCH_DISPATCHES: usize = 64;
+/// Estimated inner-loop iterations one submission may hold. Drivers kill a
+/// command buffer that runs for too long (two seconds on Windows). This much
+/// takes about a tenth of a second on an Apple M4 Pro, which leaves room for a
+/// far slower adapter; a single dispatch above it still runs, but alone.
+const BATCH_WORK: u64 = 1 << 31;
 /// Unread bounds verdicts a storage may depend on before they are read early.
 const MAX_PENDING_VALIDATIONS: usize = 256;
 /// Most workgroups one dispatch dimension may hold.
@@ -119,6 +124,9 @@ struct Context {
     buffers: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
     readbacks: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
     batch: Mutex<Option<Batch>>,
+    batch_work: u64,
+    #[cfg(test)]
+    submissions: std::sync::atomic::AtomicUsize,
     params: ::wgpu::Buffer,
     /// Every kernel binds whole buffers, so one binding bounds a tensor.
     max_tensor_bytes: u64,
@@ -137,6 +145,7 @@ struct Batch {
     pass: ::wgpu::ComputePass<'static>,
     encoder: ::wgpu::CommandEncoder,
     params: Vec<u32>,
+    work: u64,
 }
 
 struct F16Shaders {
@@ -359,6 +368,9 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         buffers: Mutex::new(HashMap::new()),
         readbacks: Mutex::new(HashMap::new()),
         batch: Mutex::new(None),
+        batch_work: BATCH_WORK,
+        #[cfg(test)]
+        submissions: std::sync::atomic::AtomicUsize::new(0),
         params,
         max_tensor_bytes,
         dummy,
@@ -716,7 +728,8 @@ impl Context {
         })
     }
 
-    /// Adds one dispatch to the open batch, submitting the batch once full.
+    /// Adds one dispatch to the open batch, submitting the batch once full and
+    /// before anything that would take it past its work budget.
     fn record(
         &self,
         entry: &'static str,
@@ -730,6 +743,12 @@ impl Context {
         // reach the queue together.
         #[allow(clippy::significant_drop_tightening)]
         let mut open = self.batch.lock().expect("wgpu batch poisoned");
+        let work = estimated_work(entry, params);
+        if let Some(batch) = &*open
+            && batch.work.saturating_add(work) > self.batch_work
+        {
+            self.submit(&mut open, |_| {});
+        }
         let batch = open.get_or_insert_with(|| {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let pass = encoder.begin_compute_pass(&Default::default());
@@ -737,6 +756,7 @@ impl Context {
                 pass: pass.forget_lifetime(),
                 encoder,
                 params: Vec::with_capacity(BATCH_DISPATCHES * PARAM_WORDS),
+                work: 0,
             }
         });
         let offset = std::mem::size_of_val(batch.params.as_slice()) as u32;
@@ -744,10 +764,8 @@ impl Context {
         batch.pass.set_pipeline(&pipeline);
         batch.pass.set_bind_group(0, bind_group, &[offset]);
         batch.pass.dispatch_workgroups(x, y, 1);
-        // The direct convolution loops can run for a large part of a second,
-        // and drivers kill a command buffer that runs for too long.
-        let slow = matches!(entry, "conv" | "f16_conv");
-        if slow || batch.params.len() == BATCH_DISPATCHES * PARAM_WORDS {
+        batch.work = batch.work.saturating_add(work);
+        if batch.work >= self.batch_work || batch.params.len() == BATCH_DISPATCHES * PARAM_WORDS {
             self.submit(&mut open, |_| {});
         }
     }
@@ -767,6 +785,9 @@ impl Context {
         };
         finish(&mut encoder);
         self.queue.submit([encoder.finish()]);
+        #[cfg(test)]
+        self.submissions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Settles the verdicts in `validations` that are still unread and returns
@@ -858,6 +879,32 @@ impl Context {
         };
         staging.unmap();
         Ok(result)
+    }
+}
+
+/// Inner-loop iterations of one dispatch, from the parameters its kernel reads:
+/// output elements times the loop each of them runs.
+fn estimated_work(entry: &str, params: &[u32; PARAM_WORDS]) -> u64 {
+    let product = |slots: &[usize]| {
+        slots.iter().fold(1u64, |product, &slot| {
+            product.saturating_mul(u64::from(params[slot]))
+        })
+    };
+    match entry.strip_prefix("f16_").unwrap_or(entry) {
+        "matmul" | "index_add" | "scatter_add" | "reduce" | "arg_reduce" => product(&[0, 4]),
+        // Long division, a bit at a time.
+        "i64_binary" | "i64_binary_scalar" if params[2] == 3 => product(&[0]).saturating_mul(64),
+        // Slots: 3 batch, 4 input channels, 7 output channels, 14-15 kernel
+        // size, 16-17 output size.
+        "conv" => match params[2] {
+            0 => product(&[0, 4, 14, 15]),
+            1 | 2 => product(&[0, 14, 15]),
+            3 => product(&[0, 7, 14, 15, 16, 17]),
+            4 => product(&[0, 3, 16, 17]),
+            _ => product(&[0, 14, 15, 16, 17]),
+        },
+        "validate_indices" => product(&[1]),
+        _ => product(&[0]),
     }
 }
 
@@ -1201,8 +1248,8 @@ impl BackendOps for WgpuBackend {
             },
             &[source],
             Arc::clone(&target.buffer),
-            src.layout().num_elements(),
             target.len,
+            src.layout().num_elements(),
             target.dtype,
             &params,
             false,

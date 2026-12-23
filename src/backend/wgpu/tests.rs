@@ -542,3 +542,105 @@ fn a_tensor_larger_than_a_binding_is_an_error() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn heavy_dispatches_are_submitted_alone() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    const N: usize = 16;
+    // One N x N x N matmul is over this budget; an N x N fill is far below it.
+    let context = private_context(|context| context.batch_work = (N * N * N) as u64 - 1);
+    let state = || {
+        let open = context.batch.lock().unwrap();
+        let recorded = open.as_ref().map_or(0, |b| b.params.len() / PARAM_WORDS);
+        let submitted = context
+            .submissions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (submitted, recorded)
+    };
+    let fill = |value: f32| {
+        let mut params = [0; PARAM_WORDS];
+        params[0] = (N * N) as u32;
+        params[2] = 1;
+        params[3] = value.to_bits();
+        let output = context.allocate("full", N * N, DType::F32)?;
+        context.dispatch(
+            "full",
+            &[],
+            output,
+            N * N,
+            N * N,
+            DType::F32,
+            &params,
+            false,
+            None,
+        )
+    };
+    let (a, b) = (fill(2.0)?, fill(0.5)?);
+    assert_eq!(state(), (0, 2));
+
+    let mut params = [0; PARAM_WORDS];
+    params[0] = (N * N) as u32;
+    params[2..5].fill(N as u32);
+    let layout = Layout::contiguous([N, N])?;
+    descriptor(&mut params, 8, &layout, "matmul")?;
+    descriptor(&mut params, 26, &layout, "matmul")?;
+    let output = context.allocate("matmul", N * N, DType::F32)?;
+    let product = context.dispatch(
+        "matmul",
+        &[&a, &b],
+        output,
+        N * N,
+        N * N,
+        DType::F32,
+        &params,
+        false,
+        None,
+    )?;
+    // The fills went out first, then the matmul without waiting for company.
+    assert_eq!(state(), (2, 0));
+    fill(1.0)?;
+    assert_eq!(state(), (2, 1));
+
+    let bytes = context.read(&[], &product.buffer, 4)?;
+    assert_eq!(f32::from_ne_bytes(bytes.try_into().unwrap()), N as f32);
+    Ok(())
+}
+
+/// The loops whose length is not visible in the output size.
+#[test]
+fn work_estimates_count_the_inner_loop() {
+    let mut params = [1; PARAM_WORDS];
+    params[0] = 10;
+    params[4] = 1000;
+    for entry in [
+        "matmul",
+        "f16_matmul",
+        "index_add",
+        "f16_scatter_add",
+        "reduce",
+    ] {
+        assert_eq!(estimated_work(entry, &params), 10_000, "{entry}");
+    }
+    assert_eq!(estimated_work("binary", &params), 10);
+
+    // batch 2, 3 -> 5 channels, 7 x 7 kernel, 11 x 13 output.
+    params[3..8].copy_from_slice(&[2, 3, 17, 19, 5]);
+    params[14..18].copy_from_slice(&[7, 7, 11, 13]);
+    for (op, inner) in [
+        (0, 3 * 49),
+        (1, 49),
+        (3, 5 * 49 * 143),
+        (4, 2 * 143),
+        (5, 49 * 143),
+    ] {
+        params[2] = op;
+        assert_eq!(estimated_work("conv", &params), 10 * inner, "conv op {op}");
+    }
+    params = [u32::MAX; PARAM_WORDS];
+    assert_eq!(
+        estimated_work("matmul", &params),
+        u64::from(u32::MAX).pow(2)
+    );
+}
