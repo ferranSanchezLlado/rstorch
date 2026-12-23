@@ -27,7 +27,7 @@
 //! Python-style wrap.
 
 use super::{require_dtype, same_device};
-use crate::autograd::{self, BackwardFn};
+use crate::autograd;
 use crate::backend::{CmpOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -160,17 +160,18 @@ impl Tensor {
         )?;
         let out = Tensor::from_parts(storage, Layout::contiguous(out_dims)?);
 
-        let shape = self.shape().clone();
-        let dtype = self.dtype();
-        let device = self.device();
-        // The index set is a constant of the backward: capture it detached so
-        // the closure never holds a graph.
-        let idx = indices.detach();
-        let backward: BackwardFn = Box::new(move |g| {
-            let grad = index_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
-            Ok(vec![Some(grad)])
-        });
-        Ok(autograd::record(OP, out, &[self], backward))
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let shape = self.shape().clone();
+            let dtype = self.dtype();
+            let device = self.device();
+            // The index set is a constant of the backward: capture it detached so
+            // the closure never holds a graph.
+            let idx = indices.detach();
+            move |_, g| {
+                let grad = index_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
+                Ok(vec![Some(grad)])
+            }
+        }))
     }
 
     /// Gather individual elements along `axis` through a **same-rank**
@@ -243,15 +244,16 @@ impl Tensor {
         )?;
         let out = Tensor::from_parts(storage, Layout::contiguous(indices.shape().clone())?);
 
-        let shape = self.shape().clone();
-        let dtype = self.dtype();
-        let device = self.device();
-        let idx = indices.detach();
-        let backward: BackwardFn = Box::new(move |g| {
-            let grad = scatter_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
-            Ok(vec![Some(grad)])
-        });
-        Ok(autograd::record(OP, out, &[self], backward))
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let shape = self.shape().clone();
+            let dtype = self.dtype();
+            let device = self.device();
+            let idx = indices.detach();
+            move |_, g| {
+                let grad = scatter_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
+                Ok(vec![Some(grad)])
+            }
+        }))
     }
 
     // ---- index and mask builders ----------------------------------------
@@ -436,6 +438,9 @@ impl Tensor {
         let col_idx = Tensor::index_range(cols, &device)?
             .reshape([1, cols])?
             .broadcast_to([rows, cols])?;
+        // Past the corners every diagonal means the same thing, so clamping
+        // there loses nothing and keeps `row + diagonal` from wrapping.
+        let diagonal = diagonal.clamp(-(rows as isize), cols as isize);
         let shifted = row_idx.add_scalar(diagonal as f64)?;
         let keep = if lower {
             col_idx.le(&shifted)?
@@ -815,6 +820,24 @@ mod tests {
     // ------------------------------------------------------------------
     // Index and mask builders
     // ------------------------------------------------------------------
+
+    #[test]
+    fn triangular_masks_accept_extreme_diagonals() {
+        let x = t_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]);
+        let all = x.to_vec::<f32>().unwrap();
+        let none = vec![0.0f32; 6];
+        for (diagonal, lower, upper) in [
+            (isize::MAX, &all, &none),
+            (3, &all, &none),
+            (-2, &none, &all),
+            (isize::MIN, &none, &all),
+        ] {
+            let tril = x.tril(diagonal).unwrap().to_vec::<f32>().unwrap();
+            let triu = x.triu(diagonal).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(&tril, lower, "tril({diagonal})");
+            assert_eq!(&triu, upper, "triu({diagonal})");
+        }
+    }
 
     #[test]
     fn index_range_and_index_vec_build_i64_vectors() {

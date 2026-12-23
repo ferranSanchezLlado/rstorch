@@ -59,7 +59,7 @@ impl Param {
         let leaf = value
             .dtype()
             .is_float()
-            .then(|| autograd::make_leaf(value.clone(), key));
+            .then(|| autograd::make_leaf("Param::get", value.clone(), key));
         Param {
             value,
             leaf,
@@ -109,7 +109,7 @@ impl Param {
         self.leaf = value
             .dtype()
             .is_float()
-            .then(|| autograd::make_leaf(value.clone(), self.key));
+            .then(|| autograd::make_leaf("Param::get", value.clone(), self.key));
         self.value = value;
         Ok(())
     }

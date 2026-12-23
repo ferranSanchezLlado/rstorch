@@ -24,7 +24,7 @@
 //! | `metal` | The macOS Metal backend |
 //! | `cuda` | Native NVIDIA CUDA on Linux and Windows |
 //! | `wgpu` | Portable native WebGPU |
-//! | `testing` | The finite-difference gradient helper |
+//! | `testing` | Test helpers: a finite-difference gradient check, and a `CountingAllocator` a test binary can install |
 //!
 //! On one machine, CPU matmul and convolution give the same bits for any thread
 //! count, with or without `rayon`. `accelerate` gives that up: Apple's library
@@ -76,7 +76,7 @@ pub mod text;
 pub mod typed;
 
 // ---- root re-exports: the design's flat vocabulary ----------------------
-pub use autograd::Grads;
+pub use autograd::{BackwardCtx, BackwardOptions, Grads};
 pub use device::Device;
 pub use dtype::{DType, Element};
 pub use error::{Error, Result};

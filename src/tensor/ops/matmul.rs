@@ -139,22 +139,26 @@ impl Tensor {
         };
         let out = Tensor::from_parts(storage, layout);
 
-        let (a_dims, b_dims) = (self.dims().to_vec(), rhs.dims().to_vec());
-        let (a, b) = (self.detach(), rhs.detach());
-        Ok(record(
-            "matmul",
-            out,
-            &[self, rhs],
-            Box::new(move |g| {
+        Ok(record("matmul", out, &[self, rhs], |ctx| {
+            let (a_dims, b_dims) = (self.dims().to_vec(), rhs.dims().to_vec());
+            // Each product reads only the *other* operand, so an untraced side
+            // costs neither its own product nor the memory of its partner.
+            let a = ctx.needs(1).then(|| self.detach());
+            let b = ctx.needs(0).then(|| rhs.detach());
+            move |_, g| {
                 // Each product lands at the output's broadcast batch shape;
                 // `sum_to` folds the batch axes this operand did not have (or
                 // held at 1) back down, which is the transpose of the forward
                 // broadcast.
-                let da = g.matmul(&b.transpose(-2, -1)?)?.sum_to(&a_dims)?;
-                let db = a.transpose(-2, -1)?.matmul(g)?.sum_to(&b_dims)?;
-                Ok(vec![Some(da), Some(db)])
-            }),
-        ))
+                let da = b
+                    .as_ref()
+                    .map(|b| g.matmul(&b.transpose(-2, -1)?)?.sum_to(&a_dims));
+                let db = a
+                    .as_ref()
+                    .map(|a| a.transpose(-2, -1)?.matmul(g)?.sum_to(&b_dims));
+                Ok(vec![da.transpose()?, db.transpose()?])
+            }
+        }))
     }
 }
 

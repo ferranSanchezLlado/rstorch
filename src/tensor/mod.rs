@@ -13,7 +13,8 @@
 mod fmt;
 pub(crate) mod ops;
 
-use crate::autograd::{self, Grads};
+use crate::autograd::{self, BackwardCtx, BackwardOptions, Grads};
+use crate::backend::cpu::host::try_from_fn;
 use crate::backend::{ReduceOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::{DType, Element, HostConv};
@@ -227,12 +228,169 @@ impl Tensor {
     /// [`Grads`]. [`Error::NotTraced`](crate::Error::NotTraced) if this
     /// tensor carries no autograd graph.
     ///
+    /// The graph stays usable, and with it every activation the forward pass
+    /// saved, for as long as this tensor lives. A training step that is done
+    /// with its loss should call [`into_backward`](Tensor::into_backward).
+    ///
+    /// # Gradients are first-order
+    ///
+    /// The returned gradients are plain values that carry no graph. A loss term
+    /// built from one, such as a gradient penalty, is a constant to a later
+    /// `backward`: it contributes no second-order terms to any parameter's
+    /// gradient, and if nothing else in that loss is traced the call is an
+    /// [`Error::NotTraced`](crate::Error::NotTraced).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::NotTraced`](crate::Error::NotTraced) if `self`
     /// carries no autograd graph.
     pub fn backward(&self) -> Result<Grads> {
-        autograd::backward(self)
+        autograd::backward("backward", self.clone(), &BackwardOptions::new())
+    }
+
+    /// [`backward`](Tensor::backward), consuming the tensor so that its graph
+    /// is freed during the walk.
+    ///
+    /// Each op's saved activations are released as soon as that op has been
+    /// differentiated, so they make room for the gradients instead of staying
+    /// alive next to them and through the optimizer step that follows. Read a
+    /// loss value you want to log before this call.
+    ///
+    /// Any other handle into the graph (a clone of this tensor, or an
+    /// intermediate result still in scope) keeps the part it reaches alive;
+    /// the gradients are the same either way.
+    ///
+    /// # Errors
+    ///
+    /// As [`backward`](Tensor::backward).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::prelude::*;
+    ///
+    /// let mut rng = Rng::seed(0);
+    /// let mut model = Linear::new(4, 1, &Device::Cpu, &mut rng)?;
+    /// let mut optimizer = Sgd::new(0.1);
+    /// let x = Tensor::ones([8, 4], DType::F32, &Device::Cpu)?;
+    ///
+    /// let loss = model.forward(&x, Mode::TRAIN)?.mean_all()?;
+    /// println!("loss {}", loss.item()?);
+    /// optimizer.step(&mut model, loss.into_backward()?)?;
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn into_backward(self) -> Result<Grads> {
+        autograd::backward("into_backward", self, &BackwardOptions::new())
+    }
+
+    /// [`backward`](Tensor::backward) with explicit [`BackwardOptions`]: a
+    /// starting cotangent other than ones, or anomaly detection.
+    ///
+    /// # Errors
+    ///
+    /// As [`backward`](Tensor::backward), plus
+    /// [`Error::ShapeMismatch`](crate::Error::ShapeMismatch),
+    /// [`Error::DTypeMismatch`](crate::Error::DTypeMismatch) or
+    /// [`Error::DeviceMismatch`](crate::Error::DeviceMismatch) if the
+    /// cotangent does not match this tensor, and
+    /// [`Error::NonFiniteGrad`](crate::Error::NonFiniteGrad) if anomaly
+    /// detection is on and finds one.
+    pub fn backward_with(&self, options: &BackwardOptions) -> Result<Grads> {
+        autograd::backward("backward_with", self.clone(), options)
+    }
+
+    /// [`backward_with`](Tensor::backward_with), consuming the tensor as
+    /// [`into_backward`](Tensor::into_backward) does.
+    ///
+    /// # Errors
+    ///
+    /// As [`backward_with`](Tensor::backward_with).
+    pub fn into_backward_with(self, options: &BackwardOptions) -> Result<Grads> {
+        autograd::backward("into_backward_with", self, options)
+    }
+
+    /// Give `value` a hand-written gradient with respect to `inputs`.
+    ///
+    /// The result holds `value`'s elements, and backward calls `backward` in
+    /// place of whatever produced them; a graph `value` already carries is
+    /// dropped. `op` names the operation in errors.
+    ///
+    /// `backward` receives a [`BackwardCtx`] and the cotangent `g`, which has
+    /// `value`'s shape, dtype and device. It returns one entry per input, in
+    /// order: the gradient, with exactly that input's shape, dtype and device,
+    /// or `None` for an input that receives none. An input that carries no
+    /// graph needs no gradient: [`ctx.needs(i)`](BackwardCtx::needs) is false
+    /// for it, and whatever the rule returns in its place is ignored without
+    /// being looked at. When no input carries a graph, neither does the
+    /// result, and `backward` is dropped.
+    ///
+    /// Prefer to capture [`detach`](Tensor::detach)ed copies of the tensors the
+    /// rule reads. A traced capture works and yields the same gradients, but it
+    /// keeps the graph behind that tensor alive for as long as this op is, and
+    /// makes the rule's own arithmetic record a graph that is then discarded.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) if `value` is not a
+    /// float tensor. The backward pass reports an error of `backward` itself
+    /// unchanged, and otherwise fails naming `op`:
+    /// [`Error::InvalidArg`](crate::Error::InvalidArg) on a wrong number of
+    /// gradients, [`Error::ShapeMismatch`](crate::Error::ShapeMismatch),
+    /// [`Error::DTypeMismatch`](crate::Error::DTypeMismatch) or
+    /// [`Error::DeviceMismatch`](crate::Error::DeviceMismatch) on one that
+    /// does not match an input that needs it.
+    ///
+    /// # Examples
+    ///
+    /// The straight-through estimator: round in the forward pass, and pretend
+    /// it was the identity in the backward pass (the gradient of
+    /// [`round`](Tensor::round) itself is zero everywhere).
+    ///
+    /// ```
+    /// use rstorch::prelude::*;
+    ///
+    /// fn round_ste(x: &Tensor) -> Result<Tensor> {
+    ///     let rounded = x.detach().round()?;
+    ///     Tensor::with_gradient("round_ste", &rounded, &[x], |_, g| {
+    ///         Ok(vec![Some(g.clone())])
+    ///     })
+    /// }
+    ///
+    /// let x = Tensor::from_vec(vec![0.2f32, 1.7], [2], &Device::Cpu)?.traced()?;
+    /// let y = round_ste(&x)?;
+    /// assert_eq!(y.to_vec::<f32>()?, vec![0.0, 2.0]);
+    /// assert_eq!(y.backward()?.wrt_input(&x)?.to_vec::<f32>()?, vec![1.0, 1.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    ///
+    /// Gradient reversal, for adversarial training: the identity forward, a
+    /// negated and scaled gradient backward.
+    ///
+    /// ```
+    /// use rstorch::prelude::*;
+    ///
+    /// fn reverse_gradient(x: &Tensor, lambda: f64) -> Result<Tensor> {
+    ///     Tensor::with_gradient("reverse_gradient", x, &[x], move |_, g| {
+    ///         Ok(vec![Some(g.mul_scalar(-lambda)?)])
+    ///     })
+    /// }
+    ///
+    /// let x = Tensor::from_vec(vec![1.0f32, 2.0], [2], &Device::Cpu)?.traced()?;
+    /// let y = reverse_gradient(&x, 0.5)?.mul_scalar(4.0)?;
+    /// assert_eq!(y.to_vec::<f32>()?, vec![4.0, 8.0]);
+    /// assert_eq!(y.backward()?.wrt_input(&x)?.to_vec::<f32>()?, vec![-2.0, -2.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn with_gradient<F>(
+        op: &'static str,
+        value: &Tensor,
+        inputs: &[&Tensor],
+        backward: F,
+    ) -> Result<Tensor>
+    where
+        F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+    {
+        autograd::with_gradient(op, value, inputs, backward)
     }
 
     /// A detached copy: shares this tensor's storage and layout but carries
@@ -287,7 +445,9 @@ impl Tensor {
     /// # Errors
     ///
     /// Returns [`Error::InvalidArg`](crate::Error::InvalidArg) if `shape`'s
-    /// element count overflows `usize`.
+    /// element count overflows `usize`, or
+    /// [`Error::Backend`](crate::Error::Backend) if the host cannot allocate
+    /// that many elements.
     pub fn full(
         shape: impl Into<Shape>,
         value: f64,
@@ -394,14 +554,21 @@ impl Tensor {
     /// # Errors
     ///
     /// Returns [`Error::InvalidArg`](crate::Error::InvalidArg) if `dtype` is
-    /// not a float dtype, or if `shape`'s element count overflows `usize`.
+    /// not a float dtype, or if `shape`'s element count overflows `usize`, and
+    /// [`Error::Backend`](crate::Error::Backend) if the host cannot allocate
+    /// that many elements. `rng` is not advanced in any of these cases.
     pub fn rand(
         shape: impl Into<Shape>,
         dtype: DType,
         device: &Device,
         rng: &mut Rng,
     ) -> Result<Tensor> {
-        Tensor::sampled("rand", shape, dtype, device, rng, |r| r.uniform(0.0, 1.0))
+        // Narrowing rounds, and would take the topmost draws up to 1.0. The
+        // cap touches no other draw: anything else above it rounds down to it.
+        let cap = below_one(dtype);
+        Tensor::sampled("rand", shape, dtype, device, rng, |r| {
+            r.uniform(0.0, 1.0).min(cap)
+        })
     }
 
     /// Standard-normal samples (float `dtype` only). Consumes randomness from
@@ -448,14 +615,14 @@ impl Tensor {
         let layout = Layout::contiguous(shape)?;
         let len = layout.num_elements();
         let host = match dtype {
-            DType::F16 => CpuStorage::F16(Arc::new(
-                (0..len).map(|_| half::f16::from_f64(draw(rng))).collect(),
-            )),
-            DType::BF16 => CpuStorage::BF16(Arc::new(
-                (0..len).map(|_| half::bf16::from_f64(draw(rng))).collect(),
-            )),
-            DType::F32 => CpuStorage::F32(Arc::new((0..len).map(|_| draw(rng) as f32).collect())),
-            DType::F64 => CpuStorage::F64(Arc::new((0..len).map(|_| draw(rng)).collect())),
+            DType::F16 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| {
+                half::f16::from_f64(draw(rng))
+            })?),
+            DType::BF16 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| {
+                half::bf16::from_f64(draw(rng))
+            })?),
+            DType::F32 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| draw(rng) as f32)?),
+            DType::F64 => HostConv::into_cpu_storage(try_from_fn(op, len, |_| draw(rng))?),
             // Guarded by the `is_float` check above; the two integer/bool
             // dtypes never reach here.
             DType::I64 | DType::Bool => unreachable!("non-float dtype passed is_float check"),
@@ -482,7 +649,8 @@ impl Tensor {
     /// Returns [`Error::InvalidArg`](crate::Error::InvalidArg) if any of
     /// `start`/`end`/`step` is not finite, if `step` is zero, if `dtype` is
     /// [`Bool`](crate::DType::Bool), or if the resulting element count would
-    /// not fit in `usize`.
+    /// not fit in `usize`. Returns [`Error::Backend`](crate::Error::Backend) if
+    /// the host cannot allocate that many elements.
     pub fn arange(
         start: f64,
         end: f64,
@@ -529,17 +697,21 @@ impl Tensor {
         } else {
             0
         };
-        let values: Vec<f64> = (0..count).map(|i| start + (i as f64) * step).collect();
+        let value = |i: usize| start + (i as f64) * step;
         let host = match dtype {
-            DType::F16 => CpuStorage::F16(Arc::new(
-                values.iter().map(|&v| half::f16::from_f64(v)).collect(),
-            )),
-            DType::BF16 => CpuStorage::BF16(Arc::new(
-                values.iter().map(|&v| half::bf16::from_f64(v)).collect(),
-            )),
-            DType::F32 => CpuStorage::F32(Arc::new(values.iter().map(|&v| v as f32).collect())),
-            DType::F64 => CpuStorage::F64(Arc::new(values)),
-            DType::I64 => CpuStorage::I64(Arc::new(values.iter().map(|&v| v as i64).collect())),
+            DType::F16 => HostConv::into_cpu_storage(try_from_fn("arange", count, |i| {
+                half::f16::from_f64(value(i))
+            })?),
+            DType::BF16 => HostConv::into_cpu_storage(try_from_fn("arange", count, |i| {
+                half::bf16::from_f64(value(i))
+            })?),
+            DType::F32 => {
+                HostConv::into_cpu_storage(try_from_fn("arange", count, |i| value(i) as f32)?)
+            }
+            DType::F64 => HostConv::into_cpu_storage(try_from_fn("arange", count, value)?),
+            DType::I64 => {
+                HostConv::into_cpu_storage(try_from_fn("arange", count, |i| value(i) as i64)?)
+            }
             DType::Bool => unreachable!("bool rejected above"),
         };
         let layout = Layout::contiguous([count])?;
@@ -687,21 +859,22 @@ impl Tensor {
         let storage = dispatch::backend(*device).transfer_in(host)?;
         let layout = Layout::contiguous(self.shape().clone())?;
         let out = Tensor::from_parts(storage, layout);
-        let src = self.device();
-        Ok(autograd::record(
-            "to_device",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.to_device(&src)?)])),
-        ))
+        Ok(autograd::record("to_device", out, &[self], |_| {
+            let src = self.device();
+            move |_, g| Ok(vec![Some(g.to_device(&src)?)])
+        }))
     }
 
     /// Cast to `dtype` via the backend Cast kernel. A differentiable op: the
     /// backward pass casts the cotangent back to the input dtype (meaningful
     /// for float↔float; the engine drops gradients for integer/bool inputs).
     ///
+    /// The CPU casts between every pair of dtypes; an accelerator only between
+    /// the ones it stores (none of them has [`F64`](crate::DType::F64)).
+    ///
     /// # Errors
     ///
+    /// [`Error::Unsupported`](crate::Error::Unsupported) if this tensor's
     /// dtype cannot be cast to `dtype` on the current backend.
     pub fn to_dtype(&self, dtype: DType) -> Result<Tensor> {
         if self.dtype() == dtype {
@@ -720,13 +893,10 @@ impl Tensor {
         };
         let layout = Layout::contiguous(self.shape().clone())?;
         let out = Tensor::from_parts(storage, layout);
-        let src = self.dtype();
-        Ok(autograd::record(
-            "to_dtype",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.to_dtype(src)?)])),
-        ))
+        Ok(autograd::record("to_dtype", out, &[self], |_| {
+            let src = self.dtype();
+            move |_, g| Ok(vec![Some(g.to_dtype(src)?)])
+        }))
     }
 
     /// A copy whose recorded layout is canonical row-major, or `self` unchanged
@@ -757,12 +927,9 @@ impl Tensor {
         };
         let layout = Layout::contiguous(self.shape().clone())?;
         let out = Tensor::from_parts(storage, layout);
-        Ok(autograd::record(
-            "contiguous",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.clone())])),
-        ))
+        Ok(autograd::record("contiguous", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.clone())])
+        }))
     }
 
     // ---- broadcast-gradient reduction ------------------------------------
@@ -853,6 +1020,14 @@ impl Tensor {
             return Ok(self.clone());
         }
 
+        if target_dims.iter().all(|&t| t == 1) {
+            // Everything collapses, so there is one total to round. Errors are
+            // named after the kernel, as on the axis-by-axis path.
+            let total = ops::reduce::total_all("reduce", &self.detach(), false)?;
+            let layout = Layout::contiguous(target_dims)?;
+            return Ok(Tensor::from_parts(total.storage().clone(), layout));
+        }
+
         let dtype = self.dtype();
         let accumulation_dtype = dtype.accumulation_dtype();
         let mut cur = self.clone();
@@ -884,6 +1059,18 @@ impl Tensor {
         debug_assert_eq!(layout.num_elements(), cur.num_elements());
         Ok(Tensor::from_parts(cur.storage().clone(), layout))
     }
+}
+
+/// The largest value below `1.0` that the float `dtype` holds: `1 − 2⁻ᵖ` for a
+/// `p`-bit significand.
+fn below_one(dtype: DType) -> f64 {
+    let bits = match dtype {
+        DType::F16 => half::f16::MANTISSA_DIGITS,
+        DType::BF16 => half::bf16::MANTISSA_DIGITS,
+        DType::F32 => f32::MANTISSA_DIGITS,
+        _ => f64::MANTISSA_DIGITS,
+    };
+    1.0 - 1.0 / (1u64 << bits) as f64
 }
 
 // `Tensor` must be `Send + Sync`. This fails to compile if

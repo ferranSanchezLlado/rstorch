@@ -121,6 +121,18 @@ macro_rules! impl_typed_core {
                 pub fn backward(&self) -> Result<Grads> {
                     dynamic(self, "backward")?.backward()
                 }
+
+                /// Runs reverse-mode autodiff, consuming this tensor so that
+                /// its graph is freed during the walk
+                /// (see [`Tensor::into_backward`](crate::Tensor::into_backward)).
+                ///
+                /// # Errors
+                ///
+                /// As [`backward`](Self::backward).
+                pub fn into_backward(self) -> Result<Grads> {
+                    dynamic(&self, "into_backward")?;
+                    self.into_dynamic().into_backward()
+                }
             }
         )+
     };

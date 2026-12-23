@@ -9,12 +9,13 @@
 //! A `HostTensor` is always canonical row-major, so the outbound direction
 //! reads the tensor's *logical* order (a view of a permuted tensor converts
 //! correctly) and the inbound direction produces a fresh contiguous tensor with
-//! no autograd history. Nothing here is public.
+//! no autograd history. The public spelling is [`HostTensor::from_tensor`] and
+//! [`HostTensor::to_tensor`].
 
 use half::{bf16, f16};
 
 use crate::device::Device;
-use crate::dtype::DType;
+use crate::dtype::{DType, bf16_from_f64, f16_from_f64};
 use crate::error::Result;
 use crate::persist::HostTensor;
 use crate::tensor::Tensor;
@@ -38,6 +39,87 @@ fn unpack<T, const N: usize>(bytes: &[u8], from_le: impl Fn([u8; N]) -> T) -> Ve
         .copied()
         .map(from_le)
         .collect()
+}
+
+impl HostTensor {
+    /// Copy `tensor` to the host in row-major order, whatever its layout or
+    /// device. Autograd history is not carried over.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports for the transfer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rstorch::persist::HostTensor;
+    /// use rstorch::{Device, Tensor};
+    ///
+    /// let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &Device::Cpu)?;
+    /// let host = HostTensor::from_tensor(&x.transpose(0, 1)?)?;
+    /// assert_eq!(host.dims(), &[2, 2]);
+    ///
+    /// let back = host.to_tensor(&Device::Cpu)?;
+    /// assert_eq!(back.to_vec::<f32>()?, vec![1.0, 3.0, 2.0, 4.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn from_tensor(tensor: &Tensor) -> Result<HostTensor> {
+        to_host_tensor(tensor)
+    }
+
+    /// Build a new contiguous, untraced [`Tensor`] on `device` holding these
+    /// values.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`](crate::Error::Unsupported) if `device` does not
+    /// store this dtype, or any other failure the backend reports for the
+    /// transfer.
+    pub fn to_tensor(&self, device: &Device) -> Result<Tensor> {
+        from_host_tensor(self, device)
+    }
+
+    /// Convert between float dtypes, rounding to nearest. A no-op unless both
+    /// are floats, so a float never becomes an integer (or the reverse) by
+    /// accident.
+    ///
+    /// Done on the host because no backend is guaranteed to cast between every
+    /// pair of float dtypes.
+    pub(crate) fn cast_float(self, to: DType) -> Result<HostTensor> {
+        if self.dtype() == to || !self.dtype().is_float() || !to.is_float() {
+            return Ok(self);
+        }
+        // `f64` represents every value of the narrower floats exactly.
+        let bytes = match self.dtype() {
+            DType::F16 => cast_bytes(self.bytes(), |b| f16::from_le_bytes(b).to_f64(), to),
+            DType::BF16 => cast_bytes(self.bytes(), |b| bf16::from_le_bytes(b).to_f64(), to),
+            DType::F32 => cast_bytes(self.bytes(), |b| f64::from(f32::from_le_bytes(b)), to),
+            DType::F64 => cast_bytes(self.bytes(), f64::from_le_bytes, to),
+            DType::I64 | DType::Bool => unreachable!("checked to be a float dtype"),
+        };
+        HostTensor::from_bytes(to, self.dims().to_vec(), bytes)
+    }
+}
+
+fn cast_bytes<const N: usize>(bytes: &[u8], widen: impl Fn([u8; N]) -> f64, to: DType) -> Vec<u8> {
+    fn map<const N: usize, const M: usize>(
+        bytes: &[u8],
+        f: impl Fn([u8; N]) -> [u8; M],
+    ) -> Vec<u8> {
+        let elements = bytes.as_chunks::<N>().0;
+        let mut out = Vec::with_capacity(elements.len() * M);
+        for &element in elements {
+            out.extend_from_slice(&f(element));
+        }
+        out
+    }
+    match to {
+        DType::F16 => map(bytes, |b| f16_from_f64(widen(b)).to_le_bytes()),
+        DType::BF16 => map(bytes, |b| bf16_from_f64(widen(b)).to_le_bytes()),
+        DType::F32 => map(bytes, |b| (widen(b) as f32).to_le_bytes()),
+        DType::F64 => map(bytes, |b| widen(b).to_le_bytes()),
+        DType::I64 | DType::Bool => unreachable!("checked to be a float dtype"),
+    }
 }
 
 /// Copy `tensor` to the host as a canonical contiguous [`HostTensor`].

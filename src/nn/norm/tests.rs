@@ -1066,18 +1066,17 @@ fn a_device_move_carries_the_running_statistics() {
 fn a_dtype_conversion_visits_the_running_statistics() {
     // The buffers are float leaves, so `nn::to_dtype` converts them along
     // with the parameters and the eval branch still finds its statistics.
-    // Only the identity float lane is exercisable today — the CPU backend's
-    // F32↔F64 cast is deferred (`backend::cpu::host::cast`) — so this pins
-    // that the buffers are *visited* as float leaves, not that a widening
-    // conversion is numerically faithful.
     let mut bn = BatchNorm2d::new(2, &CPU).unwrap();
     bn.forward(&bn_input(), Mode::TRAIN).unwrap();
     let want = v(&bn.forward(&bn_input(), Mode::EVAL).unwrap());
 
-    bn.to_dtype(DType::F32).unwrap();
-    assert_eq!(bn.running_mean().dtype(), DType::F32);
-    close(bn.running_mean(), &[0.6, 0.4], 1e-6);
-    assert_eq!(v(&bn.forward(&bn_input(), Mode::EVAL).unwrap()), want);
+    bn.to_dtype(DType::F64).unwrap();
+    assert_eq!(bn.running_mean().dtype(), DType::F64);
+    let narrow = |x: &Tensor| x.to_dtype(DType::F32).unwrap();
+    close(&narrow(bn.running_mean()), &[0.6, 0.4], 1e-6);
+    let x = bn_input().to_dtype(DType::F64).unwrap();
+    let got = bn.forward(&x, Mode::EVAL).unwrap();
+    close(&narrow(&got), &want, 1e-6);
 }
 
 // -- gradients: finite differences against the shared harness ---------
@@ -1134,6 +1133,40 @@ fn grad_fused_layer_norm_wrt_input_weight_and_bias() {
         TOL,
     )
     .unwrap();
+}
+
+#[test]
+fn fused_layer_norm_computes_and_saves_only_what_is_needed() {
+    let x = t(&[1.0, 2.0, 4.0, 0.0, -1.0, 3.0], [2, 3]);
+    let w = t(&[1.0, 2.0, 0.5], [3]);
+    let b = t(&[0.0, 1.0, -1.0], [3]);
+    let g = t(&[1.0, -2.0, 3.0, 0.5, 4.0, 1.0], [2, 3]);
+    let run = |needs: [bool; 3]| {
+        let leaf = |(t, need): (&Tensor, bool)| if need { t.traced().unwrap() } else { t.clone() };
+        let [x, w, b] = [(&x, needs[0]), (&w, needs[1]), (&b, needs[2])].map(leaf);
+        let (out, forward) =
+            crate::backend::launches::during(|| fused_layer_norm(&x, &w, &b, 1e-5).unwrap());
+        let options = crate::BackwardOptions::new().with_cotangent(g.clone());
+        let (grads, backward) =
+            crate::backend::launches::during(|| out.backward_with(&options).unwrap());
+        let fused = |log: &[String]| log.iter().filter(|k| k.starts_with("LayerNorm")).count();
+        // The second scalar asks the forward kernel for its statistics.
+        let saves = forward
+            .iter()
+            .any(|k| k.starts_with("LayerNorm") && k.contains(", "));
+        let grads = [&x, &w, &b].map(|t| grads.wrt_input(t).ok().map(|g| v(&g)));
+        (grads, saves, fused(&backward))
+    };
+    let (full, _, _) = run([true; 3]);
+    for mask in 1..8u8 {
+        let needs = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+        let (grads, saves, input_kernels) = run(needs);
+        for i in 0..3 {
+            assert_eq!(grads[i].as_ref(), full[i].as_ref().filter(|_| needs[i]));
+        }
+        assert_eq!(saves, needs[0] || needs[1], "{needs:?}");
+        assert_eq!(input_kernels, usize::from(needs[0]), "{needs:?}");
+    }
 }
 
 #[test]

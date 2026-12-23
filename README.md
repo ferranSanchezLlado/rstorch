@@ -32,45 +32,61 @@ impl Forward for Mlp {
 
 fn train_step(model: &mut Mlp, optimizer: &mut Adam, x: &Tensor, y: &Tensor) -> Result<()> {
     let loss = model.forward(x, Mode::TRAIN)?.cross_entropy(y)?;
-    optimizer.step(model, loss.backward()?)?;
+    optimizer.step(model, loss.into_backward()?)?;
     Ok(())
 }
 ```
 
-There is no `zero_grad`: gradients are returned by `backward` instead of being
-stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
+There is no `zero_grad`: gradients are returned by `into_backward` (or
+`backward`, which keeps the graph) instead of being stored in parameters. The
+complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 
 ## The short version
 
 - `Tensor` has no type parameters. Shape, dtype, and device are runtime values.
 - `backward` returns a `Grads` value. It is not `Clone`, and the built-in
   optimizer `step` methods consume it, so one gradient result cannot be
-  accidentally stepped twice.
+  accidentally stepped twice. `into_backward` does the same while consuming the
+  loss, which frees the graph as the gradients are produced.
 - Fallible tensor operations have named `Result`-returning methods. Operator
   forms are available when a panic on invalid input is acceptable.
 - Dtypes are explicit. Missing backend kernels return an error instead of
   silently promoting or copying through the host.
 - A layer that needs extra per-call data can implement `Forward<Input>` with a
-  small input struct. `MultiHeadAttention` uses this for its optional mask.
+  small input struct. `MultiHeadAttention` uses this for its optional mask, and
+  the recurrent layers for their initial state.
 
 ## What is included
 
 | Area | Contents |
 |---|---|
 | Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
-| Autograd | Reverse-mode gradients, input gradients, gradient norms, clipping, scaling, and merging |
-| `nn` | Linear, convolution/pooling, activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
+| Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
+| `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
-| `text` | `CharTokenizer` and `BpeTokenizer` |
+| `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |
 | `models` | `DecoderTransformer` and its generation cache |
-| `persist` | Safetensors state and versioned checkpoint envelopes |
+| `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
 
 Model checkpoints contain model state. The transformer convenience checkpoint
 contains its config and model tensors, not optimizer, RNG, cache, tokenizer, or
 application state. Model and optimizer loads can be restored independently.
+Save the tokenizer next to it with `CharTokenizer::save` or `BpeTokenizer::save`.
 Checkpoint files have no checksum or authentication; add an integrity check
 when loading files from an untrusted or transported source.
+
+`persist::WeightImporter` loads safetensors files that other libraries wrote,
+including sharded sets, into any `Module`. It can rename, skip, transpose, split
+and cast tensors on the way, and leaves the model unchanged if anything fails:
+
+```rust,ignore
+WeightImporter::new("model.safetensors.index.json")
+    .strip_prefix("model.")
+    .ignore(|name| name.ends_with("num_batches_tracked"))
+    .cast_floats() // for example a BF16 file into an F32 model
+    .load_into(&mut model, &LoadOptions::strict())?;
+```
 
 ## Examples
 
@@ -78,6 +94,8 @@ when loading files from an untrusted or transported source.
 cargo run --example tensors
 cargo run --example mlp
 cargo run --example custom_optimizer
+cargo run --release --example lstm
+cargo run --example import_weights
 cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
 cargo run --release --example tiny_shakespeare --features hub
@@ -98,7 +116,7 @@ The examples that download data need network access. The hub cache uses
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |
 | `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, and lossless I64/Bool storage |
-| `testing` | off | The finite-difference gradient helper used by the test suite |
+| `testing` | off | Test helpers: the finite-difference `check_grad`, and a `CountingAllocator` that a test binary can install as its global allocator |
 | `bench-resnet` | off | Enables the long `resnet_mnist` benchmark |
 
 Dense elementwise chains can also use the experimental deferred executor:

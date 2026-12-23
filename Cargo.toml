@@ -44,8 +44,13 @@ safetensors = "0.8"
 # The safetensors header is JSON; `serde_json` parses it (and already builds,
 # as a `safetensors` dependency) instead of a hand-rolled scanner here.
 serde = "1"
-serde_json = "1"
+# 1.0.157 fixes a stack overflow when parsing a crafted file (RUSTSEC-2026-0650).
+serde_json = "1.0.157"
 thiserror = "2"
+# GPT-2 splits text on `\p{L}` and `\p{N}`, which `std` cannot express:
+# `char::is_alphabetic` also accepts marks. This is one table, no dependencies.
+# Token ids follow its Unicode version, so only patch releases are accepted.
+unicode-general-category = "~1.1"
 flate2 = { version = "1", optional = true }
 ureq = { version = "2", optional = true }
 pollster = { version = "0.4", optional = true }
@@ -132,8 +137,8 @@ required-features = ["hub"]
 name = "typed_mnist"
 required-features = ["typed", "hub"]
 
-# The two integration suites that drive `rstorch::testing::check_grad`, which
-# the `testing` feature gates. Declaring the requirement here means a plain
+# The integration suites that drive `rstorch::testing` (`check_grad` and the
+# counting allocator), which the `testing` feature gates. Declaring the requirement here means a plain
 # `cargo test` skips them instead of failing to compile; the CI lanes that own
 # their coverage pass `--features testing`.
 [[test]]
@@ -142,6 +147,15 @@ required-features = ["testing"]
 
 [[test]]
 name = "reduced_precision"
+required-features = ["testing"]
+
+[[test]]
+name = "allocations"
+required-features = ["testing"]
+
+# Reads the allocation counters the same feature provides.
+[[test]]
+name = "backward_memory"
 required-features = ["testing"]
 
 [features]
@@ -166,5 +180,6 @@ metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
 wgpu = ["dep:pollster", "dep:wgpu"]
 # NVIDIA CUDA acceleration on Linux and Windows.
 cuda = ["dep:cudarc"]
-# Finite-difference gradient helper for tests; opt-in so it is not runtime API.
+# Finite-difference gradient helper and a counting allocator for tests; opt-in so
+# neither is runtime API.
 testing = []

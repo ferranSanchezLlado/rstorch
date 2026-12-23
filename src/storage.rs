@@ -158,9 +158,19 @@ fn collect_pending(storage: Storage, pending: &mut Vec<Arc<PendingStorage>>) {
 }
 
 fn drain_owned_pending(node: PendingStorage, pending: &mut Vec<Arc<PendingStorage>>) {
+    // Suppressing the node's own `Drop` keeps the teardown iterative, but it
+    // also suppresses the drop glue of every field, so each owning field has to
+    // be released here by hand.
     let mut node = ManuallyDrop::new(node);
-    let expr = unsafe { ManuallyDrop::take(&mut node.expr) };
-    let cache = unsafe { ManuallyDrop::take(&mut node.cache) };
+    // SAFETY: `node` is owned and never dropped or read again, so each field is
+    // moved out or dropped exactly once.
+    let (expr, cache) = unsafe {
+        std::ptr::drop_in_place(&mut node.layout);
+        (
+            ManuallyDrop::take(&mut node.expr),
+            ManuallyDrop::take(&mut node.cache),
+        )
+    };
     let mut owned = Vec::new();
     expr.into_storages(&mut owned);
     if let Some(storage) = cache.into_inner() {

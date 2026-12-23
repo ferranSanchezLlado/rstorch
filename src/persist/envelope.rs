@@ -195,7 +195,7 @@ impl Envelope {
         if magic != Some(MAGIC) {
             return Err(Error::persistence(format!(
                 "not an rstorch checkpoint: magic {magic:?} (expected {MAGIC:?}); \
-                     use load_safetensors for a plain safetensors file"
+                     use load_safetensors or WeightImporter for a plain safetensors file"
             )));
         }
 
