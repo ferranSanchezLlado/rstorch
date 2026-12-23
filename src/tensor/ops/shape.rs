@@ -204,6 +204,26 @@ fn first_operand<'a>(op: &'static str, tensors: &'a [&'a Tensor]) -> Result<&'a 
     })
 }
 
+/// The axis that `axis` names, once `sizes` are known to partition it.
+pub(crate) fn split_axis(
+    op: &'static str,
+    shape: &Shape,
+    sizes: &[usize],
+    axis: isize,
+) -> Result<usize> {
+    let ax = shape.resolve_axis(axis, op)?;
+    let axis_len = shape.dims()[ax];
+    let total = sizes.iter().try_fold(0usize, |sum, &n| sum.checked_add(n));
+    if total != Some(axis_len) {
+        let total = total.map_or("more than usize::MAX".to_owned(), |sum| sum.to_string());
+        return Err(Error::InvalidArg {
+            op,
+            msg: format!("split sizes sum to {total}, but axis {ax} has length {axis_len}"),
+        });
+    }
+    Ok(ax)
+}
+
 impl Tensor {
     /// The same elements under a new shape, with the same total element
     /// count (`PyTorch` `reshape` semantics).
@@ -619,15 +639,7 @@ impl Tensor {
     /// ```
     pub fn split(&self, sizes: &[usize], axis: isize) -> Result<Vec<Tensor>> {
         const OP: &str = "split";
-        let ax = self.shape().resolve_axis(axis, OP)?;
-        let axis_len = self.dims()[ax];
-        let total: usize = sizes.iter().sum();
-        if total != axis_len {
-            return Err(Error::InvalidArg {
-                op: OP,
-                msg: format!("split sizes sum to {total}, but axis {ax} has length {axis_len}"),
-            });
-        }
+        let ax = split_axis(OP, self.shape(), sizes, axis)?;
         let mut start = 0;
         let mut out = Vec::with_capacity(sizes.len());
         for &len in sizes {

@@ -246,6 +246,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `Grads::norm` and `clip_norm` handle every finite gradient. Squares that
   overflow or underflow `f32` used to give an infinite or zero norm, and a clip
   factor below the range of `f32` cleared the gradients.
+- `Tensor::split` returns `Error::InvalidArg` for sizes whose sum overflows
+  `usize` instead of panicking in debug builds.
 - `tril` and `triu` no longer overflow on diagonals far outside the matrix;
   `tril(isize::MAX)` keeps every element.
 - `DecoderTransformer::load_checkpoint` checks the stored configuration against
