@@ -420,24 +420,21 @@ impl Weights {
     /// Project `x` (`[n, input]`) for every step at once, and bind the hidden
     /// weights for the steps of `kind` that consume it.
     fn project(&self, kind: Kind, x: &Tensor, mode: Mode) -> Result<(Tensor, Step)> {
-        let projected = x.matmul(&self.weight_ih.get(mode).transpose(0, 1)?)?;
-        let mut step = Step {
+        // Each bias stays with its own projection. Adding the two together up
+        // front would save an add per step, but rounds differently: in half
+        // precision it can lose an update that `PyTorch` keeps.
+        let mut projected = x.matmul(&self.weight_ih.get(mode).transpose(0, 1)?)?;
+        let mut bias_hh = None;
+        if let Some((ih, hh)) = &self.bias {
+            projected = projected.add(&ih.get(mode))?;
+            bias_hh = Some(hh.get(mode));
+        }
+        let step = Step {
             kind,
             weight_hh: self.weight_hh.get(mode).transpose(0, 1)?,
-            bias_hh: None,
+            bias_hh,
         };
-        let Some((bias_ih, bias_hh)) = &self.bias else {
-            return Ok((projected, step));
-        };
-        let mut bias = bias_ih.get(mode);
-        if kind == Kind::Gru {
-            // The reset gate scales `bias_hh` along with the hidden
-            // projection, so it cannot be folded into the input's.
-            step.bias_hh = Some(bias_hh.get(mode));
-        } else {
-            bias = bias.add(&bias_hh.get(mode))?;
-        }
-        Ok((projected.add(&bias)?, step))
+        Ok((projected, step))
     }
 }
 
@@ -447,7 +444,6 @@ struct Step {
     kind: Kind,
     /// `W_hhᵀ`, `[hidden, gates * hidden]`.
     weight_hh: Tensor,
-    /// Only for the GRU; the other kinds fold it into the input projection.
     bias_hh: Option<Tensor>,
 }
 
@@ -469,14 +465,26 @@ impl Step {
         let mut outputs = Vec::with_capacity(seq);
         for i in 0..seq {
             let t = if reverse { seq - 1 - i } else { i };
-            let mut next = self.apply(&inputs[t], &state)?;
-            if let Some(padding) = padding.filter(|p| t >= p.shortest) {
-                let ended = padding.mask.narrow(0, t, 1)?.squeeze(0)?;
-                for (new, old) in next.iter_mut().zip(&state) {
-                    *new = ended.where_cond(old, new)?;
+            state = match padding.filter(|p| t >= p.shortest) {
+                None => self.apply(&inputs[t], &state)?,
+                Some(padding) => {
+                    // Selecting the old state afterwards is not enough: a step
+                    // that overflows would still turn its zero cotangent into
+                    // NaN on the way back. So an ended sequence also takes the
+                    // step from zeros. Its input there is zero already, which
+                    // leaves only the biases.
+                    let ended = padding.mask.narrow(0, t, 1)?.squeeze(0)?;
+                    let live = state
+                        .iter()
+                        .map(|part| part.masked_fill(&ended, 0.0))
+                        .collect::<Result<Vec<_>>>()?;
+                    self.apply(&inputs[t], &live)?
+                        .iter()
+                        .zip(&state)
+                        .map(|(new, old)| ended.where_cond(old, new))
+                        .collect::<Result<_>>()?
                 }
-            }
-            state = next;
+            };
             outputs.push(state[0].clone());
         }
         if reverse {
@@ -490,7 +498,10 @@ impl Step {
     /// (`[batch, gates * hidden]`).
     fn apply(&self, x: &Tensor, state: &[Tensor]) -> Result<Vec<Tensor>> {
         let h = &state[0];
-        let hidden = h.matmul(&self.weight_hh)?;
+        let mut hidden = h.matmul(&self.weight_hh)?;
+        if let Some(bias) = &self.bias_hh {
+            hidden = hidden.add(bias)?;
+        }
         match self.kind {
             Kind::Tanh => Ok(vec![x.add(&hidden)?.tanh()?]),
             Kind::Relu => Ok(vec![x.add(&hidden)?.relu()?]),
@@ -504,10 +515,6 @@ impl Step {
                 Ok(vec![output.mul(&c.tanh()?)?, c])
             }
             Kind::Gru => {
-                let hidden = match &self.bias_hh {
-                    Some(bias) => hidden.add(bias)?,
-                    None => hidden,
-                };
                 let x = x.chunk(3, 1)?;
                 let hidden = hidden.chunk(3, 1)?;
                 let reset = x[0].add(&hidden[0])?.sigmoid()?;
@@ -746,11 +753,7 @@ impl Stack {
                 [forward, reverse] => Tensor::cat(&[forward, reverse], 2)?,
                 _ => outputs.swap_remove(0),
             };
-        }
-        // Only the final output needs this: between layers, the next one's
-        // frozen steps discard whatever the padding holds.
-        if let Some(padding) = &padding {
-            x = x.masked_fill(&padding.mask, 0.0)?;
+            x = clear_padding(x)?;
         }
         let finals = finals
             .iter()
@@ -770,7 +773,9 @@ macro_rules! cell {
             /// # Errors
             ///
             #[doc = concat!("[`Error::InvalidArg`] (`op: \"", stringify!($cell), "::new\"`) if either")]
-            /// size is zero or a weight's element count overflows `usize`.
+            /// size is zero or the weights are too large to address, and
+            /// [`Error::Backend`] if the host cannot allocate them. `rng` is
+            /// not advanced on an error.
             pub fn new(
                 input_size: usize,
                 hidden_size: usize,

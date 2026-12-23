@@ -52,18 +52,11 @@ fn differentiate(kind: Kind, seq: usize, reverse: bool, padding: Option<&Padding
         })
         .collect();
     let f = |t: &[Tensor]| {
-        let mut bias = t[2].clone();
-        let mut bias_hh = None;
-        if kind == Kind::Gru {
-            bias_hh = Some(t[3].clone());
-        } else {
-            bias = bias.add(&t[3])?;
-        }
-        let projected = t[4].matmul(&t[0].transpose(0, 1)?)?.add(&bias)?;
+        let projected = t[4].matmul(&t[0].transpose(0, 1)?)?.add(&t[2])?;
         let step = Step {
             kind,
             weight_hh: t[1].transpose(0, 1)?,
-            bias_hh,
+            bias_hh: Some(t[3].clone()),
         };
         let (output, state) = step.run(&projected, seq, t[5..].to_vec(), reverse, padding)?;
         let mut loss = readout(&output)?;
