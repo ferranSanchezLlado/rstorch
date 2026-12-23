@@ -345,6 +345,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   in all three places. Other `F32` gradients can change in the last bits, and
   now equal those of a backward pass that creates a graph. Other devices still
   need the product of the line's non-zero elements to fit in `F32`.
+- `prod_all` on the CPU multiplies all elements in `F64` instead of reducing one
+  axis after the other, so the shape of the tensor no longer decides whether the
+  product or its gradient overflows. `prod` of `F16` and `BF16` does the same
+  along its axis. Results can change in the last bits.
 
 ## [1.0.0] - 2026-09-07
 

@@ -278,6 +278,38 @@ fn axis_reduce(
         require_non_empty(op, x, axis)?;
     }
     let out = reduce_values(op, kind, x, axis, keepdim)?;
+    record_reduction(op, kind, out, x, axis, keepdim)
+}
+
+/// [`axis_reduce`] for a product on the CPU, formed in `F64`: that of the first
+/// few elements can leave a narrower range where that of the line does not.
+fn wide_prod(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+    require_non_empty(op, x, axis)?;
+    let wide = x.detach().to_dtype(DType::F64)?;
+    let out = reduce_values(op, ReduceOp::Prod, &wide, axis, keepdim)?.to_dtype(x.dtype())?;
+    record_reduction(op, ReduceOp::Prod, out, x, axis, keepdim)
+}
+
+/// The product along `axis`. The kernel forms it in `F32` for `F16` and `BF16`,
+/// whose many small elements soon need more.
+fn axis_prod(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+    let reduced = x.dtype().accumulation_dtype() != x.dtype();
+    if reduced && x.device() == Device::Cpu {
+        wide_prod(op, x, axis, keepdim)
+    } else {
+        axis_reduce(op, ReduceOp::Prod, x, axis, keepdim)
+    }
+}
+
+/// `out`, a reduction of `x`, with its gradient.
+fn record_reduction(
+    op: &'static str,
+    kind: ReduceOp,
+    out: Tensor,
+    x: &Tensor,
+    axis: usize,
+    keepdim: bool,
+) -> Result<Tensor> {
     let od = out.clone();
     Ok(record(op, out, &[x], |_| -> BackwardFn {
         let src_dims = x.dims().to_vec();
@@ -383,8 +415,11 @@ fn prod_backward_on_device(
 /// The products of part of a line can leave the dtype's range where the answer
 /// does not, whatever order they are taken in, and so can the first derivative
 /// where the second does not. So a line is evaluated in one step, in numbers
-/// whose exponent cannot overflow. An ordinary line does not need them for the
-/// first derivative, which every backward pass takes (see [`leave_one_out`]).
+/// whose exponent cannot overflow. A line whose products stay in the range of
+/// `f64` does not need them for the first derivative, which every backward pass
+/// takes (see [`leave_one_out`]). That is most lines of up to about a thousand
+/// elements around 1 in size. The product of many more drifts out of any range,
+/// and those lines take some forty times as long.
 ///
 /// CPU tensors only, in their accumulation dtype.
 fn prod_derivative(x: &Tensor, axis: usize, slots: &[Tensor]) -> Result<Tensor> {
@@ -965,6 +1000,12 @@ impl Tensor {
 
     /// Product over `axis`, dropping it.
     ///
+    /// The elements are multiplied in order, and a running product that
+    /// overflows or underflows on the way is not recovered by later ones. It is
+    /// kept in the dtype of the tensor, or for `F16` and `BF16` in
+    /// [`F64`](crate::DType::F64) on the CPU and in [`F32`](crate::DType::F32)
+    /// elsewhere.
+    ///
     /// # Errors
     /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty
     /// axis (see the module docs), [`Error::Unsupported`] on a dtype without
@@ -979,6 +1020,11 @@ impl Tensor {
     /// overflows or underflows. On any other device it is derived from the
     /// product of the non-zero elements, and is only right where that is in the
     /// range of [`F32`](crate::DType::F32).
+    ///
+    /// That care costs time on the CPU where it is needed: the gradient of a
+    /// line that has a product of a part of it outside the range of an `f64`,
+    /// as thousands of random elements usually do, takes tens of times longer
+    /// than that of any other.
     ///
     /// Under [`with_create_graph`](crate::BackwardOptions::with_create_graph)
     /// it is differentiable on the CPU only. On any other device that backward
@@ -998,7 +1044,7 @@ impl Tensor {
     pub fn prod(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "prod";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        axis_reduce(OP, ReduceOp::Prod, self, ax, false)
+        axis_prod(OP, self, ax, false)
     }
 
     /// Product over `axis`, keeping it at size 1.
@@ -1008,15 +1054,22 @@ impl Tensor {
     pub fn prod_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "prod_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        axis_reduce(OP, ReduceOp::Prod, self, ax, true)
+        axis_prod(OP, self, ax, true)
     }
 
-    /// Product of every element, as a rank-0 scalar.
+    /// Product of every element, as a rank-0 scalar. On the CPU the running
+    /// product is kept in [`F64`](crate::DType::F64) for every float dtype. Other
+    /// devices reduce one axis after the other.
     ///
     /// # Errors
     /// As [`prod`](Tensor::prod) (an empty tensor is [`Error::InvalidArg`]).
     pub fn prod_all(&self) -> Result<Tensor> {
-        fold_all("prod_all", ReduceOp::Prod, self)
+        const OP: &str = "prod_all";
+        if self.device() == Device::Cpu && self.dtype().is_float() {
+            require_non_empty_all(OP, self)?;
+            return wide_prod(OP, &self.reshape([self.num_elements()])?, 0, false);
+        }
+        fold_all(OP, ReduceOp::Prod, self)
     }
 
     // ---- var / std -------------------------------------------------------

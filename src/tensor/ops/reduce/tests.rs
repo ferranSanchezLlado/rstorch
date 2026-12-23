@@ -994,6 +994,57 @@ fn grad_prod_survives_products_out_of_range() {
     }
 }
 
+/// The whole tensor is one line, whatever its shape and layout.
+#[test]
+fn prod_all_survives_products_out_of_range() {
+    let check = |values: [f32; 4], product: f32, gradient: [f32; 4]| {
+        let x = t(&values, [2, 2]);
+        // The same elements in the same order, from a layout with gaps.
+        let padded = Tensor::cat(&[&x, &x.zeros_like().unwrap()], 1).unwrap();
+        let shapes = [
+            x.reshape([4]).unwrap(),
+            x.unsqueeze(1).unwrap(),
+            padded.narrow(1, 0, 2).unwrap(),
+            x,
+        ];
+        for x in shapes {
+            let got = x.prod_all().unwrap().item().unwrap();
+            close(&[got as f32 / product], &[1.0], 1e-5);
+            for (got, want) in grad(&x, Tensor::prod_all).into_iter().zip(gradient) {
+                let equal = got == want || (got / want - 1.0).abs() < 1e-5;
+                assert!(equal, "{values:?} as {:?}: {got} vs {want}", x.dims());
+            }
+        }
+    };
+    check(
+        [1e25, 1e25, 1e-25, 1.0],
+        1e25,
+        [1.0, 1.0, f32::INFINITY, 1e25],
+    );
+    check([1e25, 1e25, 1e-25, 1e-25], 1.0, [1e-25, 1e-25, 1e25, 1e25]);
+    check([1e-25, 1e25, 1e25, 1e-25], 1.0, [1e25, 1e-25, 1e-25, 1e25]);
+}
+
+#[test]
+fn prod_of_a_long_line_is_not_lost_on_the_way() {
+    // The product of the first half is 1e-60, past the range of F32.
+    let x = t(&[vec![0.01f32; 30], vec![100.0; 30]].concat(), [60]);
+    type Product = fn(&Tensor) -> Result<Tensor>;
+    let cases: [(DType, Product); 5] = [
+        (DType::F16, |x| x.prod(0)),
+        (DType::BF16, |x| x.prod(0)),
+        (DType::F16, |x| x.prod_all()),
+        (DType::BF16, |x| x.prod_all()),
+        (DType::F32, |x| x.prod_all()),
+    ];
+    for (dtype, product) in cases {
+        let x = x.to_dtype(dtype).unwrap();
+        let product = product(&x).unwrap().item().unwrap();
+        // Rounding 0.01 before it is multiplied thirty times is most of it.
+        assert!((0.8..1.2).contains(&product), "{dtype}: {product}");
+    }
+}
+
 /// `√` has an infinite slope at zero, but the norm of a zero line and the
 /// spread of a constant one are minima: their (sub)gradient there is zero, and
 /// a neighbouring ordinary line is unaffected.
