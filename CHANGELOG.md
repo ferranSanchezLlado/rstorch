@@ -153,6 +153,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- With the `rayon` feature, a first CPU kernel call inside a one-thread pool no
+  longer keeps every later call in the process sequential.
 - CPU `gelu` keeps its digits below -3, at every float dtype. It computed
   `1 + erf(x/√2)`, which cancels there, and returned zero from -8.5 down where
   the F32 result is still representable to about -14.

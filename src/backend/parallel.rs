@@ -26,14 +26,15 @@ pub(crate) const STREAMING_COST: usize = 4;
 #[cfg(any(feature = "rayon", test))]
 const TASKS_PER_THREAD: usize = 4;
 
-/// Number of threads used by the configured pool, or one without `rayon`.
+/// Number of threads of the pool this call runs in, or one without `rayon`.
+///
+/// Read every time: a program can enter pools of different sizes.
 #[cfg(any(feature = "rayon", test))]
 #[inline]
 fn thread_count() -> usize {
     #[cfg(feature = "rayon")]
     {
-        static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *THREADS.get_or_init(|| rayon::current_num_threads().max(1))
+        rayon::current_num_threads()
     }
     #[cfg(not(feature = "rayon"))]
     {
@@ -48,7 +49,7 @@ fn thread_count() -> usize {
 #[cfg(any(feature = "rayon", test))]
 #[inline]
 fn should_parallelize(work: usize) -> bool {
-    thread_count() > 1 && work >= PARALLEL_MIN_WORK
+    work >= PARALLEL_MIN_WORK && thread_count() > 1
 }
 
 /// The window length, in elements, to hand each task: a multiple of `unit`
@@ -363,6 +364,29 @@ mod tests {
             assert_eq!(window.len(), 32);
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn the_split_follows_the_pool_in_use() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let windows = |threads: usize| {
+            let calls = AtomicUsize::new(0);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for_each_window_mut(&mut [0u8; 64], 1, HOT, |_, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            calls.into_inner()
+        };
+        // A first call in a small pool must not decide for a larger one.
+        assert_eq!(windows(1), 1);
+        assert_eq!(windows(4), 4 * TASKS_PER_THREAD);
+        assert_eq!(windows(1), 1);
     }
 
     #[test]
