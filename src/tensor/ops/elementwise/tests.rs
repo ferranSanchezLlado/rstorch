@@ -2,6 +2,7 @@
 //! and gradients.
 
 use super::*;
+use crate::autograd::BackwardOptions;
 use crate::backend::for_each_test_device;
 use crate::device::Device;
 use crate::error::Error;
@@ -668,9 +669,10 @@ fn grad_unary_family() {
     // enough from a kink (`relu`/`abs` at 0, the step of a rounding op at an
     // integer or of `round` at a half-integer) that `±EPS` stays on one side.
     type UnaryCase = (fn(&[Tensor]) -> Result<Tensor>, &'static [f32]);
-    let cases: [UnaryCase; 15] = [
+    let cases: [UnaryCase; 16] = [
         (|i| wsum(&i[0].relu()?), &[0.7, -1.3, 2.5]),
         (|i| wsum(&i[0].gelu()?), &[0.7, -1.3, 2.5, -0.2]),
+        (|i| wsum(&i[0].gelu_tanh()?), &[0.7, -1.3, 2.5, 0.0]),
         (|i| wsum(&i[0].exp()?), &[0.3, -1.1, 1.4]),
         (|i| wsum(&i[0].ln()?), &[1.7, 0.4, 3.2]),
         (|i| wsum(&i[0].sqrt()?), &[2.3, 0.6, 4.1]),
@@ -801,6 +803,110 @@ fn softplus_and_elu_backpropagate_tiny_slopes() {
             );
         }
     });
+}
+
+/// Against `torch.nn.functional.gelu(x, approximate="tanh")` in `f64`.
+fn gelu_tanh_matches_pytorch(device: Device) {
+    let at = [
+        -1e20f32, -5.0, -3.0, -1.0, -0.1, 0.0, 0.5, 1.0, 2.5, 60.0, 1e20,
+    ];
+    let value = [
+        0.0,
+        -2.291_796_2e-7,
+        -0.003_637_392,
+        -0.158_808,
+        -0.046_017_25,
+        0.0,
+        0.345_714,
+        0.841_192,
+        2.484_915_7,
+        60.0,
+        1e20,
+    ];
+    let slope = [
+        0.0,
+        -1.546_362e-6,
+        -0.011_584_167,
+        -0.082_964_08,
+        0.420_478_2,
+        0.5,
+        0.867_369_9,
+        1.082_964_1,
+        1.037_951_6,
+        1.0,
+        1.0,
+    ];
+    let curvature = [
+        0.0,
+        -9.934_132e-6,
+        -0.031_767_66,
+        0.242_148_2,
+        0.789_896_8,
+        0.797_884_6,
+        0.615_506_9,
+        0.242_148_2,
+        -0.076_245_39,
+        0.0,
+        0.0,
+    ];
+    // Relative as well, so that the negative tail counts.
+    let check = |what: &str, got: &Tensor, want: [f32; 11]| {
+        for ((x, g), w) in at.iter().zip(v(got)).zip(want) {
+            let error = (g - w).abs();
+            assert!(
+                error <= 2e-4 * w.abs() && error <= 2e-6 * w.abs().max(1.0),
+                "{what} at {x} on {device}: {g} vs {w}"
+            );
+        }
+    };
+
+    let x = t(&at, [11]).to_device(&device).unwrap().traced().unwrap();
+    let y = x.gelu_tanh().unwrap();
+    check("gelu_tanh", &y, value);
+    let options = BackwardOptions::new().with_create_graph(true);
+    let first = y.sum_all().unwrap().backward_with(&options).unwrap();
+    let first = first.wrt_input(&x).unwrap();
+    check("gelu_tanh'", &first, slope);
+    let second = first.sum_all().unwrap().backward().unwrap();
+    check("gelu_tanh''", &second.wrt_input(&x).unwrap(), curvature);
+}
+
+#[test]
+fn gelu_tanh_matches_pytorch_everywhere() {
+    for_each_test_device(gelu_tanh_matches_pytorch);
+}
+
+/// `x³` is past the range of `F16` for every element here.
+#[test]
+fn gelu_tanh_does_not_overflow_in_half_precision() {
+    for_each_test_device(|device| {
+        for dtype in [DType::F16, DType::BF16] {
+            let x = t(&[-300.0, -41.0, 41.0, 300.0], [4]);
+            let Ok(x) = x.to_dtype(dtype).unwrap().to_device(&device) else {
+                continue; // The device does not store this dtype.
+            };
+            let x = x.traced().unwrap();
+            let y = x.gelu_tanh().unwrap();
+            assert_eq!(y.dtype(), dtype);
+            let host = |x: &Tensor| v(&x.to_device(&CPU).unwrap().to_dtype(DType::F32).unwrap());
+            let grads = y.sum_all().unwrap().backward().unwrap();
+            assert_eq!(host(&y), [0.0, 0.0, 41.0, 300.0], "{dtype} {device}");
+            let slope = host(&grads.wrt_input(&x).unwrap());
+            assert_eq!(slope, [0.0, 0.0, 1.0, 1.0], "{dtype} {device}");
+        }
+    });
+}
+
+#[test]
+fn gelu_tanh_is_float_only() {
+    let x = Tensor::from_vec(vec![1i64], [1], &CPU).unwrap();
+    assert!(matches!(
+        x.gelu_tanh(),
+        Err(Error::Unsupported {
+            op: "gelu_tanh",
+            ..
+        })
+    ));
 }
 
 // ------------------------------------------------------------------

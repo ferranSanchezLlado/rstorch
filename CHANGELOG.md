@@ -112,6 +112,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   to the prelude, may need a qualified call such as `MyModel::freeze(&mut model)`.
 - `Error::missing_grad` builds `Error::MissingGrad`, for optimizers written
   outside the crate.
+- `Tensor::gelu_tanh` and the `nn::GeluTanh` layer: the `tanh` approximation of
+  GELU that GPT-2 uses, PyTorch's `gelu(approximate="tanh")`.
 
 ### Changed
 
