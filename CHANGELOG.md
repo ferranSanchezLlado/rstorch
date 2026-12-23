@@ -28,6 +28,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - On WGPU, `cat` and `stack` report an out-of-range index behind any of their
   parts instead of only the last one, and a tensor carries each deferred bounds
   check once, so reusing an indexed result no longer multiplies readbacks.
+- The gradient of `gather` on WGPU no longer reaches rows outside an index grid
+  smaller than the input.
+- On WGPU, gradients of `cross_entropy` report an out-of-range label, as the
+  loss does, so a bad batch cannot update parameters unnoticed.
 
 ## [1.0.0] - 2026-09-07
 

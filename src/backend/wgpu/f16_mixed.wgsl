@@ -42,5 +42,20 @@ fn f16_gather(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gi
 @compute @workgroup_size(256)
 fn f16_index_add(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gid);if(oi>=p[0]){return;}let axis=p[2];let wanted=coord(oi,8u,axis);var sum=f32(a[address(oi,8u)]);var j=0u;loop{if(j>=p[4]){break;}if(index_from_b(j,p[3],axis)==wanted){sum+=f32(c[address_mapped(oi,44u,8u,axis,j)]);}j+=1u;}out[oi]=f16(sum);}
 
+// Whether an index grid covers `logical`'s position on every axis but `axis`.
+// It may be smaller than the tensor it scatters into.
+fn in_grid(logical: u32, base: u32, grid: u32, axis: u32) -> bool {
+    var rem = logical;
+    var i = p[base + 1u];
+    loop {
+        if (i == 0u) { break; }
+        i -= 1u;
+        let dim = p[base + 2u + i];
+        if (i != axis && rem % dim >= p[grid + 2u + i]) { return false; }
+        rem /= dim;
+    }
+    return true;
+}
+
 @compute @workgroup_size(256)
-fn f16_scatter_add(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gid);if(oi>=p[0]){return;}let axis=p[2];let wanted=coord(oi,8u,axis);var sum=f32(a[address(oi,8u)]);var j=0u;loop{if(j>=p[4]){break;}let si=logical_replacing(oi,8u,26u,axis,j);if(index_from_b(si,p[3],axis)==wanted){sum+=f32(c[address(si,44u)]);}j+=1u;}out[oi]=f16(sum);}
+fn f16_scatter_add(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gid);if(oi>=p[0]){return;}let axis=p[2];let wanted=coord(oi,8u,axis);var sum=f32(a[address(oi,8u)]);let covered=in_grid(oi,8u,26u,axis);var j=0u;loop{if(!covered||j>=p[4]){break;}let si=logical_replacing(oi,8u,26u,axis,j);if(index_from_b(si,p[3],axis)==wanted){sum+=f32(c[address(si,44u)]);}j+=1u;}out[oi]=f16(sum);}

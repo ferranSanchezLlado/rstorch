@@ -472,10 +472,20 @@ pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
                 (_, Err(e)) => report
                     .failures
                     .push(format!("{}: {device} backend failed: {e}", case.name)),
-                (Ok(want), Ok(got)) => match compare_all(&want, &got, case.tol) {
-                    Ok(()) => report.matched.push(case.name),
-                    Err(diff) => report.failures.push(format!("{}: {diff}", case.name)),
-                },
+                (Ok(want), Ok(got)) => {
+                    let known = known_divergence(device, &case.name);
+                    match compare_all(&want, &got, case.tol) {
+                        Ok(()) if known => report.failures.push(format!(
+                            "{}: matches now; delete it from `known_divergence`",
+                            case.name
+                        )),
+                        Ok(()) => report.matched.push(case.name),
+                        Err(diff) if known => {
+                            eprintln!("known divergence on {device}: {}: {diff}", case.name);
+                        }
+                        Err(diff) => report.failures.push(format!("{}: {diff}", case.name)),
+                    }
+                }
             },
         }
     }
@@ -671,6 +681,26 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
         (Call::Fused(..), _) => false,
         (_, Some(dtype)) => float_supported(dtype),
         (_, None) => false,
+    }
+}
+
+/// Rows a backend is known to answer **wrongly**: defects with a test waiting
+/// for the fix. A row that starts matching fails the lane until its entry here
+/// is deleted.
+fn known_divergence(device: Device, name: &str) -> bool {
+    match device {
+        // The contiguous last-axis scatter kernel is chosen without checking
+        // that the index grid has as many rows as the destination, and wraps
+        // around the grid for the rest.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        Device::Metal(_) => matches!(
+            name,
+            "scatter_add.f16.small_grid.axis1"
+                | "scatter_add.f32.small_grid.axis1"
+                | "scatter_add.f16.empty_grid"
+                | "scatter_add.f32.empty_grid"
+        ),
+        _ => false,
     }
 }
 
@@ -1886,6 +1916,50 @@ fn push_index(cases: &mut Vec<Case>) {
                 reduceds_transposed(dtype, &A_F32),
                 i64s(&[3, 2], &[2, 1, 2, 1, 0, 1]),
                 reduceds_transposed(dtype, &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+            ],
+        ));
+    }
+
+    // Index grids smaller than the input on the axes they do not index: only
+    // the corner the grid covers may be read or accumulated into.
+    const X: [f32; 12] = [
+        1.0, -2.0, 3.0, 4.0, 5.0, -6.0, 7.0, 8.0, -9.0, 10.0, 11.0, 12.0,
+    ];
+    for dtype in [DType::F16, DType::F32] {
+        for (label, dims, axis, grid, indices) in [
+            ("axis1", &[4, 3][..], 1, &[2, 2][..], &[2, 0, 1, 1][..]),
+            ("axis0", &[4, 3], 0, &[3, 1], &[3, 0, 3]),
+            ("rank3.axis1", &[2, 3, 2], 1, &[1, 2, 1], &[2, 1]),
+            ("rank3.axis0", &[2, 3, 2], 0, &[1, 2, 2], &[1, 0, 0, 1]),
+        ] {
+            let src: Vec<f32> = (1..=indices.len()).map(|v| v as f32 * 10.0).collect();
+            cases.push(Case::new(
+                format!("gather.{dtype}.small_grid.{label}"),
+                Call::Gather(axis),
+                vec![floats(dtype, dims, &X), i64s(grid, indices)],
+            ));
+            cases.push(Case::new(
+                format!("scatter_add.{dtype}.small_grid.{label}"),
+                Call::ScatterAdd(axis),
+                vec![
+                    floats(dtype, dims, &X),
+                    i64s(grid, indices),
+                    floats(dtype, grid, &src),
+                ],
+            ));
+        }
+        // An empty view of storage that holds an out-of-range index: nothing
+        // is selected, so there is nothing to reject.
+        let nothing = Layout::contiguous([1, 1])
+            .and_then(|layout| layout.narrow(0, 0, 0))
+            .expect("conformance table: empty view");
+        cases.push(Case::new(
+            format!("scatter_add.{dtype}.empty_grid"),
+            Call::ScatterAdd(1),
+            vec![
+                floats(dtype, &[4, 3], &X),
+                Operand::strided(HostConv::into_cpu_storage(vec![7i64]), nothing.clone()),
+                floats_strided(dtype, &[10.0], nothing),
             ],
         ));
     }

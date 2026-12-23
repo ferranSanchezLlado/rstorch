@@ -734,13 +734,29 @@ fn index_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     out[oi] = bitcast<u32>(sum);
 }
 
+// Whether an index grid covers `logical`'s position on every axis but `axis`.
+// It may be smaller than the tensor it scatters into.
+fn in_grid(logical: u32, base: u32, grid: u32, axis: u32) -> bool {
+    var rem = logical;
+    var i = p[base + 1u];
+    loop {
+        if (i == 0u) { break; }
+        i -= 1u;
+        let dim = p[base + 2u + i];
+        if (i != axis && rem % dim >= p[grid + 2u + i]) { return false; }
+        rem /= dim;
+    }
+    return true;
+}
+
 @compute @workgroup_size(256)
 fn scatter_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oi = invocation(gid); if (oi >= p[0]) { return; }
     let axis = p[2]; let wanted = coord(oi, 8u, axis); var sum = bitcast<f32>(a[address(oi, 8u)]);
+    let covered = in_grid(oi, 8u, 26u, axis);
     var j = 0u;
     loop {
-        if (j >= p[4]) { break; }
+        if (!covered || j >= p[4]) { break; }
         let si = logical_replacing(oi, 8u, 26u, axis, j);
         let selected = index_from_b(si, p[3], axis);
         if (selected == wanted) { sum += bitcast<f32>(c[address(si, 44u)]); }
