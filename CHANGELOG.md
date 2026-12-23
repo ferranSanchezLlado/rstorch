@@ -83,6 +83,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   infinity bans its token.
 - `DecoderTransformer::prefill` runs a whole prompt through the model in one
   pass and fills the key/value cache.
+- `ModuleExt::freeze` and `unfreeze` select parameters by dotted path and return
+  how many matched, and `num_trainable_params` counts what is left to train.
+  Parameters inside the built-in layers could not be frozen before.
+- `ModuleExt::for_each_param` and `for_each_param_mut` visit every `Param` with
+  its path, for weight averaging, per-layer gradient logging, or an optimizer of
+  your own. See `examples/custom_optimizer.rs`.
 
 ### Changed
 

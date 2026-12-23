@@ -21,6 +21,7 @@
 //! [`Param::get`](crate::nn::Param::get), a [`Mode`](crate::nn::Mode) without
 //! recording, a layer left out of the graph) detectable at the very next step.
 //! Freezing is available, but only explicitly, via
+//! [`ModuleExt::freeze`](crate::nn::ModuleExt::freeze) by path or
 //! [`Param::freeze`](crate::nn::Param::freeze).
 //!
 //! The check is a *pre-pass*: the whole parameter walk is validated before the
@@ -41,34 +42,20 @@
 //!
 //! # Writing your own optimizer
 //!
-//! Closed extension point, on paper: `Rule`/`Engine` are `pub(crate)`
-//! (`src/optim/engine.rs`), and the generic parameter walk they run on cannot
-//! be *started* from outside:
-//! [`Module::visit_mut`](crate::nn::Module::visit_mut) and
-//! [`VisitorMut`](crate::nn::VisitorMut) are public, but the walk's sink type
-//! `LeafMut` and `VisitorMut::new` are `pub(crate)` (`src/nn/visit.rs`), so a
-//! third-party type can *be* visited without being able to visit. Neither
-//! omission actually closes it — an optimizer for *your own* model never
-//! needed a generic walk, because you already wrote the struct and can name its
-//! [`Param`](crate::nn::Param) fields directly. `examples/custom_optimizer.rs`
-//! builds RMSprop this way from [`Param::get`](crate::nn::Param::get)/
-//! [`set`](crate::nn::Param::set)/[`is_frozen`](crate::nn::Param::is_frozen),
-//! [`Grads::wrt`](crate::Grads::wrt), and
-//! [`Envelope::set_section`](crate::persist::Envelope::set_section)/
-//! [`insert_tensor`](crate::persist::Envelope::insert_tensor) for its own
-//! checkpoint state.
+//! `Rule`/`Engine`, the machinery `Sgd` and `Adam` share, are private, but the
+//! public parameter walk is enough to write an optimizer for any model:
+//! [`ModuleExt::for_each_param`](crate::nn::ModuleExt::for_each_param) and
+//! [`for_each_param_mut`](crate::nn::ModuleExt::for_each_param_mut) reach every
+//! parameter with its path, [`Grads::wrt`](crate::Grads::wrt) reads its
+//! gradient, [`Param::is_frozen`](crate::nn::Param::is_frozen) says whether to
+//! skip it, and [`Param::set`](crate::nn::Param::set) stores the new value.
+//! `examples/custom_optimizer.rs` builds RMSprop this way and saves its state
+//! in the model's checkpoint.
 //!
-//! What that recipe does **not** inherit, so nobody assumes it comes free:
-//!
-//! - **The all-or-nothing pre-pass.** `Sgd`/`Adam::step` validate every
-//!   parameter — a missing gradient, a shape/dtype/device mismatch — before
-//!   touching any of them; a rejected step leaves the model untouched. A
-//!   hand-written loop that updates parameters one at a time as it visits
-//!   them can leave a partially-stepped model on a failure partway through.
-//! - **Path-predicate parameter groups.** `AdamW::new(..).group(path_predicate,
-//!   overrides)` gives one optimizer instance different hyperparameters for
-//!   different parameters by dotted `state_dict` path. A hand-written
-//!   optimizer has no such mechanism unless it builds one.
+//! Two properties of `step` do not come for free. A hand-written optimizer has
+//! to report a missing gradient itself, and has to compute every new value
+//! before it sets the first one if a failure must leave the model untouched.
+//! The example does both.
 //!
 //! # Optimizer types
 //!
@@ -108,6 +95,10 @@
 //! bias-corrected as a *first* update. Under a global clock its near-zero
 //! moment estimate would be divided by an almost-saturated correction factor,
 //! and it would take a step several times too small.
+//!
+//! A step that skips a frozen parameter leaves its clock and moments untouched,
+//! and saving the optimizer keeps them. Once unfrozen, the parameter continues
+//! from there, as if the skipped steps had not happened.
 //!
 //! # State persistence
 //!

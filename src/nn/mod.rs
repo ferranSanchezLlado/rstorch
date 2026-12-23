@@ -13,7 +13,9 @@
 //! statistics). Both are moved by [`ModuleExt::to_device`]/[`ModuleExt::to_dtype`]
 //! and both land in [`ModuleExt::state_dict`], so a checkpoint reconstructs a
 //! model — only `Param`s count toward [`ModuleExt::num_params`] and receive
-//! gradients. Every leaf is named by the dotted path its walk emits (for
+//! gradients. [`ModuleExt::for_each_param`] and
+//! [`ModuleExt::for_each_param_mut`] hand every `Param` of a model to a closure
+//! together with its path. Every leaf is named by the dotted path its walk emits (for
 //! example, `fc1.weight` or `blocks.3.attention.q_proj.weight`); those names
 //! are the `state_dict` keys.
 //!
@@ -46,6 +48,77 @@
 //! Nothing is copied element-wise: values are `Arc`-backed and immutable, so
 //! the replica shares storage until either side's parameters are replaced (an
 //! optimizer step, another load), which always writes a *new* tensor.
+//!
+//! An exponential moving average (EMA) of the weights is that replica plus one
+//! walk after every optimizer step:
+//!
+//! ```
+//! use rstorch::prelude::*;
+//!
+//! fn update_ema(ema: &mut dyn Module, model: &dyn Module, decay: f64) -> Result<()> {
+//!     let live = model.state_dict()?;
+//!     ema.for_each_param_mut(&mut |path, average| {
+//!         let kept = average.value().mul_scalar(decay)?;
+//!         average.set(kept.add(&live[path].mul_scalar(1.0 - decay)?)?)
+//!     })
+//! }
+//!
+//! let (dev, mut rng) = (Device::Cpu, Rng::seed(0));
+//! let mut model = Linear::new(2, 1, &dev, &mut rng)?;
+//! let mut ema = Linear::new(2, 1, &dev, &mut rng)?;
+//! ema.load_state_dict(&model.state_dict()?)?;
+//!
+//! // Stands in for an optimizer step.
+//! model.for_each_param_mut(&mut |_, p| p.set(p.value().add_scalar(1.0)?))?;
+//! update_ema(&mut ema, &model, 0.75)?;
+//! // The bias went from 0 to 1, and its average a quarter of the way.
+//! assert_eq!(ema.bias().unwrap().value().to_vec::<f32>()?, [0.25]);
+//! # Ok::<(), rstorch::Error>(())
+//! ```
+//!
+//! Buffers such as `BatchNorm` statistics are averages already and are left
+//! alone here; copy them with [`ModuleExt::load_state_dict`] if `ema` needs
+//! them.
+//!
+//! # Freezing and fine-tuning
+//!
+//! [`ModuleExt::freeze`] stops training the parameters whose paths match. To
+//! train a new head on a pretrained backbone, freeze everything else:
+//!
+//! ```
+//! use rstorch::prelude::*;
+//!
+//! #[derive(Module)]
+//! struct Classifier {
+//!     backbone: Linear,
+//!     head: Linear,
+//! }
+//!
+//! let (dev, mut rng) = (Device::Cpu, Rng::seed(0));
+//! let mut model = Classifier {
+//!     backbone: Linear::new(4, 8, &dev, &mut rng)?, // load its weights here
+//!     head: Linear::new(8, 3, &dev, &mut rng)?,
+//! };
+//! model.freeze(&mut |path| !path.starts_with("head."));
+//! assert_eq!(model.num_trainable_params(), 8 * 3 + 3);
+//! let before = model.state_dict()?;
+//!
+//! let x = Tensor::randn([16, 4], DType::F32, &dev, &mut rng)?;
+//! let y = Tensor::from_vec((0..16).map(|i| i % 3).collect::<Vec<i64>>(), [16], &dev)?;
+//! let mut optimizer = AdamW::new(1e-2, 1e-2);
+//! for _ in 0..5 {
+//!     // EVAL also keeps dropout and BatchNorm statistics out of the backbone.
+//!     let features = model.backbone.forward(&x, Mode::EVAL)?.relu()?;
+//!     let loss = model.head.forward(&features, Mode::TRAIN)?.cross_entropy(&y)?;
+//!     optimizer.step(&mut model, loss.backward()?)?;
+//! }
+//!
+//! for (path, value) in model.state_dict()?.iter() {
+//!     let unchanged = value.to_vec::<f32>()? == before[path].to_vec::<f32>()?;
+//!     assert_eq!(unchanged, path.starts_with("backbone."), "{path}");
+//! }
+//! # Ok::<(), rstorch::Error>(())
+//! ```
 //!
 //! # Loading and conversion are all-or-nothing
 //!
