@@ -706,8 +706,8 @@ impl Tensor {
     /// # Errors
     /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty
     /// axis (see the module docs), [`Error::Unsupported`] on a dtype without
-    /// arithmetic or on a device whose backend has no kernel for it: CUDA has
-    /// none, and WGPU has one for float dtypes only.
+    /// arithmetic, on CUDA, which has no kernel for it, or for
+    /// [`I64`](crate::DType::I64) on WGPU.
     ///
     /// # Gradient
     /// `∂∏/∂xᵢ = ∏_{j≠i} xⱼ`, the leave-one-out product — finite everywhere,
@@ -883,15 +883,14 @@ impl Tensor {
     /// `p == 1` is [`abs`](Tensor::abs) + [`sum`](Tensor::sum) and `p == 2` is
     /// [`mul`](Tensor::mul) + `sum` + a square root — both available
     /// on every backend. Any other `p` goes through [`pow`](Tensor::pow),
-    /// which not every backend has a kernel for.
+    /// which CUDA has no kernel for.
     ///
     /// # Errors
     /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty
     /// axis or a `p` that is not finite and positive (there is no `p = ∞`
     /// spelling — use [`max`](Tensor::max) over [`abs`](Tensor::abs)),
     /// [`Error::Unsupported`] on a non-float dtype, or — for a `p` other than
-    /// `1` or `2`, which route through [`pow`](Tensor::pow) — on a device
-    /// that does not support it.
+    /// `1` or `2`, which route through [`pow`](Tensor::pow) — on CUDA.
     ///
     /// ```
     /// use rstorch::{Device, Tensor};
@@ -944,8 +943,8 @@ impl Tensor {
         }
         require_non_empty(op, self, ax)?;
         // `p == 1` and `p == 2` are almost every call, and neither needs
-        // `pow` — which some backends have no kernel for, and would make `norm`
-        // unusable there for the two exponents people actually ask for.
+        // `pow` — which CUDA has no kernel for, and would make `norm` unusable
+        // there for the two exponents people actually ask for.
         // `x * x` is also a shorter and no less accurate route to `|x|²` than
         // an `abs` plus a `powf` round trip.
         let reduce_axis = |t: &Tensor| {
