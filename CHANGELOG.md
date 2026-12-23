@@ -40,7 +40,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   shows epoch 0 forever to a `Transformed` inside it: forward `batch_for_epoch`
   as well.
 - `data::hub::Cifar10Dataset`, `data::CsvDataset` for numeric tables, and
-  `data::TextLineDataset`.
+  `data::TextLineDataset`. The last two `load` a file or take its contents with
+  `from_text`.
 - `Tensor::into_backward` runs backward while consuming the loss, so each saved
   activation is freed as soon as its op is differentiated instead of living
   through the optimizer step.
