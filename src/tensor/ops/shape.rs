@@ -80,8 +80,12 @@ fn concat_values(
     let total = layout.num_elements();
     if total == 0 {
         // No elements to move: allocate the (empty) buffer and be done. This
-        // also covers a zero-sized axis anywhere in `out_dims`.
-        return Ok(Tensor::from_parts(backend.full(0, dtype, 0.0)?, layout));
+        // also covers a zero-sized axis anywhere in `out_dims`. An empty part
+        // can still be the result of a failed bounds check.
+        let empty = Tensor::from_parts(backend.full(0, dtype, 0.0)?, layout);
+        return parts
+            .iter()
+            .try_fold(empty, |empty, part| empty.inheriting_checks(part));
     }
 
     // Dense CPU inputs can be assembled in one allocation. The generic

@@ -1,0 +1,837 @@
+use super::*;
+
+pub(crate) fn adapter_available() -> bool {
+    if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
+        eprintln!("skipping WGPU hardware test: RSTORCH_SKIP_WGPU_TESTS is set");
+        return false;
+    }
+    context(0).unwrap_or_else(|error| {
+        panic!(
+            "WGPU feature enabled but adapter initialization failed: {error}. Set \
+             RSTORCH_SKIP_WGPU_TESTS=1 only when this test environment intentionally has no WGPU adapter"
+        )
+    });
+    let info = adapters()[0].get_info();
+    eprintln!("WGPU adapter: {} ({:?})", info.name, info.backend);
+    true
+}
+
+#[test]
+fn transfer_and_compute_if_adapter_exists() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let x = crate::Tensor::from_vec(vec![1.0f32, -2.0, 3.0], [3], &device).unwrap();
+    assert_eq!(
+        x.relu().unwrap().to_vec::<f32>().unwrap(),
+        vec![1.0, 0.0, 3.0]
+    );
+    let indices = crate::Tensor::from_vec(vec![2i64, 0], [2], &device).unwrap();
+    assert_eq!(
+        x.index_select(0, &indices)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap(),
+        vec![3.0, 1.0]
+    );
+    assert_eq!(indices.to_vec::<i64>().unwrap(), vec![2, 0]);
+    assert_eq!(
+        indices
+            .index_select(
+                0,
+                &crate::Tensor::from_vec(vec![1i64, 0], [2], &device).unwrap(),
+            )
+            .unwrap()
+            .to_vec::<i64>()
+            .unwrap(),
+        vec![0, 2]
+    );
+    let wide = crate::Tensor::from_vec(
+        vec![i64::MIN, -1, i64::MAX, i64::from(u32::MAX) + 1],
+        [2, 2],
+        &device,
+    )?
+    .transpose(0, 1)?;
+    assert_eq!(
+        wide.index_select(0, &crate::Tensor::from_vec(vec![1i64, 0], [2], &device)?,)?
+            .to_vec::<i64>()?,
+        vec![-1, i64::from(u32::MAX) + 1, i64::MIN, i64::MAX]
+    );
+    let flags = crate::Tensor::from_vec(vec![true, false, true], [3], &device)?;
+    assert_eq!(
+        flags.index_select(0, &indices)?.to_vec::<bool>()?,
+        vec![true, true]
+    );
+
+    let narrowed = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &device)
+        .unwrap()
+        .narrow(0, 1, 1)
+        .unwrap();
+    assert_eq!(narrowed.to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
+    Ok(())
+}
+
+/// Runs `f` on both devices and requires bit-identical host results.
+fn assert_same_as_cpu(what: &str, f: impl Fn(&Device) -> Result<crate::Tensor>) {
+    let [cpu, gpu] = [Device::Cpu, Device::Wgpu(0)].map(|device| {
+        let result = f(&device).unwrap_or_else(|error| panic!("{what} on {device}: {error}"));
+        match result.dtype() {
+            DType::I64 => result.to_vec::<i64>().unwrap(),
+            DType::Bool => {
+                let values = result.to_vec::<bool>().unwrap();
+                values.into_iter().map(i64::from).collect()
+            }
+            _ => {
+                let values = result.to_vec::<f32>().unwrap();
+                values.into_iter().map(|v| i64::from(v.to_bits())).collect()
+            }
+        }
+    });
+    assert_eq!(cpu, gpu, "{what}");
+}
+
+/// Word carries, sign handling, and rounding only go wrong at particular
+/// magnitudes, so every bit width is visited with random low bits.
+#[test]
+fn i64_arithmetic_and_conversions_are_exact() {
+    if !adapter_available() {
+        return;
+    }
+    let mut rng = crate::Rng::seed(5);
+    let mut word = || (rng.uniform(0.0, 4_294_967_296.0) as u64) & 0xffff_ffff;
+    let mut wide = vec![0, 1, -1, i64::MIN, i64::MAX, i64::MIN + 1];
+    for shift in 0..64 {
+        let value = (((word() << 32) | word()) >> shift) as i64;
+        wide.extend([value, value.wrapping_neg()]);
+        // An exact tie at F32 precision and its two neighbours.
+        let tie = ((word() | 0x80_0000) & 0xff_ffff) << 1 | 1;
+        let tie = (tie << (shift % 39)) as i64;
+        wide.extend([tie - 1, tie, tie + 1, -tie]);
+    }
+    // Each value against an unrelated one, itself, and its neighbours in the
+    // high and in the low word alone.
+    let n = wide.len();
+    let mut partner = wide.clone();
+    partner.rotate_left(n / 3 + 1);
+    partner.extend(&wide);
+    partner.extend(wide.iter().map(|v| v ^ (1 << 32)));
+    partner.extend(wide.iter().map(|v| v ^ 1));
+    let wide = wide.repeat(4);
+    let on = |values: &[i64], device: &Device| {
+        crate::Tensor::from_vec(values.to_vec(), [values.len()], device)
+    };
+    for op in [
+        "add", "sub", "mul", "div", "maximum", "minimum", "eq", "ne", "lt", "le", "gt", "ge",
+    ] {
+        assert_same_as_cpu(op, |device| {
+            let (x, y) = (on(&wide, device)?, on(&partner, device)?);
+            match op {
+                "add" => x.add(&y),
+                "sub" => x.sub(&y),
+                "mul" => x.mul(&y),
+                "div" => x.div(&y),
+                "maximum" => x.maximum(&y),
+                "minimum" => x.minimum(&y),
+                "eq" => x.eq(&y),
+                "ne" => x.ne(&y),
+                "lt" => x.lt(&y),
+                "le" => x.le(&y),
+                "gt" => x.gt(&y),
+                _ => x.ge(&y),
+            }
+        });
+    }
+    assert_same_as_cpu("i64 to f32", |device| {
+        on(&wide, device)?.to_dtype(DType::F32)
+    });
+    assert_same_as_cpu("i64 to bool", |device| {
+        on(&wide, device)?.to_dtype(DType::Bool)
+    });
+    // Every exponent, with both signs and a full mantissa.
+    let floats: Vec<f32> = (0..512u32)
+        .flat_map(|high| [high << 23, (high << 23) | (word() as u32 & 0x7f_ffff)])
+        .map(f32::from_bits)
+        .collect();
+    for dtype in [DType::I64, DType::Bool] {
+        assert_same_as_cpu(&format!("f32 to {dtype}"), |device| {
+            crate::Tensor::from_vec(floats.clone(), [floats.len()], device)?.to_dtype(dtype)
+        });
+    }
+    assert_same_as_cpu("bool to i64", |device| {
+        crate::Tensor::from_vec(vec![true, false], [2], device)?.to_dtype(DType::I64)
+    });
+}
+
+/// The shader spells out the special cases WGSL leaves undefined, and `erf` is
+/// two fits whose seam and small arguments a few table rows would miss.
+#[test]
+fn pow_and_erf_match_the_cpu_over_their_domains() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let compare = |what: &str, inputs: &[f32], f: &dyn Fn(&Device) -> Result<crate::Tensor>| {
+        let want = f(&Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        let got = f(&Device::Wgpu(0)).unwrap().to_vec::<f32>().unwrap();
+        for ((x, want), got) in inputs.iter().zip(&want).zip(&got) {
+            // GPUs may flush results below the normal range.
+            let close = (want - got).abs() <= 2e-5 * want.abs() + f32::MIN_POSITIVE;
+            let same = want == got || (want.is_nan() && got.is_nan()) || close;
+            let sign = want.is_nan() || want.is_sign_negative() == got.is_sign_negative();
+            assert!(same && sign, "{what} at {x}: {got}, {want} on the CPU");
+        }
+    };
+    let bases = [
+        0.0f32,
+        1e-20,
+        0.3,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.7,
+        1e20,
+        f32::INFINITY,
+        f32::NAN,
+    ]
+    .map(|x| [x, -x])
+    .concat();
+    for exponent in [
+        0.0,
+        0.5,
+        1.0,
+        2.0,
+        3.0,
+        2.5,
+        13.0,
+        64.0,
+        65.0,
+        1e9,
+        16_777_216.0,
+        f32::INFINITY,
+        f32::NAN,
+    ] {
+        for exponent in [exponent, -exponent] {
+            compare(&format!("pow {exponent}"), &bases, &|device| {
+                crate::Tensor::from_vec(bases.clone(), [bases.len()], device)?
+                    .pow(f64::from(exponent))
+            });
+        }
+    }
+    // Results that are exact on the CPU, so `floor` or `eq` can depend on them.
+    let integers: Vec<f32> = (-12..=12).map(|v| v as f32).collect();
+    for exponent in 1..=6 {
+        assert_same_as_cpu(&format!("integer pow {exponent}"), |device| {
+            crate::Tensor::from_vec(integers.clone(), [integers.len()], device)?
+                .pow(f64::from(exponent))
+        });
+    }
+    let arguments: Vec<f32> = (-120..=20)
+        .flat_map(|power| {
+            [
+                10f32.powf(power as f32 / 4.0),
+                -(10f32.powf(power as f32 / 4.0)),
+            ]
+        })
+        .chain([0.0, 0.84, 0.8437, 0.8438, 0.85, f32::INFINITY, f32::NAN])
+        .collect();
+    compare("erf", &arguments, &|device| {
+        crate::Tensor::from_vec(arguments.clone(), [arguments.len()], device)?.erf()
+    });
+    Ok(())
+}
+
+#[test]
+fn f16_is_native_or_loudly_unsupported() {
+    if !adapter_available() {
+        return;
+    }
+    let device = Device::Wgpu(0);
+    let result = crate::Tensor::from_vec(
+        vec![half::f16::from_f32(1.5), half::f16::from_f32(-2.0)],
+        [2],
+        &device,
+    );
+    if supports_f16(device) {
+        let values = result
+            .unwrap()
+            .relu()
+            .unwrap()
+            .to_vec::<half::f16>()
+            .unwrap();
+        assert_eq!(values, vec![half::f16::from_f32(1.5), half::f16::ZERO]);
+    } else {
+        assert!(matches!(
+            result,
+            Err(Error::Unsupported {
+                dtype: DType::F16,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn conformance_if_adapter_exists() {
+    if !adapter_available() {
+        return;
+    }
+    let report = crate::backend::conformance::run_device(Device::Wgpu(0));
+    assert!(
+        report.skipped.is_empty(),
+        "unexpected unsupported rows: {:?}",
+        report.skipped
+    );
+    report.into_result(Device::Wgpu(0)).unwrap();
+}
+
+/// Two selected elements, the second through index `bad`.
+fn selected(bad: i64) -> crate::Tensor {
+    let device = Device::Wgpu(0);
+    let x = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &device).unwrap();
+    let ids = crate::Tensor::from_vec(vec![0, bad], [2], &device).unwrap();
+    x.index_select(0, &ids).unwrap()
+}
+
+fn bad_index(result: Result<Vec<f32>>) -> i64 {
+    match result {
+        Err(Error::IndexOutOfBounds { index, .. }) => index,
+        other => panic!("expected an out-of-bounds index, got {other:?}"),
+    }
+}
+
+fn pending(tensor: &crate::Tensor) -> usize {
+    match tensor.storage() {
+        Storage::Wgpu(storage) => storage.validations.len(),
+        other => panic!("expected WGPU storage, got {}", other.device()),
+    }
+}
+
+#[test]
+fn a_bounds_check_is_carried_once_however_often_its_result_is_used() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let mut x = selected(1);
+    for _ in 0..12 {
+        x = x.add(&x)?;
+    }
+    assert_eq!(pending(&x), 1);
+    assert_eq!(x.to_vec::<f32>()?, vec![4096.0, 8192.0]);
+    // The verdict is known now, so nothing downstream needs to carry it.
+    assert_eq!(pending(&x.add(&selected(2))?), 1);
+    Ok(())
+}
+
+#[test]
+fn every_part_of_a_concatenation_keeps_its_bounds_check() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let valid = crate::Tensor::zeros([2], DType::F32, &Device::Wgpu(0))?;
+    for parts in [
+        [&selected(7), &valid, &valid],
+        [&valid, &selected(7), &valid],
+        [&selected(0), &selected(7), &selected(1)],
+    ] {
+        assert_eq!(bad_index(crate::Tensor::cat(&parts, 0)?.to_vec()), 7);
+        assert_eq!(bad_index(crate::Tensor::stack(&parts, 0)?.to_vec()), 7);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_empty_result_keeps_the_bounds_checks_behind_it() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let ids = crate::Tensor::from_vec(vec![0i64, 9], [2], &device)?;
+    let gathered = crate::Tensor::zeros([3], DType::F32, &device)?.gather(0, &ids)?;
+    for source in [selected(9), gathered] {
+        let empty = source.narrow(0, 0, 0)?;
+        assert_eq!(bad_index(empty.to_vec()), 9);
+        assert_eq!(bad_index(empty.sum(0)?.to_vec()), 9);
+        let fine = empty.zeros_like()?;
+        for parts in [[&empty, &fine], [&fine, &empty]] {
+            assert_eq!(bad_index(crate::Tensor::cat(&parts, 0)?.to_vec()), 9);
+            assert_eq!(bad_index(crate::Tensor::stack(&parts, 0)?.to_vec()), 9);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_concatenation_stays_within_the_pending_check_limit() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let parts: Vec<_> = (0..2 * MAX_PENDING_VALIDATIONS + 8)
+        .map(|i| selected(if i == 300 { 7 } else { 1 }))
+        .collect();
+    let whole = crate::Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?;
+    assert!(pending(&whole) <= MAX_PENDING_VALIDATIONS);
+    assert_eq!(bad_index(whole.to_vec()), 7);
+    Ok(())
+}
+
+/// As on the CPU: the first operand's failure, and within one index tensor the
+/// first position's, whatever order the invocations ran in.
+#[test]
+fn the_reported_index_does_not_depend_on_dtype_or_scheduling() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let read = |x: crate::Tensor| bad_index(x.to_dtype(DType::F32).and_then(|x| x.to_vec()));
+    const LEN: usize = 5000;
+    let ids: Vec<i64> = (0..LEN as i64)
+        .map(|i| if i < 255 { i % 3 } else { 1000 + i })
+        .collect();
+    let ids = crate::Tensor::from_vec(ids, [LEN], &device)?;
+    for dtype in [DType::F32, DType::F16] {
+        if dtype == DType::F16 && !supports_f16(device) {
+            continue;
+        }
+        let x = crate::Tensor::zeros([3], dtype, &device)?;
+        for _ in 0..16 {
+            assert_eq!(read(x.index_select(0, &ids)?), 1255, "{dtype}");
+            assert_eq!(read(x.gather(0, &ids)?), 1255, "{dtype}");
+            let none = crate::Tensor::zeros([3, 0], dtype, &device)?;
+            assert_eq!(read(none.index_select(0, &ids)?.sum(1)?), 1255, "{dtype}");
+        }
+
+        let [cond, on_true, on_false] = [7, 8, 9].map(selected);
+        let cond = cond.to_dtype(DType::Bool)?;
+        let (on_true, on_false) = (on_true.to_dtype(dtype)?, on_false.to_dtype(dtype)?);
+        assert_eq!(read(cond.where_cond(&on_true, &on_false)?), 7, "{dtype}");
+        let cond = crate::Tensor::zeros([2], DType::Bool, &device)?;
+        assert_eq!(read(cond.where_cond(&on_true, &on_false)?), 8, "{dtype}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_operand_with_a_bad_index_is_the_one_reported() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let (first, second) = (selected(7), selected(8));
+    let sum = second.add(&first)?;
+    assert_eq!(bad_index(sum.to_vec()), 8);
+    // Reading a failure does not consume it, here or downstream.
+    assert_eq!(bad_index(sum.to_vec()), 8);
+    assert_eq!(bad_index(first.add(&sum)?.to_vec()), 7);
+    assert_eq!(
+        bad_index(crate::Tensor::cat(&[&sum, &first], 0)?.to_vec()),
+        8
+    );
+    Ok(())
+}
+
+#[test]
+fn a_bad_index_is_reported_under_the_operation_name_for_every_dtype() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let ids = crate::Tensor::from_vec(vec![5i64], [1], &device)?;
+    for dtype in [DType::F32, DType::I64, DType::F16] {
+        if dtype == DType::F16 && !supports_f16(device) {
+            continue;
+        }
+        let picked = crate::Tensor::zeros([3], dtype, &device)?.index_select(0, &ids)?;
+        let error = picked.to_device(&Device::Cpu).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::IndexOutOfBounds {
+                    op: "index_select",
+                    ..
+                }
+            ),
+            "{dtype}: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// A step taken on a bad index leaves the parameters unusable, not merely
+/// unread: every read says so, until good values replace them. An optimizer's
+/// moments were computed from the same gradient and need replacing too.
+#[test]
+fn a_failed_check_stays_with_the_state_it_updated() -> Result<()> {
+    use crate::nn::{Embedding, Forward as _, Mode, ModuleExt as _};
+    use crate::optim::{Adam, Sgd};
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let mut table = Embedding::new(3, 2, &device, &mut crate::Rng::seed(1))?;
+    let good = table.state_dict()?;
+    let gradient = |table: &mut Embedding, id: i64| {
+        let ids = crate::Tensor::from_vec(vec![0, id], [2], &device)?;
+        table.forward(&ids, Mode::TRAIN)?.sum_all()?.backward()
+    };
+    let read = |table: &Embedding| {
+        let state = table.state_dict().unwrap();
+        state.get("weight").unwrap().to_vec::<f32>()
+    };
+
+    let grads = gradient(&mut table, 7)?;
+    Sgd::new(0.1).step(&mut table, grads)?;
+    for _ in 0..2 {
+        let error = read(&table).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "index_select: index 7 out of bounds for axis 0 of size 3"
+        );
+    }
+    table.load_state_dict(&good)?;
+    assert!(read(&table).is_ok());
+
+    let mut adam = Adam::new(0.1);
+    let grads = gradient(&mut table, 7)?;
+    adam.step(&mut table, grads)?;
+    table.load_state_dict(&good)?;
+    let grads = gradient(&mut table, 1)?;
+    adam.step(&mut table, grads)?;
+    assert_eq!(bad_index(read(&table)), 7);
+
+    table.load_state_dict(&good)?;
+    let grads = gradient(&mut table, 1)?;
+    Adam::new(0.1).step(&mut table, grads)?;
+    assert!(read(&table).is_ok());
+    Ok(())
+}
+
+/// A loop that never reads its result back must not accumulate checks.
+#[test]
+fn unread_bounds_checks_stay_bounded() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let mut x = selected(1);
+    let ids = crate::Tensor::from_vec(vec![1i64, 0], [2], &Device::Wgpu(0))?;
+    for _ in 0..2 * MAX_PENDING_VALIDATIONS + 1 {
+        x = x.index_select(0, &ids)?;
+        assert!(pending(&x) <= MAX_PENDING_VALIDATIONS);
+    }
+    assert_eq!(x.to_vec::<f32>()?, vec![2.0, 1.0]);
+    Ok(())
+}
+
+/// One dispatch dimension holds 65535 workgroups, which a batched attention
+/// softmax (a workgroup per row) and any elementwise op above 16.7 million
+/// elements exceed.
+#[test]
+fn grids_larger_than_one_dispatch_dimension_are_covered() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    const ROWS: usize = 65_535 + 300;
+    let values: Vec<f32> = (0..ROWS * 2).map(|i| (i % 7) as f32).collect();
+    for op in ["softmax", "sum", "max", "layer_norm"] {
+        let [cpu, gpu] = [Device::Cpu, Device::Wgpu(0)].map(|device| {
+            let x = crate::Tensor::from_vec(values.clone(), [ROWS, 2], &device).unwrap();
+            match op {
+                "softmax" => x.softmax(1),
+                "sum" => x.sum(1),
+                "max" => x.max(1),
+                _ => {
+                    use crate::nn::Forward as _;
+                    let mut norm = crate::nn::LayerNorm::new([2], &device).unwrap();
+                    norm.forward(&x, crate::nn::Mode::EVAL)
+                }
+            }
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+        });
+        let same = cpu.iter().zip(&gpu).all(|(a, b)| (a - b).abs() < 1e-5);
+        assert!(same && cpu.len() == gpu.len(), "{op} differs from the CPU");
+    }
+
+    const LEN: usize = 65_535 * 256 + 300;
+    let x = crate::Tensor::full([LEN], 1.0, DType::F32, &Device::Wgpu(0))?.add_scalar(1.0)?;
+    let tail = x.narrow(0, LEN - 301, 301)?;
+    assert_eq!(tail.to_vec::<f32>()?, vec![2.0; 301]);
+    Ok(())
+}
+
+/// Every dispatch reads its own parameters, although a batch's worth of them
+/// shares one buffer that the host rewrites for each submission.
+#[test]
+fn parameters_survive_batch_boundaries() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let start = crate::Tensor::zeros([3], DType::F32, &Device::Wgpu(0))?;
+    let mut kept = vec![start];
+    for step in 0..3 * BATCH_DISPATCHES + 5 {
+        kept.push(kept[step].add_scalar(step as f64)?);
+    }
+    // Newest first, so that the first read is the one that flushes.
+    for (step, value) in kept.iter().enumerate().rev() {
+        let want = (step * step.saturating_sub(1) / 2) as f32;
+        assert_eq!(value.to_vec::<f32>()?, vec![want; 3], "after {step} steps");
+    }
+    Ok(())
+}
+
+/// Uploads are host writes and land ahead of the open batch, so they must never
+/// reach a buffer that a recorded dispatch still reads, including one whose
+/// tensor is gone and whose buffer went back to the pool.
+#[test]
+fn host_writes_do_not_overtake_recorded_dispatches() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let upload = |value: f32| crate::Tensor::from_vec(vec![value; 8], [8], &device);
+    let mut sum = upload(0.0)?;
+    let mut doubled = Vec::new();
+    let mut want = 0.0;
+    for step in 0..2 * BATCH_DISPATCHES {
+        let value = step as f32;
+        let input = upload(value)?;
+        let temporary = input.add_scalar(1.0)?;
+        doubled.push(temporary.mul_scalar(2.0)?);
+        sum = sum.add(&temporary)?;
+        want += value + 1.0;
+        drop((input, temporary));
+        // Same size class as the buffers just released.
+        let _reused = upload(-1.0)?.add_scalar(-1.0)?;
+        if step % 50 == 49 {
+            assert_eq!(sum.to_vec::<f32>()?, vec![want; 8], "read at step {step}");
+        }
+    }
+    assert_eq!(sum.to_vec::<f32>()?, vec![want; 8]);
+    for (step, value) in doubled.iter().enumerate() {
+        assert_eq!(value.to_vec::<f32>()?, vec![2.0 * (step as f32 + 1.0); 8]);
+    }
+    Ok(())
+}
+
+/// Threads share one open batch; each must still see only its own results.
+#[test]
+fn threads_share_a_batch_without_mixing_results() {
+    if !adapter_available() {
+        return;
+    }
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            scope.spawn(move || {
+                let mut x =
+                    crate::Tensor::full([5], thread as f64, DType::F32, &Device::Wgpu(0)).unwrap();
+                for step in 1..=200 {
+                    x = x.add_scalar(1.0).unwrap();
+                    if step % 37 == 0 {
+                        let want = vec![(thread + step) as f32; 5];
+                        assert_eq!(x.to_vec::<f32>().unwrap(), want);
+                    }
+                }
+                assert_eq!(x.to_vec::<f32>().unwrap(), vec![(thread + 200) as f32; 5]);
+            });
+        }
+    });
+}
+
+/// A device of its own, so that a test can narrow its limits or break it
+/// without disturbing the others.
+fn private_context(adjust: impl FnOnce(&mut Context)) -> Arc<Context> {
+    let mut context = create_context(0).unwrap();
+    adjust(Arc::get_mut(&mut context).unwrap());
+    context
+}
+
+#[test]
+fn a_tensor_larger_than_a_binding_is_an_error() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let context = private_context(|context| context.max_tensor_bytes = 1000);
+    // Rounding the allocation up must not carry it past the limit.
+    assert_eq!(context.allocate("add", 250, DType::F32)?.size(), 1000);
+    for (len, dtype) in [
+        (251, DType::F32),
+        (126, DType::I64),
+        (usize::MAX, DType::I64),
+    ] {
+        let result = context.allocate("add", len, dtype);
+        assert!(matches!(result, Err(Error::InvalidArg { op: "add", .. })));
+    }
+
+    // The real device is opened with all the adapter has, not the minimum.
+    let offered = u64::from(adapters()[0].limits().max_storage_buffer_binding_size);
+    let granted = private_context(|_| {}).max_tensor_bytes;
+    assert!(granted / 4 == offered.min(adapters()[0].limits().max_buffer_size) / 4);
+    Ok(())
+}
+
+#[test]
+fn heavy_dispatches_are_submitted_alone() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    const N: usize = 16;
+    // One N x N x N matmul is over this budget; an N x N fill is far below it.
+    let context = private_context(|context| context.batch_work = (N * N * N) as u64 - 1);
+    let state = || {
+        let open = context.batch.lock().unwrap();
+        let recorded = open.as_ref().map_or(0, |b| b.params.len() / PARAM_WORDS);
+        let submitted = context
+            .submissions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (submitted, recorded)
+    };
+    let fill = |value: f32| {
+        let mut params = [0; PARAM_WORDS];
+        params[0] = (N * N) as u32;
+        params[2] = 1;
+        params[3] = value.to_bits();
+        let output = context.allocate("full", N * N, DType::F32)?;
+        context.dispatch(
+            "full",
+            &[],
+            output,
+            N * N,
+            N * N,
+            DType::F32,
+            &params,
+            false,
+            None,
+        )
+    };
+    let (a, b) = (fill(2.0)?, fill(0.5)?);
+    assert_eq!(state(), (0, 2));
+
+    let mut params = [0; PARAM_WORDS];
+    params[0] = (N * N) as u32;
+    params[2..5].fill(N as u32);
+    let layout = Layout::contiguous([N, N])?;
+    descriptor(&mut params, 8, &layout, "matmul")?;
+    descriptor(&mut params, 26, &layout, "matmul")?;
+    let output = context.allocate("matmul", N * N, DType::F32)?;
+    let product = context.dispatch(
+        "matmul",
+        &[&a, &b],
+        output,
+        N * N,
+        N * N,
+        DType::F32,
+        &params,
+        false,
+        None,
+    )?;
+    // The fills went out first, then the matmul without waiting for company.
+    assert_eq!(state(), (2, 0));
+    fill(1.0)?;
+    assert_eq!(state(), (2, 1));
+
+    let bytes = context.read(&[], &product.buffer, 4)?;
+    assert_eq!(f32::from_ne_bytes(bytes.try_into().unwrap()), N as f32);
+    Ok(())
+}
+
+/// The loops whose length is not visible in the output size.
+#[test]
+fn work_estimates_count_the_inner_loop() {
+    let mut params = [1; PARAM_WORDS];
+    params[0] = 10;
+    params[4] = 1000;
+    for entry in [
+        "matmul",
+        "f16_matmul",
+        "index_add",
+        "f16_scatter_add",
+        "reduce",
+    ] {
+        assert_eq!(estimated_work(entry, &params), 10_000, "{entry}");
+    }
+    assert_eq!(estimated_work("binary", &params), 10);
+
+    // batch 2, 3 -> 5 channels, 7 x 7 kernel, 11 x 13 output.
+    params[3..8].copy_from_slice(&[2, 3, 17, 19, 5]);
+    params[14..18].copy_from_slice(&[7, 7, 11, 13]);
+    for (op, inner) in [
+        (0, 3 * 49),
+        (1, 49),
+        (3, 5 * 49 * 143),
+        (4, 2 * 143),
+        (5, 49 * 143),
+    ] {
+        params[2] = op;
+        assert_eq!(estimated_work("conv", &params), 10 * inner, "conv op {op}");
+    }
+    params = [u32::MAX; PARAM_WORDS];
+    assert_eq!(
+        estimated_work("matmul", &params),
+        u64::from(u32::MAX).pow(2)
+    );
+}
+
+#[test]
+fn staging_buffers_are_shared_and_bounded() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let context = private_context(|_| {});
+    let idle = || -> Vec<u64> {
+        let pool = context.readbacks.lock().unwrap();
+        pool.iter().map(::wgpu::Buffer::size).collect()
+    };
+    // Outputs just over a mebibyte, as if with a growing number of verdicts.
+    for extra in 1..=16 {
+        let staging = context.take_staging((1 << 20) + extra * 256);
+        context.return_staging(staging);
+    }
+    assert_eq!(idle(), [2 << 20]);
+    for mebibytes in [8, 16, 32, 65] {
+        let staging = context.take_staging(mebibytes << 20);
+        context.return_staging(staging);
+        assert!(idle().iter().sum::<u64>() <= STAGING_POOL_BYTES);
+    }
+    Ok(())
+}
+
+#[test]
+fn reading_an_empty_tensor_flushes_the_batch() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let context = private_context(|_| {});
+    let mut params = [0; PARAM_WORDS];
+    params[0] = 4;
+    params[2] = 1;
+    let output = context.allocate("full", 4, DType::F32)?;
+    let filled = context.dispatch("full", &[], output, 4, 4, DType::F32, &params, false, None)?;
+    assert!(context.batch.lock().unwrap().is_some());
+    assert!(context.read(&[], &filled.buffer, 0)?.is_empty());
+    assert!(context.batch.lock().unwrap().is_none());
+    Ok(())
+}
+
+#[test]
+fn a_lost_batch_is_reported_as_an_error() {
+    if !adapter_available() {
+        return;
+    }
+    let context = private_context(|_| {});
+    let output = context.allocate("full", 4, DType::F32).unwrap();
+    std::thread::scope(|scope| {
+        let recording = scope.spawn(|| {
+            let _open = context.batch.lock().unwrap();
+            panic!("standing in for a driver error");
+        });
+        recording.join().unwrap_err();
+    });
+    let read = context.read(&[], &output, 16);
+    assert!(matches!(
+        read,
+        Err(Error::Backend {
+            op: "transfer_out",
+            ..
+        })
+    ));
+}

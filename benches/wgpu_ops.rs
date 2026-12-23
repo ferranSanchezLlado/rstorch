@@ -63,6 +63,22 @@ fn bench_device(c: &mut Criterion, device: Device) {
         bench.iter(|| finish(norm.forward(black_box(&a), Mode::EVAL).unwrap()));
     });
 
+    // Submission cost rather than kernel cost: tiny tensors, so what is timed is
+    // encoding, batching, and the host round trip.
+    let small = tensor(&[16], &device);
+    group.bench_function("add_and_read/16", |bench| {
+        bench.iter(|| finish(black_box(&small).add(black_box(&small)).unwrap()));
+    });
+    group.bench_function("chain_600/16", |bench| {
+        bench.iter(|| {
+            let mut x = small.clone();
+            for _ in 0..600 {
+                x = x.add_scalar(black_box(0.5)).unwrap();
+            }
+            finish(x);
+        });
+    });
+
     let lhs = tensor(&[512, 512], &device);
     let rhs = tensor(&[512, 512], &device);
     group.bench_function("matmul/512x512", |bench| {

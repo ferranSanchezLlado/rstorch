@@ -1,7 +1,7 @@
 //! Portable native WebGPU backend.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 
 use ::wgpu::util::DeviceExt;
 
@@ -16,12 +16,29 @@ use crate::layout::Layout;
 use crate::storage::{CpuStorage, Storage};
 
 const SOURCE: &str = include_str!("kernels.wgsl");
+/// Appended to `SOURCE` and `F16_SOURCE`.
+const MATH_SOURCE: &str = include_str!("math.wgsl");
 const F16_SOURCE: &str = include_str!("f16_kernels.wgsl");
 const F16_MIXED_SOURCE: &str = include_str!("f16_mixed.wgsl");
 const F16_OUTPUT_SOURCE: &str = include_str!("f16_output.wgsl");
 const F16_INPUT_SOURCE: &str = include_str!("f16_input.wgsl");
 const MAX_RANK: usize = 8;
 const WORKGROUP: u32 = 256;
+const STATUS_BYTES: usize = 16;
+/// Most memory kept in idle staging buffers.
+const STAGING_POOL_BYTES: u64 = 64 << 20;
+const PARAM_WORDS: usize = 64;
+/// Dispatches recorded before a batch is submitted without being waited for.
+const BATCH_DISPATCHES: usize = 64;
+/// Estimated inner-loop iterations one submission may hold. Drivers kill a
+/// command buffer that runs for too long (two seconds on Windows). This much
+/// takes about a tenth of a second on an Apple M4 Pro, which leaves room for a
+/// far slower adapter; a single dispatch above it still runs, but alone.
+const BATCH_WORK: u64 = 1 << 31;
+/// Unread bounds verdicts a storage may depend on before they are read early.
+const MAX_PENDING_VALIDATIONS: usize = 256;
+/// Most workgroups one dispatch dimension may hold.
+const MAX_GROUPS: u32 = 65_535;
 
 pub(crate) struct WgpuBackend {
     ordinal: usize,
@@ -33,15 +50,67 @@ pub(crate) struct WgpuStorage {
     dtype: DType,
     len: usize,
     context: Arc<Context>,
-    validations: Arc<Vec<Validation>>,
+    validations: Validations,
 }
 
-#[derive(Clone)]
+/// The bounds check of one indexing dispatch, shared by every storage computed
+/// from its result.
 struct Validation {
-    buffer: Arc<::wgpu::Buffer>,
+    buffer: ::wgpu::Buffer,
     op: &'static str,
     axis: usize,
     bound: usize,
+    /// The offending index, or `None` if there was none; unset until the
+    /// status buffer has been read back.
+    verdict: OnceLock<Option<i64>>,
+}
+
+type Validations = Arc<Vec<Arc<Validation>>>;
+
+impl Validation {
+    fn check(&self) -> Result<()> {
+        match self.verdict.get() {
+            Some(&Some(index)) => Err(Error::IndexOutOfBounds {
+                op: self.op,
+                index,
+                axis: self.axis,
+                size: self.bound,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The checks a result of `sources` depends on, each once, in first-seen
+/// order: the host boundary reports the first one that failed. Checks known to
+/// have passed are dropped, as are those after a known failure, which could
+/// never be the one reported.
+fn merge_validations(sources: &[&Validations]) -> Validations {
+    let mut sources = sources.iter().filter(|source| !source.is_empty());
+    let Some(&first) = sources.next() else {
+        return Validations::default();
+    };
+    let passed = |validation: &Validation| validation.verdict.get() == Some(&None);
+    if sources.clone().all(|source| Arc::ptr_eq(source, first))
+        && !first.iter().any(|validation| passed(validation))
+    {
+        return Arc::clone(first);
+    }
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for validation in std::iter::once(&first)
+        .chain(sources)
+        .flat_map(|v| v.iter())
+    {
+        if passed(validation) || !seen.insert(Arc::as_ptr(validation)) {
+            continue;
+        }
+        merged.push(Arc::clone(validation));
+        if validation.check().is_err() {
+            break;
+        }
+    }
+    Arc::new(merged)
 }
 
 struct Context {
@@ -55,9 +124,30 @@ struct Context {
     pipeline_layout: ::wgpu::PipelineLayout,
     pipelines: Mutex<HashMap<&'static str, ::wgpu::ComputePipeline>>,
     buffers: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
-    readbacks: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
+    readbacks: Mutex<Vec<::wgpu::Buffer>>,
+    batch: Mutex<Option<Batch>>,
+    batch_work: u64,
+    #[cfg(test)]
+    submissions: std::sync::atomic::AtomicUsize,
+    params: ::wgpu::Buffer,
+    /// Every kernel binds whole buffers, so one binding bounds a tensor.
+    max_tensor_bytes: u64,
     dummy: Arc<::wgpu::Buffer>,
     status: Arc<::wgpu::Buffer>,
+}
+
+/// Dispatches recorded but not yet submitted, in one open compute pass.
+///
+/// Reusing a pooled buffer while earlier dispatches on it are still recorded or
+/// running is sound because the queue executes them in order. A *host* write is
+/// not part of that order: it lands before the open batch. So the host only
+/// ever writes fresh buffers and `Context::params`, whose slots are written by
+/// the submission that reads them.
+struct Batch {
+    pass: ::wgpu::ComputePass<'static>,
+    encoder: ::wgpu::CommandEncoder,
+    params: Vec<u32>,
+    work: u64,
 }
 
 struct F16Shaders {
@@ -115,6 +205,17 @@ fn required_limits() -> ::wgpu::Limits {
     let mut limits = ::wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffers_per_shader_stage = 6;
     limits
+}
+
+/// The portable minimum, except for the sizes a tensor may reach: those are
+/// whatever the adapter offers.
+fn device_limits(adapter: &::wgpu::Limits) -> ::wgpu::Limits {
+    ::wgpu::Limits {
+        max_buffer_size: adapter.max_buffer_size,
+        // A storage binding is a whole number of words.
+        max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size / 4 * 4,
+        ..required_limits()
+    }
 }
 
 pub(crate) fn supports_f16(device: Device) -> bool {
@@ -178,7 +279,10 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
     let adapter = adapters()
         .get(ordinal)
         .ok_or_else(|| format!("adapter ordinal {ordinal} is unavailable"))?;
-    let limits = required_limits();
+    let limits = device_limits(&adapter.limits());
+    let max_tensor_bytes = limits
+        .max_buffer_size
+        .min(u64::from(limits.max_storage_buffer_binding_size));
     let shader_f16 = adapter.features().contains(::wgpu::Features::SHADER_F16);
     let adapter_info = adapter.get_info();
     let serial_row_kernels = std::env::var_os("RSTORCH_WGPU_SERIAL_ROWS").is_some()
@@ -197,12 +301,13 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         trace: ::wgpu::Trace::Off,
     }))
     .map_err(|error| error.to_string())?;
-    let shader = device.create_shader_module(::wgpu::ShaderModuleDescriptor {
-        label: Some("rstorch kernels"),
-        source: ::wgpu::ShaderSource::Wgsl(SOURCE.into()),
-    });
+    let shader = shader_module(&device, "rstorch kernels", &[SOURCE, MATH_SOURCE].concat());
     let f16_shaders = shader_f16.then(|| F16Shaders {
-        pure: shader_module(&device, "rstorch f16 kernels", F16_SOURCE),
+        pure: shader_module(
+            &device,
+            "rstorch f16 kernels",
+            &[F16_SOURCE, MATH_SOURCE].concat(),
+        ),
         mixed: shader_module(&device, "rstorch f16 mixed kernels", F16_MIXED_SOURCE),
         output: shader_module(&device, "rstorch f16 output kernels", F16_OUTPUT_SOURCE),
         input: shader_module(&device, "rstorch f16 input kernels", F16_INPUT_SOURCE),
@@ -214,7 +319,14 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             binding_layout(1, true),
             binding_layout(2, true),
             binding_layout(3, false),
-            binding_layout(4, true),
+            ::wgpu::BindGroupLayoutEntry {
+                ty: ::wgpu::BindingType::Buffer {
+                    ty: ::wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                ..binding_layout(4, true)
+            },
             binding_layout(5, false),
         ],
     });
@@ -239,6 +351,12 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             usage: ::wgpu::BufferUsages::STORAGE | ::wgpu::BufferUsages::COPY_DST,
         }),
     );
+    let params = device.create_buffer(&::wgpu::BufferDescriptor {
+        label: Some("rstorch params"),
+        size: (BATCH_DISPATCHES * PARAM_WORDS * 4) as u64,
+        usage: ::wgpu::BufferUsages::STORAGE | ::wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     Ok(Arc::new(Context {
         ordinal,
         device,
@@ -250,7 +368,13 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         pipeline_layout,
         pipelines: Mutex::new(HashMap::new()),
         buffers: Mutex::new(HashMap::new()),
-        readbacks: Mutex::new(HashMap::new()),
+        readbacks: Mutex::new(Vec::new()),
+        batch: Mutex::new(None),
+        batch_work: BATCH_WORK,
+        #[cfg(test)]
+        submissions: std::sync::atomic::AtomicUsize::new(0),
+        params,
+        max_tensor_bytes,
         dummy,
         status,
     }))
@@ -259,7 +383,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
 fn shader_module(
     device: &::wgpu::Device,
     label: &'static str,
-    source: &'static str,
+    source: &str,
 ) -> ::wgpu::ShaderModule {
     device.create_shader_module(::wgpu::ShaderModuleDescriptor {
         label: Some(label),
@@ -321,6 +445,22 @@ fn bytes_of_f16(values: &[half::f16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 2) }
 }
 
+/// `value` narrowed to `dtype`, as the storage words a kernel writes.
+fn scalar_words(dtype: DType, value: f64) -> [u32; 2] {
+    let bits = match dtype {
+        DType::I64 => (value as i64) as u64,
+        DType::Bool => u64::from(value != 0.0),
+        _ => u64::from((value as f32).to_bits()),
+    };
+    [bits as u32, (bits >> 32) as u32]
+}
+
+/// `groups` workgroups as a two-dimensional grid; the kernels skip the unused
+/// tail of the last row.
+fn grid(groups: u32) -> [u32; 2] {
+    [groups.min(MAX_GROUPS), groups.div_ceil(MAX_GROUPS)]
+}
+
 fn u32_checked(value: usize, op: &'static str) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::InvalidArg {
         op,
@@ -329,7 +469,7 @@ fn u32_checked(value: usize, op: &'static str) -> Result<u32> {
 }
 
 fn descriptor(
-    params: &mut [u32; 64],
+    params: &mut [u32; PARAM_WORDS],
     base: usize,
     layout: &Layout,
     op: &'static str,
@@ -350,7 +490,7 @@ fn descriptor(
 }
 
 fn virtual_descriptor(
-    params: &mut [u32; 64],
+    params: &mut [u32; PARAM_WORDS],
     base: usize,
     layout: &Layout,
     dims: &[usize],
@@ -381,9 +521,15 @@ fn storage<'a>(view: View<'a>, op: &'static str, ordinal: usize) -> Result<&'a W
     }
 }
 
+/// Locks a cache even if a panic poisoned it: entries are added only once
+/// complete, so what it holds is always usable.
+fn lock_cache<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Context {
     fn pipeline(&self, entry: &'static str) -> ::wgpu::ComputePipeline {
-        let mut pipelines = self.pipelines.lock().expect("wgpu pipeline cache poisoned");
+        let mut pipelines = lock_cache(&self.pipelines);
         pipelines
             .entry(entry)
             .or_insert_with(|| {
@@ -394,8 +540,7 @@ impl Context {
                         .expect("F16 pipeline requested without SHADER_F16");
                     if matches!(
                         entry,
-                        "f16_validate_indices"
-                            | "f16_where"
+                        "f16_where"
                             | "f16_masked_fill"
                             | "f16_index_select"
                             | "f16_gather"
@@ -426,23 +571,40 @@ impl Context {
             .clone()
     }
 
-    fn allocate(&self, bytes: usize, label: &'static str) -> Arc<::wgpu::Buffer> {
-        let requested = bytes.max(4) as u64;
+    /// The storage size of `len` elements, if one binding can hold it.
+    fn tensor_bytes(&self, op: &'static str, len: usize, dtype: DType) -> Result<usize> {
+        let width = element_bytes(dtype)
+            .ok_or_else(|| Error::unsupported(op, Device::Wgpu(self.ordinal), dtype))?;
+        len.checked_mul(width)
+            .filter(|&bytes| bytes as u64 <= self.max_tensor_bytes)
+            .ok_or_else(|| Error::InvalidArg {
+                op,
+                msg: format!(
+                    "{len} {dtype} elements exceed the {} bytes one tensor may occupy on this \
+                     wgpu adapter",
+                    self.max_tensor_bytes
+                ),
+            })
+    }
+
+    /// A buffer for `len` elements of `dtype`, reused if one is idle.
+    fn allocate(&self, op: &'static str, len: usize, dtype: DType) -> Result<Arc<::wgpu::Buffer>> {
+        let requested = self.tensor_bytes(op, len, dtype)?.max(4) as u64;
         let alignment = if requested <= 1 << 20 { 256 } else { 4096 };
         let size = requested
-            .checked_add(alignment - 1)
-            .map_or(requested, |rounded| rounded / alignment * alignment);
+            .next_multiple_of(alignment)
+            .min(self.max_tensor_bytes);
         // Held across the allocation below on purpose: releasing it early
         // would let two callers race past the reuse check and each allocate
         // a fresh buffer instead of one reusing the other's.
         #[allow(clippy::significant_drop_tightening)]
-        let mut buffers = self.buffers.lock().expect("wgpu buffer pool poisoned");
+        let mut buffers = lock_cache(&self.buffers);
         let entries = buffers.entry(size).or_default();
         if let Some(buffer) = entries.iter().find(|buffer| Arc::strong_count(buffer) == 1) {
-            return Arc::clone(buffer);
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.device.create_buffer(&::wgpu::BufferDescriptor {
-            label: Some(label),
+            label: Some(op),
             size,
             usage: ::wgpu::BufferUsages::STORAGE
                 | ::wgpu::BufferUsages::COPY_SRC
@@ -450,7 +612,7 @@ impl Context {
             mapped_at_creation: false,
         }));
         entries.push(Arc::clone(&buffer));
-        buffer
+        Ok(buffer)
     }
 
     // Keep this submission boundary flat: each argument maps directly to one
@@ -465,29 +627,18 @@ impl Context {
         output_len: usize,
         dispatch_len: usize,
         output_dtype: DType,
-        params: &[u32; 64],
+        params: &[u32; PARAM_WORDS],
         validate_indices: bool,
-        workgroups: Option<[u32; 3]>,
+        workgroups: Option<u32>,
     ) -> Result<WgpuStorage> {
-        let pipeline = self.pipeline(entry);
-        let params_buffer = self
-            .device
-            .create_buffer_init(&::wgpu::util::BufferInitDescriptor {
-                label: Some("rstorch params"),
-                contents: bytes_of_words(params),
-                usage: ::wgpu::BufferUsages::STORAGE,
-            });
         let validation = validate_indices.then(|| {
-            Arc::new(
-                self.device
-                    .create_buffer_init(&::wgpu::util::BufferInitDescriptor {
-                        label: Some("rstorch index status"),
-                        contents: &[0; 16],
-                        usage: ::wgpu::BufferUsages::STORAGE
-                            | ::wgpu::BufferUsages::COPY_SRC
-                            | ::wgpu::BufferUsages::COPY_DST,
-                    }),
-            )
+            // WebGPU zero-initializes buffers, and zero means "no bad index".
+            self.device.create_buffer(&::wgpu::BufferDescriptor {
+                label: Some("rstorch index status"),
+                size: STATUS_BYTES as u64,
+                usage: ::wgpu::BufferUsages::STORAGE | ::wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
         });
         let buffers = [
             inputs
@@ -522,12 +673,16 @@ impl Context {
                 },
                 ::wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: params_buffer.as_entire_binding(),
+                    resource: ::wgpu::BindingResource::Buffer(::wgpu::BufferBinding {
+                        buffer: &self.params,
+                        offset: 0,
+                        size: ::wgpu::BufferSize::new((PARAM_WORDS * 4) as u64),
+                    }),
                 },
                 ::wgpu::BindGroupEntry {
                     binding: 5,
                     resource: validation
-                        .as_deref()
+                        .as_ref()
                         .unwrap_or(&self.status)
                         .as_entire_binding(),
                 },
@@ -535,102 +690,175 @@ impl Context {
         });
         // Index kernels reserve p[1] for their logical index count. If the
         // output is empty, run only this validation pass so no index is skipped.
-        let validate_empty = validate_indices && dispatch_len == 0 && params[1] != 0;
-        if validate_empty || dispatch_len != 0 {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&::wgpu::CommandEncoderDescriptor::default());
-            if validate_empty {
-                let mut pass = encoder.begin_compute_pass(&::wgpu::ComputePassDescriptor {
-                    label: Some("validate_indices"),
-                    timestamp_writes: None,
-                });
-                let validation_entry = if entry.starts_with("f16_") {
-                    "f16_validate_indices"
-                } else {
-                    "validate_indices"
-                };
-                pass.set_pipeline(&self.pipeline(validation_entry));
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(params[1].div_ceil(WORKGROUP), 1, 1);
-            }
-            if dispatch_len != 0 {
-                let groups = workgroups.unwrap_or([
-                    u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
-                    1,
-                    1,
-                ]);
-                let mut pass = encoder.begin_compute_pass(&::wgpu::ComputePassDescriptor {
-                    label: Some(entry),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
-            }
-            self.queue.submit([encoder.finish()]);
+        let indexed = validate_indices && params[1] != 0;
+        if indexed && dispatch_len == 0 {
+            let groups = params[1].div_ceil(WORKGROUP);
+            self.record("validate_indices", &bind_group, params, groups)?;
+        } else if dispatch_len != 0 {
+            let groups = match workgroups {
+                Some(groups) => groups,
+                None => u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
+            };
+            self.record(entry, &bind_group, params, groups)?;
         }
-        let mut validations = Vec::new();
-        for input in inputs {
-            validations.extend(input.validations.iter().cloned());
+        if indexed {
+            self.record("first_bad_index", &bind_group, params, 1)?;
         }
-        if let Some(value) = validation {
-            validations.push(Validation {
-                buffer: value,
-                op: entry,
+        let mut sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
+        let own = validation.map(|buffer| {
+            // The kernel's name without its dtype is the operation's.
+            let op = entry
+                .strip_prefix("f16_")
+                .or_else(|| entry.strip_prefix("i64_"))
+                .unwrap_or(entry);
+            Validations::new(vec![Arc::new(Validation {
+                buffer,
+                op,
                 axis: params[2] as usize,
                 bound: params[3] as usize,
-            });
-        }
+                verdict: OnceLock::new(),
+            })])
+        });
+        sources.extend(&own);
+        let validations = self.depend_on(&sources)?;
         Ok(WgpuStorage {
             buffer: output,
             dtype: output_dtype,
             len: output_len,
             context: Arc::clone(self),
-            validations: Arc::new(validations),
+            validations,
         })
     }
 
-    fn read(&self, source: &::wgpu::Buffer, bytes: usize) -> Result<Vec<u8>> {
-        let requested = bytes.max(4).next_multiple_of(4) as u64;
-        let size = requested
-            .checked_add(255)
-            .map_or(requested, |rounded| rounded / 256 * 256);
-        let staging = {
-            // Held across the allocation below on purpose: releasing it early
-            // would let two callers race past the reuse check and each
-            // allocate a fresh buffer instead of one reusing the other's.
-            #[allow(clippy::significant_drop_tightening)]
-            let mut readbacks = self.readbacks.lock().expect("wgpu readback pool poisoned");
-            let entries = readbacks.entry(size).or_default();
-            if let Some(buffer) = entries.iter().find(|buffer| Arc::strong_count(buffer) == 1) {
-                Arc::clone(buffer)
-            } else {
-                let buffer = Arc::new(self.device.create_buffer(&::wgpu::BufferDescriptor {
-                    label: Some("rstorch readback"),
-                    size,
-                    usage: ::wgpu::BufferUsages::MAP_READ | ::wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                entries.push(Arc::clone(&buffer));
-                buffer
+    /// [`merge_validations`], reading verdicts early if too many are pending.
+    fn depend_on(&self, sources: &[&Validations]) -> Result<Validations> {
+        let merged = merge_validations(sources);
+        if merged.len() <= MAX_PENDING_VALIDATIONS {
+            return Ok(merged);
+        }
+        self.read(&merged, &self.dummy, 0)?;
+        Ok(merge_validations(&[&merged]))
+    }
+
+    /// Adds one dispatch to the open batch, submitting the batch once full and
+    /// before anything that would take it past its work budget.
+    fn record(
+        &self,
+        entry: &'static str,
+        bind_group: &::wgpu::BindGroup,
+        params: &[u32; PARAM_WORDS],
+        groups: u32,
+    ) -> Result<()> {
+        let pipeline = self.pipeline(entry);
+        let [x, y] = grid(groups);
+        // Held through the submission: a batch's parameters and commands must
+        // reach the queue together.
+        #[allow(clippy::significant_drop_tightening)]
+        let mut open = self.open_batch(entry)?;
+        let work = estimated_work(entry, params);
+        if let Some(batch) = &*open
+            && batch.work.saturating_add(work) > self.batch_work
+        {
+            self.submit(&mut open, |_| {});
+        }
+        let batch = open.get_or_insert_with(|| {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let pass = encoder.begin_compute_pass(&Default::default());
+            Batch {
+                pass: pass.forget_lifetime(),
+                encoder,
+                params: Vec::with_capacity(BATCH_DISPATCHES * PARAM_WORDS),
+                work: 0,
             }
+        });
+        let offset = std::mem::size_of_val(batch.params.as_slice()) as u32;
+        batch.params.extend_from_slice(params);
+        batch.pass.set_pipeline(&pipeline);
+        batch.pass.set_bind_group(0, bind_group, &[offset]);
+        batch.pass.dispatch_workgroups(x, y, 1);
+        batch.work = batch.work.saturating_add(work);
+        if batch.work >= self.batch_work || batch.params.len() == BATCH_DISPATCHES * PARAM_WORDS {
+            self.submit(&mut open, |_| {});
+        }
+        Ok(())
+    }
+
+    /// wgpu panics on a driver error, and one raised while recording or
+    /// submitting loses the open batch. Tensors computed in it can never be
+    /// read, so every later use of the device reports that instead.
+    fn open_batch(&self, op: &'static str) -> Result<MutexGuard<'_, Option<Batch>>> {
+        self.batch.lock().map_err(|_| Error::Backend {
+            op,
+            msg: "an earlier submission to this wgpu device failed".to_owned(),
+        })
+    }
+
+    /// Submits the open batch, if any, followed by what `finish` encodes.
+    fn submit(&self, open: &mut Option<Batch>, finish: impl FnOnce(&mut ::wgpu::CommandEncoder)) {
+        let mut encoder = match open.take() {
+            Some(batch) => {
+                drop(batch.pass);
+                // Applied when this submission starts, so after every earlier
+                // batch has finished with the slots.
+                self.queue
+                    .write_buffer(&self.params, 0, bytes_of_words(&batch.params));
+                batch.encoder
+            }
+            None => self.device.create_command_encoder(&Default::default()),
         };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, requested);
+        finish(&mut encoder);
         self.queue.submit([encoder.finish()]);
+        #[cfg(test)]
+        self.submissions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Settles the verdicts in `validations` that are still unread and returns
+    /// the first `bytes` bytes of `source`, all in one round trip.
+    fn read(
+        &self,
+        validations: &[Arc<Validation>],
+        source: &::wgpu::Buffer,
+        bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let unread: Vec<_> = validations
+            .iter()
+            .filter(|validation| validation.verdict.get().is_none())
+            .collect();
+        let data_at = unread.len() * STATUS_BYTES;
+        let requested = (data_at + bytes).next_multiple_of(4) as u64;
+        if requested == 0 {
+            // Still a host boundary, with nothing to copy.
+            self.wait("transfer_out")?;
+            return Ok(Vec::new());
+        }
+        if requested > self.device.limits().max_buffer_size && !unread.is_empty() && bytes != 0 {
+            self.read(validations, source, 0)?;
+            return self.read(validations, source, bytes);
+        }
+        // Out of the pool for the whole read and back only once unmapped: after
+        // a failure it may still be mapped, so then it is dropped.
+        let staging = self.take_staging(requested);
+        let mut open = self.open_batch("transfer_out")?;
+        self.submit(&mut open, |encoder| {
+            for (slot, validation) in unread.iter().enumerate() {
+                let at = (slot * STATUS_BYTES) as u64;
+                let status = &validation.buffer;
+                encoder.copy_buffer_to_buffer(status, 0, &staging, at, STATUS_BYTES as u64);
+            }
+            if bytes != 0 {
+                let at = data_at as u64;
+                encoder.copy_buffer_to_buffer(source, 0, &staging, at, requested - at);
+            }
+        });
+        drop(open);
         let (send, recv) = mpsc::sync_channel(1);
         staging
-            .slice(..)
+            .slice(..requested)
             .map_async(::wgpu::MapMode::Read, move |result| {
                 let _ = send.send(result);
             });
-        self.device
-            .poll(::wgpu::PollType::Wait)
-            .map_err(|error| Error::Backend {
-                op: "transfer_out",
-                msg: format!("{error:?}"),
-            })?;
+        self.poll("transfer_out")?;
         recv.recv()
             .map_err(|error| Error::Backend {
                 op: "transfer_out",
@@ -641,11 +869,96 @@ impl Context {
                 msg: error.to_string(),
             })?;
         let result = {
-            let mapped = staging.slice(..).get_mapped_range();
-            mapped[..bytes].to_vec()
+            let mapped = staging.slice(..requested).get_mapped_range();
+            for (validation, status) in unread.iter().zip(mapped.chunks_exact(STATUS_BYTES)) {
+                let word = |at: usize| u32::from_ne_bytes(status[at..at + 4].try_into().unwrap());
+                let index = (u64::from(word(4)) | (u64::from(word(8)) << 32)) as i64;
+                // Another reader may have settled it first, to the same value.
+                let _ = validation.verdict.set((word(0) != 0).then_some(index));
+            }
+            mapped[data_at..data_at + bytes].to_vec()
         };
         staging.unmap();
+        self.return_staging(staging);
         Ok(result)
+    }
+
+    /// The smallest idle staging buffer that holds `bytes`, or a new one.
+    fn take_staging(&self, bytes: u64) -> ::wgpu::Buffer {
+        let mut idle = lock_cache(&self.readbacks);
+        let fitting = (0..idle.len())
+            .filter(|&at| idle[at].size() >= bytes)
+            .min_by_key(|&at| idle[at].size());
+        if let Some(at) = fitting {
+            return idle.remove(at);
+        }
+        drop(idle);
+        // Sizes that will be pooled are rounded up generously, so that results
+        // of similar size, or with a few more verdicts, share a buffer.
+        let size = if bytes <= STAGING_POOL_BYTES {
+            bytes.next_power_of_two().max(4096)
+        } else {
+            bytes
+        };
+        self.device.create_buffer(&::wgpu::BufferDescriptor {
+            label: Some("rstorch readback"),
+            size,
+            usage: ::wgpu::BufferUsages::MAP_READ | ::wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Keeps an unmapped staging buffer for reuse, dropping the least recently
+    /// used ones beyond [`STAGING_POOL_BYTES`].
+    fn return_staging(&self, staging: ::wgpu::Buffer) {
+        let mut idle = lock_cache(&self.readbacks);
+        idle.push(staging);
+        while idle.iter().map(::wgpu::Buffer::size).sum::<u64>() > STAGING_POOL_BYTES {
+            idle.remove(0);
+        }
+    }
+
+    /// Submits the open batch and blocks until the queue is empty.
+    fn wait(&self, op: &'static str) -> Result<()> {
+        self.submit(&mut *self.open_batch(op)?, |_| {});
+        self.poll(op)
+    }
+
+    fn poll(&self, op: &'static str) -> Result<()> {
+        self.device
+            .poll(::wgpu::PollType::Wait)
+            .map(drop)
+            .map_err(|error| Error::Backend {
+                op,
+                msg: format!("{error:?}"),
+            })
+    }
+}
+
+/// Inner-loop iterations of one dispatch, from the parameters its kernel reads:
+/// output elements times the loop each of them runs.
+fn estimated_work(entry: &str, params: &[u32; PARAM_WORDS]) -> u64 {
+    let product = |slots: &[usize]| {
+        slots.iter().fold(1u64, |product, &slot| {
+            product.saturating_mul(u64::from(params[slot]))
+        })
+    };
+    match entry.strip_prefix("f16_").unwrap_or(entry) {
+        "matmul" | "index_add" | "scatter_add" | "reduce" | "arg_reduce" => product(&[0, 4]),
+        // Long division, a bit at a time.
+        "i64_binary" | "i64_binary_scalar" if params[2] == 3 => product(&[0]).saturating_mul(64),
+        // Slots: 3 batch, 4 input channels, 7 output channels, 14-15 kernel
+        // size, 16-17 output size.
+        "conv" => match params[2] {
+            0 => product(&[0, 4, 14, 15]),
+            1 | 2 => product(&[0, 14, 15]),
+            3 => product(&[0, 7, 14, 15, 16, 17]),
+            4 => product(&[0, 3, 16, 17]),
+            _ => product(&[0, 14, 15, 16, 17]),
+        },
+        "validate_indices" => product(&[1]),
+        "first_bad_index" => 1,
+        _ => product(&[0]),
     }
 }
 
@@ -657,7 +970,7 @@ fn op_code_binary(op: BinaryOp) -> u32 {
         BinaryOp::Div => 3,
         BinaryOp::Maximum => 4,
         BinaryOp::Minimum => 5,
-        BinaryOp::Pow => unreachable!("guarded by the caller"),
+        BinaryOp::Pow => 6,
     }
 }
 fn op_code_unary(op: UnaryOp) -> u32 {
@@ -671,16 +984,14 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         UnaryOp::Sigmoid => 6,
         UnaryOp::Neg => 7,
         UnaryOp::Abs => 8,
-        UnaryOp::Sign
-        | UnaryOp::Recip
-        | UnaryOp::Floor
-        | UnaryOp::Ceil
-        | UnaryOp::Round
-        | UnaryOp::Erf
-        | UnaryOp::Softplus
-        | UnaryOp::Expm1 => {
-            unreachable!("guarded by the caller")
-        }
+        UnaryOp::Sign => 9,
+        UnaryOp::Recip => 10,
+        UnaryOp::Floor => 11,
+        UnaryOp::Ceil => 12,
+        UnaryOp::Round => 13,
+        UnaryOp::Erf => 14,
+        // Declined by the caller; the op layer composes them.
+        UnaryOp::Softplus | UnaryOp::Expm1 => unreachable!("guarded by the caller"),
     }
 }
 fn op_code_cmp(op: CmpOp) -> u32 {
@@ -701,7 +1012,7 @@ impl WgpuBackend {
         inputs: &[View<'_>],
         dtype: DType,
         len: usize,
-        mut params: [u32; 64],
+        mut params: [u32; PARAM_WORDS],
         validate: bool,
     ) -> Result<Storage> {
         let context = context(self.ordinal)?;
@@ -726,11 +1037,7 @@ impl WgpuBackend {
         for (view, base) in inputs.iter().zip([8usize, 26, 44]) {
             descriptor(&mut params, base, view.layout(), entry)?;
         }
-        let output = context.allocate(
-            len * element_bytes(dtype)
-                .ok_or_else(|| Error::unsupported(entry, Device::Wgpu(self.ordinal), dtype))?,
-            entry,
-        );
+        let output = context.allocate(entry, len, dtype)?;
         context
             .dispatch(
                 entry, &values, output, len, len, dtype, &params, validate, None,
@@ -738,9 +1045,16 @@ impl WgpuBackend {
             .map(Storage::Wgpu)
     }
 
-    fn float_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+    /// The dtype all `views` share, if it is one of `allowed` and this adapter
+    /// can compute in it.
+    fn shared_dtype(
+        &self,
+        op: &'static str,
+        views: &[View<'_>],
+        allowed: &[DType],
+    ) -> Result<DType> {
         let dtype = views.first().map_or(DType::F32, View::dtype);
-        if !matches!(dtype, DType::F16 | DType::F32)
+        if !allowed.contains(&dtype)
             || views.iter().any(|view| view.dtype() != dtype)
             || (dtype == DType::F16 && !supports_f16(Device::Wgpu(self.ordinal)))
         {
@@ -748,14 +1062,29 @@ impl WgpuBackend {
         }
         Ok(dtype)
     }
+
+    fn float_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+        self.shared_dtype(op, views, &[DType::F16, DType::F32])
+    }
+
+    fn numeric_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+        self.shared_dtype(op, views, &[DType::F16, DType::F32, DType::I64])
+    }
+
+    fn stored_dtype(&self, op: &'static str, views: &[View<'_>]) -> Result<DType> {
+        self.shared_dtype(
+            op,
+            views,
+            &[DType::F16, DType::F32, DType::I64, DType::Bool],
+        )
+    }
 }
 
 impl BackendOps for WgpuBackend {
     fn transfer_in(&self, host: CpuStorage) -> Result<Storage> {
         let dtype = host.dtype();
         let context = context(self.ordinal)?;
-        element_bytes(dtype)
-            .ok_or_else(|| Error::unsupported("transfer_in", Device::Wgpu(self.ordinal), dtype))?;
+        context.tensor_bytes("transfer_in", host.len(), dtype)?;
         if dtype == DType::F16 && context.f16_shaders.is_none() {
             return Err(Error::unsupported(
                 "transfer_in",
@@ -783,7 +1112,7 @@ impl BackendOps for WgpuBackend {
         };
         let contents = f16_data.as_deref().unwrap_or_else(|| bytes_of_words(&data));
         let buffer = if contents.is_empty() {
-            context.allocate(4, "rstorch upload")
+            context.allocate("transfer_in", 0, dtype)?
         } else {
             Arc::new(
                 context
@@ -802,7 +1131,7 @@ impl BackendOps for WgpuBackend {
             dtype,
             len,
             context,
-            validations: Arc::new(Vec::new()),
+            validations: Validations::default(),
         }))
     }
 
@@ -819,28 +1148,14 @@ impl BackendOps for WgpuBackend {
                 _ => unreachable!(),
             }
         };
-        for validation in dense.validations.iter() {
-            let bytes = dense.context.read(&validation.buffer, 16)?;
-            let fields: Vec<u32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&v| u32::from_ne_bytes(v))
-                .collect();
-            if fields[0] != 0 {
-                let bits = u64::from(fields[1]) | (u64::from(fields[2]) << 32);
-                return Err(Error::IndexOutOfBounds {
-                    op: validation.op,
-                    index: bits as i64,
-                    axis: validation.axis,
-                    size: validation.bound,
-                });
-            }
-        }
         let bytes = dense.context.read(
+            &dense.validations,
             &dense.buffer,
             dense.len * element_bytes(dense.dtype).unwrap(),
         )?;
+        for validation in dense.validations.iter() {
+            validation.check()?;
+        }
         if dense.dtype == DType::F16 {
             return Ok(CpuStorage::F16(Arc::new(
                 bytes
@@ -871,26 +1186,14 @@ impl BackendOps for WgpuBackend {
         })
     }
 
-    /// Wait for every submission on this adapter's device to finish.
-    ///
-    /// A dispatch is submitted as it is encoded here, so nothing is held back
-    /// the way Metal holds a command buffer — but a submission is still only
-    /// *queued* when the op returns, and `PollType::Wait` is what blocks until
-    /// the queue is empty.
+    /// Submit the open batch and wait for the adapter's queue to empty.
     ///
     /// Deferred bounds verdicts are **not** collected: they travel with the
     /// storage that carries them (`WgpuStorage::validations`), not with the
     /// device, so there is no device-wide set to read. They still surface from
     /// [`transfer_out`](BackendOps::transfer_out) on the tensor that owns them.
     fn synchronize(&self) -> Result<()> {
-        context(self.ordinal)?
-            .device
-            .poll(::wgpu::PollType::Wait)
-            .map_err(|error| Error::Backend {
-                op: "synchronize",
-                msg: format!("{error:?}"),
-            })?;
-        Ok(())
+        context(self.ordinal)?.wait("synchronize")
     }
 
     fn copy_strided(&self, x: View<'_>) -> Result<Storage> {
@@ -928,6 +1231,32 @@ impl BackendOps for WgpuBackend {
             params,
             false,
         )
+    }
+
+    fn inherit_checks(&self, value: &Storage, source: &Storage) -> Result<Option<Storage>> {
+        // A deferred expression has no checks of its own until it has run.
+        // Nothing fuses on this backend, so running `source` now costs what it
+        // would later; `value` stays deferred unless there is a check to add.
+        let Storage::Wgpu(source) = source.ready()? else {
+            return Ok(None);
+        };
+        if source.validations.is_empty() {
+            return Ok(None);
+        }
+        let Storage::Wgpu(value) = value.ready()? else {
+            return Ok(None);
+        };
+        // Another adapter's checks were settled when the data left it.
+        if Arc::ptr_eq(&value.validations, &source.validations)
+            || !Arc::ptr_eq(&value.context, &source.context)
+        {
+            return Ok(None);
+        }
+        let checks = [&source.validations, &value.validations];
+        Ok(Some(Storage::Wgpu(WgpuStorage {
+            validations: value.context.depend_on(&checks)?,
+            ..value.clone()
+        })))
     }
 
     fn copy_into(&self, src: View<'_>, dst: &mut Storage, dst_layout: &Layout) -> Result<()> {
@@ -982,14 +1311,15 @@ impl BackendOps for WgpuBackend {
             },
             &[source],
             Arc::clone(&target.buffer),
-            src.layout().num_elements(),
             target.len,
+            src.layout().num_elements(),
             target.dtype,
             &params,
             false,
             None,
         )?;
-        target.validations = updated.validations;
+        // The rest of the destination still depends on what was written before.
+        target.validations = context.depend_on(&[&target.validations, &updated.validations])?;
         Ok(())
     }
 
@@ -1008,16 +1338,9 @@ impl BackendOps for WgpuBackend {
         }
         let count = words(dtype)
             .ok_or_else(|| Error::unsupported("full", Device::Wgpu(self.ordinal), dtype))?;
-        let bits = match dtype {
-            DType::F32 => (value as f32).to_bits() as u64,
-            DType::Bool => u64::from(value != 0.0),
-            DType::I64 => (value as i64) as u64,
-            _ => unreachable!(),
-        };
         let mut params = [0; 64];
         params[2] = count as u32;
-        params[3] = bits as u32;
-        params[4] = (bits >> 32) as u32;
+        params[3..5].copy_from_slice(&scalar_words(dtype, value));
         self.compute("full", &[], dtype, len, params, false)
     }
 
@@ -1069,14 +1392,15 @@ impl BackendOps for WgpuBackend {
                 false,
             );
         }
-        if !matches!(
-            (x.dtype(), to),
-            (DType::F32, DType::Bool) | (DType::Bool, DType::F32)
-        ) {
-            return Err(Error::unsupported("cast", x.device(), x.dtype()));
-        }
+        let code = |dtype| match dtype {
+            DType::F32 => Ok(0),
+            DType::Bool => Ok(1),
+            DType::I64 => Ok(2),
+            _ => Err(Error::unsupported("cast", x.device(), x.dtype())),
+        };
         let mut params = [0; 64];
-        params[2] = u32::from(to == DType::Bool);
+        params[2] = code(x.dtype())?;
+        params[4] = code(to)?;
         params[3] = u32::from(x.layout().is_contiguous());
         self.compute(
             "cast_kernel",
@@ -1089,20 +1413,18 @@ impl BackendOps for WgpuBackend {
     }
 
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("binary", &[lhs, rhs])?;
-        // No WGSL kernel yet for `Pow` — a loud decline, not a silent CPU
-        // fallback.
-        if matches!(op, BinaryOp::Pow) {
+        let dtype = self.numeric_dtype("binary", &[lhs, rhs])?;
+        if dtype == DType::I64 && op == BinaryOp::Pow {
             return Err(Error::unsupported("binary", lhs.device(), dtype));
         }
         let mut p = [0; 64];
         p[2] = op_code_binary(op);
         p[5] = u32::from(lhs.layout().is_contiguous() && rhs.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_binary"
-            } else {
-                "binary"
+            match dtype {
+                DType::F16 => "f16_binary",
+                DType::I64 => "i64_binary",
+                _ => "binary",
             },
             &[lhs, rhs],
             dtype,
@@ -1112,19 +1434,19 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn binary_scalar(&self, op: BinaryOp, x: View<'_>, scalar: f64) -> Result<Storage> {
-        let dtype = self.float_dtype("binary_scalar", &[x])?;
-        if matches!(op, BinaryOp::Pow) {
+        let dtype = self.numeric_dtype("binary_scalar", &[x])?;
+        if dtype == DType::I64 && op == BinaryOp::Pow {
             return Err(Error::unsupported("binary_scalar", x.device(), dtype));
         }
         let mut p = [0; 64];
         p[2] = op_code_binary(op);
-        p[3] = (scalar as f32).to_bits();
+        p[3..5].copy_from_slice(&scalar_words(dtype, scalar));
         p[5] = u32::from(x.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_binary_scalar"
-            } else {
-                "binary_scalar"
+            match dtype {
+                DType::F16 => "f16_binary_scalar",
+                DType::I64 => "i64_binary_scalar",
+                _ => "binary_scalar",
             },
             &[x],
             dtype,
@@ -1134,30 +1456,19 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("unary", &[x])?;
-        // No WGSL kernel yet for these — a loud decline, not a silent CPU
-        // fallback.
-        if matches!(
-            op,
-            UnaryOp::Sign
-                | UnaryOp::Recip
-                | UnaryOp::Floor
-                | UnaryOp::Ceil
-                | UnaryOp::Round
-                | UnaryOp::Erf
-                | UnaryOp::Softplus
-                | UnaryOp::Expm1
-        ) {
+        let dtype = self.numeric_dtype("unary", &[x])?;
+        let composed = matches!(op, UnaryOp::Softplus | UnaryOp::Expm1);
+        if composed || (dtype == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs)) {
             return Err(Error::unsupported("unary", x.device(), dtype));
         }
         let mut p = [0; 64];
         p[2] = op_code_unary(op);
         p[5] = u32::from(x.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_unary"
-            } else {
-                "unary"
+            match dtype {
+                DType::F16 => "f16_unary",
+                DType::I64 => "i64_unary",
+                _ => "unary",
             },
             &[x],
             dtype,
@@ -1167,15 +1478,16 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn compare(&self, op: CmpOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("compare", &[lhs, rhs])?;
+        let dtype = self.stored_dtype("compare", &[lhs, rhs])?;
         let mut p = [0; 64];
         p[2] = op_code_cmp(op);
+        p[3] = words(dtype).unwrap_or(1) as u32;
         p[5] = u32::from(lhs.layout().is_contiguous() && rhs.layout().is_contiguous());
         self.compute(
-            if dtype == DType::F16 {
-                "f16_compare"
-            } else {
-                "compare"
+            match dtype {
+                DType::F16 => "f16_compare",
+                DType::F32 => "compare",
+                _ => "compare_words",
             },
             &[lhs, rhs],
             DType::Bool,
@@ -1185,11 +1497,12 @@ impl BackendOps for WgpuBackend {
         )
     }
     fn where_cond(&self, cond: View<'_>, on_true: View<'_>, on_false: View<'_>) -> Result<Storage> {
-        let dtype = self.float_dtype("where", &[on_true, on_false])?;
+        let dtype = self.stored_dtype("where", &[on_true, on_false])?;
         if cond.dtype() != DType::Bool {
             return Err(Error::unsupported("where", cond.device(), cond.dtype()));
         }
         let mut p = [0; 64];
+        p[2] = words(dtype).unwrap_or(1) as u32;
         p[5] = u32::from(
             cond.layout().is_contiguous()
                 && on_true.layout().is_contiguous()
@@ -1200,17 +1513,27 @@ impl BackendOps for WgpuBackend {
         } else {
             ("where_cond", [cond, on_true, on_false])
         };
-        self.compute(
+        let mut result = self.compute(
             entry,
             &inputs,
             dtype,
             cond.layout().num_elements(),
             p,
             false,
-        )
+        )?;
+        // The F16 bindings are not in operand order, and that order decides
+        // which of several failed checks is reported.
+        if let Storage::Wgpu(value) = &mut result {
+            let checks = |view| storage(view, "where", self.ordinal).map(|v| &v.validations);
+            value.validations =
+                value
+                    .context
+                    .depend_on(&[checks(cond)?, checks(on_true)?, checks(on_false)?])?;
+        }
+        Ok(result)
     }
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f64) -> Result<Storage> {
-        let dtype = self.float_dtype("masked_fill", &[x])?;
+        let dtype = self.stored_dtype("masked_fill", &[x])?;
         if mask.dtype() != DType::Bool {
             return Err(Error::unsupported(
                 "masked_fill",
@@ -1219,7 +1542,8 @@ impl BackendOps for WgpuBackend {
             ));
         }
         let mut p = [0; 64];
-        p[2] = (value as f32).to_bits();
+        p[2..4].copy_from_slice(&scalar_words(dtype, value));
+        p[4] = words(dtype).unwrap_or(1) as u32;
         p[5] = u32::from(x.layout().is_contiguous() && mask.layout().is_contiguous());
         self.compute(
             if dtype == DType::F16 {
@@ -1246,16 +1570,13 @@ impl BackendOps for WgpuBackend {
             .filter(|(i, _)| *i != axis)
             .map(|(_, v)| v)
             .product();
-        // Ahead of the empty-axis short-circuit on purpose: a zero-length
-        // axis must still get the loud decline, not a zero-filled buffer —
-        // which is not even the product identity.
-        if matches!(op, ReduceOp::Prod) {
-            // No WGSL kernel yet for `Prod` — a loud decline, not a silent CPU
-            // fallback.
-            return Err(Error::unsupported("reduce", x.device(), dtype));
-        }
         if count == 0 {
-            return self.full(len, dtype, 0.0);
+            let identity = f64::from(u8::from(op == ReduceOp::Prod));
+            let filled = self.full(len, dtype, identity)?;
+            // The values do not depend on the input, but whether they are a
+            // valid result does.
+            let checked = self.inherit_checks(&filled, x.storage())?;
+            return Ok(checked.unwrap_or(filled));
         }
         let mut p = [0; 64];
         p[2] = match op {
@@ -1263,7 +1584,7 @@ impl BackendOps for WgpuBackend {
             ReduceOp::Mean => 1,
             ReduceOp::Max => 2,
             ReduceOp::Min => 3,
-            ReduceOp::Prod => unreachable!("guarded above"),
+            ReduceOp::Prod => 4,
         };
         p[3] = axis as u32;
         p[4] = u32_checked(count, "reduce")?;
@@ -1279,7 +1600,7 @@ impl BackendOps for WgpuBackend {
                 got: input.device(),
             });
         }
-        let output = context.allocate(len * element_bytes(dtype).unwrap(), "reduce");
+        let output = context.allocate("reduce", len, dtype)?;
         context
             .dispatch(
                 if dtype == DType::F16 {
@@ -1294,7 +1615,7 @@ impl BackendOps for WgpuBackend {
                 dtype,
                 &p,
                 false,
-                Some([u32_checked(len, "reduce")?, 1, 1]),
+                Some(u32_checked(len, "reduce")?),
             )
             .map(Storage::Wgpu)
     }
@@ -1360,7 +1681,7 @@ impl BackendOps for WgpuBackend {
         let context = context(self.ordinal)?;
         let a = storage(lhs, "matmul", self.ordinal)?;
         let b = storage(rhs, "matmul", self.ordinal)?;
-        let output = context.allocate(batch * m * n * element_bytes(dtype).unwrap(), "matmul");
+        let output = context.allocate("matmul", batch * m * n, dtype)?;
         context
             .dispatch(
                 if dtype == DType::F16 {
@@ -1512,10 +1833,7 @@ impl BackendOps for WgpuBackend {
             storage(indices, "scatter_add", self.ordinal)?,
             storage(src, "scatter_add", self.ordinal)?,
         ];
-        let output = context.allocate(
-            x.layout().num_elements() * element_bytes(dtype).unwrap(),
-            "scatter_add",
-        );
+        let output = context.allocate("scatter_add", x.layout().num_elements(), dtype)?;
         context
             .dispatch(
                 if dtype == DType::F16 {
@@ -1703,10 +2021,7 @@ impl BackendOps for WgpuBackend {
         for (view, base) in inputs.iter().zip([8usize, 26, 44]) {
             descriptor(&mut params, base, view.layout(), entry)?;
         }
-        let output = context.allocate(
-            x.layout().num_elements() * element_bytes(dtype).unwrap(),
-            entry,
-        );
+        let output = context.allocate(entry, x.layout().num_elements(), dtype)?;
         let result = context.dispatch(
             entry,
             &values,
@@ -1717,9 +2032,9 @@ impl BackendOps for WgpuBackend {
             &params,
             false,
             Some(if context.serial_row_kernels && dtype == DType::F32 {
-                [u32_checked(rows, entry)?.div_ceil(WORKGROUP), 1, 1]
+                u32_checked(rows, entry)?.div_ceil(WORKGROUP)
             } else {
-                [u32_checked(rows, entry)?, 1, 1]
+                u32_checked(rows, entry)?
             }),
         )?;
         Ok(vec![Storage::Wgpu(result)])
@@ -1727,120 +2042,4 @@ impl BackendOps for WgpuBackend {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    pub(crate) fn adapter_available() -> bool {
-        if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
-            eprintln!("skipping WGPU hardware test: RSTORCH_SKIP_WGPU_TESTS is set");
-            return false;
-        }
-        context(0).unwrap_or_else(|error| {
-            panic!(
-                "WGPU feature enabled but adapter initialization failed: {error}. Set \
-                 RSTORCH_SKIP_WGPU_TESTS=1 only when this test environment intentionally has no WGPU adapter"
-            )
-        });
-        true
-    }
-
-    #[test]
-    fn transfer_and_compute_if_adapter_exists() -> Result<()> {
-        if !adapter_available() {
-            return Ok(());
-        }
-        let device = Device::Wgpu(0);
-        let x = crate::Tensor::from_vec(vec![1.0f32, -2.0, 3.0], [3], &device).unwrap();
-        assert_eq!(
-            x.relu().unwrap().to_vec::<f32>().unwrap(),
-            vec![1.0, 0.0, 3.0]
-        );
-        let indices = crate::Tensor::from_vec(vec![2i64, 0], [2], &device).unwrap();
-        assert_eq!(
-            x.index_select(0, &indices)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap(),
-            vec![3.0, 1.0]
-        );
-        assert_eq!(indices.to_vec::<i64>().unwrap(), vec![2, 0]);
-        assert_eq!(
-            indices
-                .index_select(
-                    0,
-                    &crate::Tensor::from_vec(vec![1i64, 0], [2], &device).unwrap(),
-                )
-                .unwrap()
-                .to_vec::<i64>()
-                .unwrap(),
-            vec![0, 2]
-        );
-        let wide = crate::Tensor::from_vec(
-            vec![i64::MIN, -1, i64::MAX, i64::from(u32::MAX) + 1],
-            [2, 2],
-            &device,
-        )?
-        .transpose(0, 1)?;
-        assert_eq!(
-            wide.index_select(0, &crate::Tensor::from_vec(vec![1i64, 0], [2], &device)?,)?
-                .to_vec::<i64>()?,
-            vec![-1, i64::from(u32::MAX) + 1, i64::MIN, i64::MAX]
-        );
-        let flags = crate::Tensor::from_vec(vec![true, false, true], [3], &device)?;
-        assert_eq!(
-            flags.index_select(0, &indices)?.to_vec::<bool>()?,
-            vec![true, true]
-        );
-
-        let narrowed = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &device)
-            .unwrap()
-            .narrow(0, 1, 1)
-            .unwrap();
-        assert_eq!(narrowed.to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
-        Ok(())
-    }
-
-    #[test]
-    fn f16_is_native_or_loudly_unsupported() {
-        if !adapter_available() {
-            return;
-        }
-        let device = Device::Wgpu(0);
-        let result = crate::Tensor::from_vec(
-            vec![half::f16::from_f32(1.5), half::f16::from_f32(-2.0)],
-            [2],
-            &device,
-        );
-        if supports_f16(device) {
-            let values = result
-                .unwrap()
-                .relu()
-                .unwrap()
-                .to_vec::<half::f16>()
-                .unwrap();
-            assert_eq!(values, vec![half::f16::from_f32(1.5), half::f16::ZERO]);
-        } else {
-            assert!(matches!(
-                result,
-                Err(Error::Unsupported {
-                    dtype: DType::F16,
-                    ..
-                })
-            ));
-        }
-    }
-
-    #[test]
-    fn conformance_if_adapter_exists() {
-        if !adapter_available() {
-            return;
-        }
-        let report = crate::backend::conformance::run_device(Device::Wgpu(0));
-        assert!(
-            report.skipped.is_empty(),
-            "unexpected unsupported rows: {:?}",
-            report.skipped
-        );
-        report.into_result(Device::Wgpu(0)).unwrap();
-    }
-}
+pub(crate) mod tests;

@@ -529,6 +529,10 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
         }
         None => Tensor::ones(t.dims(), t.dtype(), &t.device())?,
     };
+    // If the root is invalid then so is every gradient, including those that
+    // never read the value that made it so. Only the pending checks are taken,
+    // not the root.
+    let seed = seed.inheriting_checks(&t)?;
 
     let mut cotangents: HashMap<usize, Accumulated> = HashMap::new();
     accumulate(op, &mut cotangents, node_id(&root), Accumulated::new(seed)?)?;
@@ -597,7 +601,10 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
             }
             // Detach defensively: a cotangent must never carry a graph of its
             // own, whatever a backward closure built it from.
-            let contribution = Accumulated::new(contribution.detach())?;
+            // Nor may it lose the checks on the cotangent it answers, which a
+            // rule returning a constant would.
+            let contribution = contribution.detach().inheriting_checks(&cotangent)?;
+            let contribution = Accumulated::new(contribution)?;
             let summed = accumulate(op, &mut cotangents, node_id(parent), contribution)?;
             if let Some(sum) = summed
                 && options.detect_anomaly

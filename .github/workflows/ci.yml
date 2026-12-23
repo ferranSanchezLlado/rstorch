@@ -185,7 +185,7 @@ jobs:
       - name: Test the WGPU integration suites
         run: >
           cargo test --features wgpu
-          --test wgpu_training --test wgpu_fused_parity
+          --test wgpu_training --test wgpu_workloads --test wgpu_fused_parity
           --test wgpu_conv_backward --test wgpu_f16
           --test recurrent
       # `wgpu_f16` is not skipped: it asks the adapter for `SHADER_F16` and
@@ -320,7 +320,7 @@ jobs:
       # hardware is not guaranteed, so this is execution evidence, not a
       # persistent hardware-availability claim.
       - name: Test Metal training
-        run: cargo +stable test --features metal --test metal_training
+        run: cargo +stable test --features metal --test metal_training --test metal_workloads
       # `metal` is the default feature, so these two suites are the parity
       # evidence for the fused kernels and the conv/pool backward geometries
       # that the conformance table deliberately does not cover.

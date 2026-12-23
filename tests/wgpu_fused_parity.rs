@@ -172,7 +172,17 @@ fn cross_entropy_and_optimizers_match_cpu() {
         let logits = Param::new(Tensor::from_vec(values(15, 6 * 10), [6, 10], device).unwrap());
         let targets = Tensor::from_vec(vec![0i64, 3, 9, 5, 1, 7], [6], device).unwrap();
         let loss = logits.get(Mode::TRAIN).cross_entropy(&targets).unwrap();
-        vec![loss.item().unwrap() as f32]
+        let mut result = vec![loss.item().unwrap() as f32];
+        let grads = loss.backward().unwrap();
+        result.extend(grads.wrt(&logits).unwrap().to_vec::<f32>().unwrap());
+        result
+    });
+    compare("cumsum", |device| {
+        value_and_grad(device, [5, 9], 19, |x| x.cumsum(0).unwrap())
+    });
+    compare("one_hot", |device| {
+        let ids = Tensor::from_vec(vec![2i64, 0, 4], [3], device).unwrap();
+        ids.one_hot(5).unwrap().to_vec::<f32>().unwrap()
     });
 
     #[derive(Module)]

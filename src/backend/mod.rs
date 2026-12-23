@@ -346,6 +346,17 @@ pub(crate) trait BackendOps: Send + Sync {
     /// `reshape`).
     fn copy_strided(&self, x: View<'_>) -> Result<Storage>;
 
+    /// `value` such that reading it also reports any deferred bounds check that
+    /// reading `source` would, or `None` if it already does. For a value whose
+    /// validity depends on `source` although it is not computed from it.
+    ///
+    /// Only a backend that attaches pending checks to storages has anything to
+    /// do; elsewhere a check is reported at once or by the next
+    /// synchronization, whatever is read.
+    fn inherit_checks(&self, _value: &Storage, _source: &Storage) -> Result<Option<Storage>> {
+        Ok(None)
+    }
+
     /// Copy `src` into an equally shaped region of an existing destination.
     /// This construction-only primitive is the device-resident assembly path
     /// for `cat` and `stack`; callers do not publish `dst` until all copies
@@ -479,10 +490,10 @@ pub(crate) trait BackendOps: Send + Sync {
     /// backward for free. The sort is **stable** — equal elements keep their
     /// source order in both directions — and NaN orders above every number.
     ///
-    /// Only the CPU backend implements this. Every accelerator returns
+    /// The CPU and Metal implement this. WGPU and CUDA return
     /// [`Error::Unsupported`](crate::Error::Unsupported) rather than round-trip
-    /// through the host, which makes [`sort`](crate::Tensor::sort) and
-    /// [`topk`](crate::Tensor::topk) CPU-only today. `Bool` is declined too:
+    /// through the host, so [`sort`](crate::Tensor::sort) and
+    /// [`topk`](crate::Tensor::topk) are unavailable there. `Bool` is declined too:
     /// the CPU kernel goes through the numeric dispatch, which has no
     /// accumulator type for `Bool`. That is an accumulation gap, not an
     /// ordering one — booleans do order.

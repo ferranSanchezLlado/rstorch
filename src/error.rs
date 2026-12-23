@@ -17,8 +17,8 @@
 //! `#[track_caller]` location on the operator sugar mean something, and it
 //! stays true if execution is ever deferred. The *execution* errors —
 //! [`Error::Unsupported`] and [`Error::Backend`] — surface at or before the
-//! next materialization instead: backends batch work (Metal encodes dispatches
-//! into a command buffer and flushes on a threshold), so a kernel failure can
+//! next materialization instead: backends batch work (Metal and WGPU encode
+//! dispatches into a command buffer and flush on a threshold), so a failure can
 //! be observed at a later `to_vec`, device transfer, save, or explicit
 //! [`Device::synchronize`](crate::Device::synchronize) rather than at the
 //! operation that queued it. Both carry `op`, so the failing operation is named
@@ -31,7 +31,9 @@
 //! immediately, while Metal, CUDA and WGPU validate on device and collect the
 //! verdict at the next host boundary, so the error arrives from the following
 //! transfer. No wrong value is observable in between — the host cannot see a
-//! result without passing the check.
+//! result without passing the check. Parameters and optimizer state updated in
+//! between were computed from invalid values: restore both, as
+//! [`Device::synchronize`](crate::Device::synchronize) explains.
 //!
 //! Variant set ownership: this initial set is
 //! deliberately small; later additions are appends. The enum is

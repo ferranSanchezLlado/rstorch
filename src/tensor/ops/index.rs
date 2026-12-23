@@ -11,7 +11,7 @@
 //! plus the ops built on them and the index/mask builders that feed them:
 //! [`take_along_dim`](Tensor::take_along_dim) and
 //! [`flip`](Tensor::flip) (both `index_select`/`gather` in disguise, so both
-//! inherit a scatter-accumulate backward), the CPU-only
+//! inherit a scatter-accumulate backward), the
 //! [`sort`](Tensor::sort)/[`topk`](Tensor::topk) pair over the `arg_sort`
 //! kernel, the non-differentiable builders
 //! [`tril`](Tensor::tril)/[`triu`](Tensor::triu)/[`one_hot`](Tensor::one_hot),
@@ -540,14 +540,13 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::InvalidAxis`] if `axis` is out of range, or
-    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on any
-    /// device other than [`Cpu`](crate::Device::Cpu). `Bool` is not a matter
-    /// of order — booleans do order — but of accumulation: the CPU kernel goes
-    /// through the numeric dispatch, which has no accumulator type for `Bool`
-    /// and declines there rather than inventing one. The device restriction is
-    /// that only the CPU backend implements the underlying permutation kernel;
-    /// no accelerator does yet, and none round-trips through the host behind
-    /// the caller's back.
+    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on WGPU and
+    /// CUDA. `Bool` is not a matter of order — booleans do order — but of
+    /// accumulation: the CPU kernel goes through the numeric dispatch, which
+    /// has no accumulator type for `Bool` and declines there rather than
+    /// inventing one. The device restriction is that only the CPU and Metal
+    /// backends implement the underlying permutation kernel, and the others do
+    /// not round-trip through the host behind the caller's back.
     pub fn sort(&self, axis: isize, descending: bool) -> Result<(Tensor, Tensor)> {
         const OP: &str = "sort";
         let ax = self.shape().resolve_axis(axis, OP)?;
@@ -566,11 +565,10 @@ impl Tensor {
     /// # Errors
     /// [`Error::InvalidAxis`] if `axis` is out of range,
     /// [`Error::InvalidArg`] if `k` exceeds the axis size, or
-    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on any
-    /// device other than [`Cpu`](crate::Device::Cpu), for the reasons
-    /// [`sort`](Tensor::sort) gives: `Bool` has no accumulator type in the CPU
-    /// numeric dispatch, and only the CPU backend implements the permutation
-    /// kernel both ops are built on.
+    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on WGPU and
+    /// CUDA, for the reasons [`sort`](Tensor::sort) gives: `Bool` has no
+    /// accumulator type in the CPU numeric dispatch, and only the CPU and Metal
+    /// backends implement the permutation kernel both ops are built on.
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};
