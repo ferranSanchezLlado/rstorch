@@ -7,6 +7,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Added
 
+- Recurrent layers `nn::{Rnn, Lstm, Gru}` and their cells `RnnCell`, `LstmCell`
+  and `GruCell`, with stacked layers, both directions, dropout between layers,
+  an explicit initial state, and per-sequence lengths for padded batches.
+  Parameter names, shapes, gate order and initialization are PyTorch's, so its
+  `state_dict`s load unchanged.
 - `persist::WeightImporter` loads safetensors weights written by PyTorch or
   Hugging Face libraries, from one file or a sharded set, into any `Module`.
   Ordered rules rename, ignore, duplicate, transpose, split, or map tensors,
