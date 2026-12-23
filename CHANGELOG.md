@@ -125,6 +125,7 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   and `load_gpt2_from_hub` (feature `hub`) downloads the two first. Any size of
   GPT-2, distilgpt2 and fine-tuned models load. A config that cannot be
   represented exactly, or a tensor that is missing or left over, is an error.
+  See `examples/gpt2.rs`.
 
 ### Changed
 

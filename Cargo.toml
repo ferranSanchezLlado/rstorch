@@ -138,6 +138,10 @@ name = "tiny_shakespeare"
 required-features = ["hub"]
 
 [[example]]
+name = "gpt2"
+required-features = ["hub"]
+
+[[example]]
 name = "typed_mnist"
 required-features = ["typed", "hub"]
 
