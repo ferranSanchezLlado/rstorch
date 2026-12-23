@@ -48,11 +48,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 - CPU `matmul` on F32 and F64 uses a packed, cache-blocked kernel (the new
   `matrixmultiply` dependency, SIMD picked at runtime), and a separate path for
-  products of up to four rows, such as a cached decode step. Results differ from
-  1.0.0 in the last bits. They are the same for any thread count, with or
-  without `rayon`, on one machine.
+  products of a few rows, such as a cached decode step. A weight shared by a
+  whole batch, as in `Linear` on `[batch, time, features]`, is multiplied once
+  with the batch folded into rows. Results differ from 1.0.0 in the last bits.
 - CPU `conv2d` and its gradients on F32 and F64 run as matrix products over
-  unfolded image patches, on the same kernel and with the same guarantee.
+  unfolded image patches, on the same kernel.
 - Loading a model checkpoint makes one fewer copy of every tensor.
 - Backward computes only the gradients that are used. An op with an untraced
   input (the data entering the first layer, a frozen weight) no longer runs the

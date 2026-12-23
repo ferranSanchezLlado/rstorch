@@ -187,7 +187,7 @@ fn partitions_agree<T: Sample>() {
     });
 }
 
-/// The reproducibility claim in the module docs. If a `matrixmultiply` upgrade
+/// What the module docs say about splitting work. If a `matrixmultiply` upgrade
 /// fails this, blocks have to become a function of the shape alone.
 #[test]
 fn every_partition_gives_the_same_bits() {
@@ -221,7 +221,9 @@ fn every_pool_size_gives_the_same_bits() {
             bits(&out)
         };
         let sequential = run(Threads::Caller);
-        for size in [1, 2, 3, 12] {
+        // Largest first: `parallel` keeps the first pool size it sees, and with
+        // one thread it would never split anything.
+        for size in [12, 3, 2, 1] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(size)
                 .build()

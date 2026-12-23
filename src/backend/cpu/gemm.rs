@@ -2,7 +2,7 @@
 //!
 //! [`gemm`] computes `out[b] = lhs(b) @ rhs(b)` for a run of same-shaped
 //! matrices, over arbitrary strides. Two kernels do the work, picked from the
-//! shape alone:
+//! shape and the memory layout:
 //!
 //! - **packed** — the `matrixmultiply` crate: both operands are copied into
 //!   cache-sized panels and multiplied by a runtime-detected SIMD kernel.
@@ -14,18 +14,26 @@
 //!
 //! Neither kernel adds an element's `k` terms in plain ascending order, so
 //! results differ from the generic kernel's in the last bits, within the usual
-//! `k · eps · Σ|a·b|` bound. What does hold is that **the split across threads
-//! never changes a result**: rayon on or off, any pool size, any
-//! [`Threads`] choice gives the same bits on the same machine.
+//! `k · eps · Σ|a·b|` bound. That bound assumes no partial sum overflows, and
+//! the partial sums are different ones: with terms near the type's maximum, a
+//! sum that cancels in ascending order can reach infinity here, and the reverse.
+//! The same values in another layout (transposed, or with gaps between rows)
+//! may take another kernel and differ in the last bits too.
 //!
-//! That rests on each output element being computed by a sequence of
-//! operations that depends on `k` and on the kernel, not on where the element
-//! sits in the block handed to it. The direct kernel is written that way. For
-//! `matrixmultiply` it follows from its structure — `k` is cut at multiples of
-//! a constant, and full and edge tiles share one micro-kernel — which is an
-//! implementation detail of that crate, so
-//! `every_partition_gives_the_same_bits` pins it. The kernel is chosen from
-//! the whole product's shape, never from a block's, for the same reason.
+//! What does hold is that the split across threads does not change a result:
+//! rayon on or off, any pool size, any [`Threads`] choice gives the same bits on
+//! the same machine. That rests on each output element being computed by a
+//! sequence of operations that depends on `k` and on the kernel, not on where
+//! the element sits in the block handed to it. The direct kernel is written that
+//! way, and the kernel is chosen for the whole product, never for a block. For
+//! `matrixmultiply` it follows from the crate's structure — `k` is cut at
+//! multiples of a constant, and full and edge tiles share one micro-kernel. That
+//! is not part of its interface, so `every_partition_gives_the_same_bits` checks
+//! it for the version in the lockfile, and the crate docs do not promise it.
+//! Blocks that ignore the thread count would not need it, but each block packs
+//! its own operands, so a single thread would pay for blocks only a pool can
+//! use: 10-13% on products from 64x784x128 to 512x512x512, at the best block
+//! size found for both.
 //!
 //! With the `accelerate` feature on macOS, [`Threads::Pool`] products go to
 //! Apple's BLAS instead and none of this section applies to them.
@@ -43,6 +51,10 @@ pub(super) const BLAS: bool = cfg!(all(feature = "accelerate", target_os = "maco
 /// touches every element of the larger operand once, and this few rows never
 /// earn that back.
 const DIRECT_ROWS: usize = 4;
+
+/// [`DIRECT_ROWS`] where the other operand is row-major, whose direct kernel is
+/// a little faster than dot products.
+const DIRECT_ROWS_ROW_MAJOR: usize = 5;
 
 /// Smallest block, in multiply-adds, worth handing to another thread. A block
 /// packs its own copy of the operand panels it reads.
@@ -232,9 +244,16 @@ enum Kernel {
 
 impl Kernel {
     fn pick<T>(d: Dims, lhs: Mat<'_, T>, rhs: Mat<'_, T>) -> Kernel {
-        if d.m <= DIRECT_ROWS && (rhs.rs == 1 || rhs.cs == 1) {
+        // The most rows the direct kernel takes against a matrix with these
+        // strides.
+        let limit = |rs, cs| match (rs, cs) {
+            (_, 1) => DIRECT_ROWS_ROW_MAJOR,
+            (1, _) => DIRECT_ROWS,
+            _ => 0,
+        };
+        if d.m <= limit(rhs.rs, rhs.cs) {
             Kernel::Direct
-        } else if d.n <= DIRECT_ROWS && (lhs.rs == 1 || lhs.cs == 1) {
+        } else if d.n <= limit(lhs.cs, lhs.rs) {
             Kernel::DirectTransposed
         } else {
             Kernel::Packed

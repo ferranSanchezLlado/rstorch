@@ -26,10 +26,12 @@
 //! | `wgpu` | Portable native WebGPU |
 //! | `testing` | Test helpers: a finite-difference gradient check, and a `CountingAllocator` a test binary can install |
 //!
-//! On one machine, CPU matmul and convolution give the same bits for any thread
-//! count, with or without `rayon`. `accelerate` gives that up: Apple's library
-//! picks its own kernels and threads, so results may differ in the last bits
-//! between machines and OS releases.
+//! CPU matmul and convolution are designed and tested to give the same bits for
+//! any thread count on one machine, with or without `rayon`. This is not part of
+//! the compatibility promise: it relies on how the `matrixmultiply` dependency
+//! works internally, and results may change in the last bits between machines and
+//! between versions of either crate. `accelerate` gives it up altogether, because
+//! Apple's library picks its own kernels and threads.
 //!
 //! The `rstorch::lazy` namespace is an experimental deferred executor and is
 //! disabled unless enabled at runtime.
