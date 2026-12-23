@@ -1406,3 +1406,41 @@ fn prod_stays_finite_where_the_cpu_product_is() {
         }
     }
 }
+
+/// `gather` lets the index be smaller than `x` on the other axes. A dense index
+/// grid then steps through `x`'s rows differently than through its own.
+#[test]
+fn dense_gather_with_a_smaller_index_grid_matches_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    let run = |device: &Device, dims: &[usize], grid: &[usize]| {
+        let x = small_integers(DType::F32, dims, device).traced().unwrap();
+        let classes = dims[dims.len() - 1];
+        let ids: Vec<i64> = (0..grid.iter().product::<usize>())
+            .map(|i| (i * 5 % classes) as i64)
+            .collect();
+        let ids = Tensor::from_vec(ids, grid.to_vec(), device).unwrap();
+        let picked = x.gather(-1, &ids).unwrap();
+        let weights = small_integers(DType::F32, grid, device);
+        let loss = picked.mul(&weights).unwrap().sum_all().unwrap();
+        let grads = loss.backward().unwrap();
+        (
+            picked.to_vec::<f32>().unwrap(),
+            grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap(),
+        )
+    };
+    let cases: [(&[usize], &[usize]); 6] = [
+        (&[2, 2, 2], &[2, 1, 1]),
+        (&[3, 4, 5], &[2, 3, 7]),
+        (&[3, 4, 5], &[2, 4, 2]),
+        (&[2, 3, 2, 4], &[2, 3, 1, 4]),
+        (&[2, 2], &[1, 1]),
+        (&[6], &[9]),
+    ];
+    for (dims, grid) in cases {
+        assert_eq!(
+            run(&Device::Cpu, dims, grid),
+            run(&METAL, dims, grid),
+            "x {dims:?} index {grid:?}"
+        );
+    }
+}

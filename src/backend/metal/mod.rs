@@ -2456,9 +2456,15 @@ impl BackendOps for MetalBackend {
         let xv = metal_storage("gather", self.ordinal, x)?;
         let iv = metal_storage("gather", self.ordinal, indices)?;
         let output = output_for(&context, x.dtype(), indices.layout().num_elements())?;
+        // The fast shader takes row `r` of the index grid from row `r` of `x`,
+        // so past the leading axis the two have to have the same rows.
         let contiguous_last = axis + 1 == x.layout().rank()
             && x.layout().is_contiguous()
-            && indices.layout().is_contiguous();
+            && indices.layout().is_contiguous()
+            && x.layout().dims()[..axis]
+                .iter()
+                .skip(1)
+                .eq(indices.layout().dims()[..axis].iter().skip(1));
         let pipe = pipeline_typed(
             &context,
             if contiguous_last {

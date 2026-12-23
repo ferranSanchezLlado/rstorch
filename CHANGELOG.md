@@ -85,6 +85,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   to leak 16 bytes per rank-1 node.
 - `index_select` along axis 0 and `gather` along the last axis of a dense
   `Bool` tensor failed on Metal with a missing-shader error.
+- `gather` along the last axis with an index smaller than the source on another
+  axis read the wrong rows on Metal, and its gradient was added to the wrong
+  elements. Neither reported an error.
 
 ## [1.0.0] - 2026-09-07
 
