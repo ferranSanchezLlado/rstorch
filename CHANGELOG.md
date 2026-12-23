@@ -173,11 +173,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `index_select` on the CPU no longer panics when an empty index is a view that
+  starts past the end of its storage.
 - With the `rayon` feature, a first CPU kernel call inside a one-thread pool no
   longer keeps every later call in the process sequential.
 - CPU `gelu` keeps its digits below -3, at every float dtype. It computed
   `1 + erf(x/√2)`, which cancels there, and returned zero from -8.5 down where
-  the F32 result is still representable to about -14.
+  the F32 result is still representable to about -14 and the F64 one to -38.
 - Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
   `mul_scalar`, `div_scalar`) returns `Error::InvalidArg` for a NaN, infinite,
   or out-of-range scalar; the operator forms panic with the same message, as

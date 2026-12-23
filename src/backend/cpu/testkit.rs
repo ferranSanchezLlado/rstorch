@@ -81,7 +81,14 @@ pub(super) fn fuzzed_layout(rng: &mut Prng, dims: &[usize]) -> (Layout, usize) {
         strides.into_boxed_slice(),
         offset,
     );
-    (layout.unwrap(), len)
+    let mut layout = layout.unwrap();
+    // An axis cut to nothing at its end can leave the offset past the storage.
+    if dims.contains(&0) && rng.below(2) == 0 {
+        let strides = layout.strides().into();
+        let offset = layout.offset() + len + 1;
+        layout = Layout::from_parts(Shape::from(dims.to_vec()), strides, offset).unwrap();
+    }
+    (layout, len)
 }
 
 /// Run `check` in thread pools of the given sizes, or once without `rayon`.

@@ -864,7 +864,7 @@ mod tests {
             while dims.iter().product::<usize>() > 4000 {
                 dims[rng.below(1 + round % 5)] = 1;
             }
-            if rng.below(20) == 0 {
+            if rng.below(8) == 0 {
                 dims[rng.below(1 + round % 5)] = 0;
             }
             check_numeric_dtypes(&mut rng, &dims);

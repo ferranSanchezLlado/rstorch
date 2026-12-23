@@ -1066,7 +1066,7 @@ fn strided_kernels_match_the_cursor_on_random_layouts() {
         while dims.iter().product::<usize>() > 4000 {
             dims[rng.below(round % 7)] = 1;
         }
-        if !dims.is_empty() && rng.below(20) == 0 {
+        if !dims.is_empty() && rng.below(8) == 0 {
             dims[rng.below(round % 7)] = 0;
         }
         check_every_dtype(&mut rng, &dims);

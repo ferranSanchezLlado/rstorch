@@ -104,9 +104,15 @@ impl<'a, const L: usize> Walk<'a, L> {
 /// non-canonical stride). Broadcast axes (stride 0 with size > 1) never
 /// qualify: they repeat elements and so cannot be a straight run.
 ///
+/// A view of no elements is the empty run at 0: its own offset may lie past the
+/// end of the storage, where not even an empty slice can start.
+///
 /// Shared with the `super::index` kernels, which use it to seed an
 /// accumulator from a dense base tensor without a coordinate walk.
 pub(super) fn dense_offset(layout: &Layout) -> Option<usize> {
+    if layout.num_elements() == 0 {
+        return Some(0);
+    }
     let mut expected = 1usize;
     for (&dim, &stride) in layout.dims().iter().zip(layout.strides()).rev() {
         if dim == 1 {
@@ -863,6 +869,10 @@ mod tests {
         assert_eq!(dense_offset(&base), Some(0));
         // Narrowing the outermost axis keeps a single run, at an offset.
         assert_eq!(dense_offset(&base.narrow(0, 2, 2).unwrap()), Some(10));
+        // An empty view reads nothing, wherever it starts.
+        let past_the_end = base.narrow(0, 4, 0).unwrap().narrow(1, 1, 1).unwrap();
+        assert!(past_the_end.offset() > base.num_elements());
+        assert_eq!(dense_offset(&past_the_end), Some(0));
         // Narrowing an inner axis leaves gaps.
         assert_eq!(dense_offset(&base.narrow(1, 1, 2).unwrap()), None);
         // Transposing reorders; broadcasting repeats.
