@@ -590,13 +590,9 @@ impl DecoderTransformer {
             .lookup(token_ids, mode)?
             .add(&self.position_embedding.lookup(&positions, mode)?)?;
         // The new positions are the last rows of the full causal mask: each is
-        // blocked from what comes after it. A single one needs no mask. Built on
-        // the host because WGPU has no kernel for `Tensor::causal_mask`.
+        // blocked from what comes after it. A single one needs no mask.
         let mask = if sequence > 1 {
-            let blocked = (start..end)
-                .flat_map(|query| (0..end).map(move |key| key > query))
-                .collect::<Vec<bool>>();
-            Some(Tensor::from_vec(blocked, [sequence, end], &device)?)
+            Some(Tensor::causal_mask(end, &device)?.narrow(0, start, sequence)?)
         } else {
             None
         };
@@ -672,9 +668,8 @@ impl DecoderTransformer {
     /// `on_token` is called with the row and the id of every token as soon as it
     /// is chosen; returning [`ControlFlow::Break`] ends that row. Each row samples
     /// from its own stream, split off `rng`, so its draws do not depend on the
-    /// other rows.
-    /// See [`generate_tokens`] for the details, and to generate from another kind
-    /// of model.
+    /// other rows. See [`generate_tokens`] for the details, and to generate from
+    /// another kind of model.
     ///
     /// # Errors
     ///
