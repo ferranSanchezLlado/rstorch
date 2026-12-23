@@ -51,7 +51,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `Tensor::backward_with` and `Tensor::into_backward_with` take
   `BackwardOptions`: `with_cotangent` starts the backward pass from a given
   tensor instead of ones, and `with_anomaly_detection` stops at the first NaN or
-  infinite gradient with an `Error::NonFiniteGrad` that names the op.
+  infinite gradient with an `Error::NonFiniteGrad` that names the op. The options
+  hold the cotangent as it was given, including the graph of a traced one, until
+  they are dropped.
 - Gradients can be differentiated, to any order.
   `BackwardOptions::with_create_graph` returns traced gradients, so gradient
   penalties and other losses built from derivatives train with their

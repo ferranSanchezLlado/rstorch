@@ -27,3 +27,8 @@ fn bad_indices_are_reported() {
 fn second_order_matches_cpu() -> Result<()> {
     workloads::second_order_matches_cpu(&DEVICE)
 }
+
+#[test]
+fn transforms_report_bad_indices() -> Result<()> {
+    workloads::transforms_report_bad_indices(&DEVICE)
+}

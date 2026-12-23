@@ -116,6 +116,70 @@ fn a_straight_through_estimator_has_a_first_derivative_in_every_mode() -> Result
 }
 
 #[test]
+fn a_first_order_rule_cannot_hide_behind_a_special_cotangent() -> Result<()> {
+    // Says "no gradient" when the cotangent happens to be zero.
+    fn identity(x: &Tensor) -> Result<Tensor> {
+        Tensor::with_gradient("sparse", x, &[x], |_, g| {
+            let zero = g.abs()?.sum_all()?.item()? == 0.0;
+            Ok(vec![(!zero).then(|| g.clone())])
+        })
+    }
+    type Function = fn(&Tensor) -> Result<Tensor>;
+    // Beside a term that has a second derivative, whether or not the rule sees
+    // a zero cotangent on the way there.
+    let mixed: Function = |x| identity(&x.mul(x)?)?.add(x);
+    let dead: Function = |x| identity(&x.mul(x)?)?.mul(&x.sub(x)?)?.add(&x.pow(3.0)?);
+    let two = t(&[2.0], [1]);
+    let blocked = |result: Result<Tensor>| {
+        assert!(matches!(
+            result,
+            Err(Error::NotDifferentiable { op: "sparse", .. })
+        ));
+    };
+    assert_eq!(v(&func::vjp(identity, &two, &two)?.1), vec![2.0]);
+    blocked(func::jvp(identity, &two, &two).map(|(_, product)| product));
+    for f in [mixed, dead] {
+        blocked(func::jvp(f, &two, &two).map(|(_, product)| product));
+        blocked(func::hvp(f, &two, &two));
+        blocked(func::hessian(f, &two));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_derivative_that_lost_its_last_dependency_is_untraced() -> Result<()> {
+    let x = t(&[3.0], [1]);
+    let w = Param::new(t(&[5.0], [1]));
+    let shifted = |x: &Tensor| x.pow(2.0)?.add(&w.get(Mode::TRAIN));
+
+    // The slope 2x does not involve w, although the output did.
+    let slope = func::grad(shifted, &x)?;
+    assert_eq!(v(&slope), vec![6.0]);
+    assert!(!is_traced(&slope) && slope.traced().is_ok());
+    assert!(func::hessian(shifted, &x)?.traced().is_ok());
+    let (y, product) = func::jvp(shifted, &x, &x)?;
+    assert!(is_traced(&y) && product.traced().is_ok());
+
+    // Nor does it count that an inner transform left its own argument behind.
+    let nested = func::grad(|x| func::grad(shifted, x)?.mul(&w.get(Mode::TRAIN)), &x)?;
+    assert_eq!(v(&nested), vec![10.0]);
+    assert_eq!(v(&nested.backward()?.wrt(&w)?), vec![2.0]);
+    let nested = func::grad(
+        |x| {
+            let inner = func::grad(|z| z.mul(z)?.mul(&w.get(Mode::TRAIN)), &t(&[1.0], [1]))?;
+            x.pow(2.0)?.add(&inner)
+        },
+        &x,
+    )?;
+    assert!(nested.traced().is_ok());
+
+    // An enclosing transform is a real dependency for as long as it runs.
+    let second = func::grad(|x| func::grad(shifted, x), &x)?;
+    assert_eq!(v(&second), vec![2.0]);
+    Ok(())
+}
+
+#[test]
 fn what_does_not_depend_on_the_input_has_a_zero_derivative() -> Result<()> {
     let x = t(&[1.0, 2.0], [2]);
     let constant = t(&[3.0], [1]);

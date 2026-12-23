@@ -162,7 +162,8 @@ fn traced_gradients_release_their_graph_when_dropped() -> Result<()> {
     let hvp = || func::hvp(|x| varied_loss(x, &scale, &labels, Mode::EVAL), &x, &x);
     assert_eq!(leaked(hvp)?, 0);
 
-    // A result that depends on nothing traced keeps no graph at all.
+    // A result that depends on nothing traced keeps no graph at all, even if
+    // the function used something that was.
     let before = allocation_stats().live_bytes;
     let product = hvp()?;
     let live = allocation_stats().live_bytes - before;

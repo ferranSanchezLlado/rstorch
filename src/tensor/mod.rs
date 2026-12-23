@@ -347,19 +347,32 @@ impl Tensor {
     /// input carries a graph, neither does the result, and `backward` is
     /// dropped.
     ///
-    /// Prefer to capture [`detach`](Tensor::detach)ed copies of the tensors the
-    /// rule reads. A traced capture works and yields the same gradients, but it
+    /// # What the rule may depend on
+    ///
+    /// List every tensor that the *value* depends on differentiably in
+    /// `inputs`. One that is left out gets no gradient from this op, and
+    /// nothing can notice.
+    ///
+    /// Capture [`detach`](Tensor::detach)ed copies of the tensors the rule
+    /// reads. A traced capture yields the same first-order gradients, but it
     /// keeps the graph behind that tensor alive for as long as this op is, and
     /// makes the rule's own arithmetic record a graph that is then discarded.
+    ///
+    /// # Second derivatives
     ///
     /// The gradient this defines is first-order. A backward pass that
     /// [creates a graph](BackwardOptions::with_create_graph), and the transforms
     /// in [`func`](crate::func), can compute and use it. But the engine cannot
-    /// tell what the rule depends on, so *differentiating* that gradient is an
+    /// tell how the rule computes it, so *differentiating* that gradient with
+    /// respect to anything that `inputs` or the cotangent depend on is an
     /// [`Error::NotDifferentiable`](crate::Error::NotDifferentiable) naming
-    /// `op`, and not a second derivative that misses a term. Use
+    /// `op`, and not a second derivative that misses a term. In such a pass
+    /// `None` counts as a gradient of zero, and is guarded like any other.
+    ///
+    /// The guarantee does not reach further than `inputs`: how the gradient
+    /// depends on a tensor that was only captured goes unnoticed. Use
     /// [`with_differentiable_gradient`](Tensor::with_differentiable_gradient)
-    /// where that matters.
+    /// where second derivatives matter.
     ///
     /// # Errors
     ///
@@ -422,9 +435,7 @@ impl Tensor {
     where
         F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        autograd::with_custom_rule(op, value, inputs, |_| {
-            move |ctx, g| autograd::once_differentiable(op, ctx, g, &backward)
-        })
+        autograd::with_custom_rule(op, value, inputs, true, |_| backward)
     }
 
     /// [`with_gradient`](Tensor::with_gradient) for a gradient that can itself
@@ -434,10 +445,23 @@ impl Tensor {
     /// `backward` additionally receives the inputs, in order. It must compute
     /// the gradients from *those* tensors and `g`, with operations of this
     /// crate: when a graph is being created they are traced, and the
-    /// computation is what gets differentiated. Anything the closure captured
-    /// counts as a constant, so a captured copy of an input, or a value
-    /// computed from one in advance, would silently drop its second-order
-    /// term. The op keeps all of its inputs alive to be able to pass them.
+    /// computation is what gets differentiated. The op keeps all of its inputs
+    /// alive to be able to pass them.
+    ///
+    /// The engine relies on the rule for the rest:
+    ///
+    /// - Every tensor the gradients depend on differentiably must be one of
+    ///   `inputs`, and be read from there. A captured copy of an input, or a
+    ///   value computed from one in advance, silently drops its second-order
+    ///   term.
+    /// - Any other tensor the closure captures must be
+    ///   [`detach`](Tensor::detach)ed. A traced one is neither an input nor a
+    ///   constant: whether the result depends on it would vary with what else
+    ///   is being differentiated.
+    /// - The gradients must be linear in `g`, without a shortcut for special
+    ///   values of it. `None`, or a tensor that was not computed from `g` and
+    ///   the inputs, is a constant to the next backward pass, and
+    ///   [`func::jvp`](crate::func::jvp) differentiates with respect to `g`.
     ///
     /// Everything else, errors included, is as for
     /// [`with_gradient`](Tensor::with_gradient).
@@ -480,7 +504,7 @@ impl Tensor {
             + Sync
             + 'static,
     {
-        autograd::with_custom_rule(op, value, inputs, |_| {
+        autograd::with_custom_rule(op, value, inputs, false, |_| {
             let saved: Vec<Saved> = inputs
                 .iter()
                 .enumerate()

@@ -56,10 +56,10 @@
 //!   and operands that are only compared.
 //! - A closure that calls a kernel directly wraps the result in [`record`] like
 //!   any other op (`sum_to`, the convolution gradients, `index_add`).
-//! - A rule the engine cannot see into is run on detached values, and
-//!   [`once_differentiable`] ties its answer to everything it may depend on
-//!   with a node that fails when it is differentiated. The gradient can be
-//!   used, but never passes for a constant.
+//! - A rule the engine cannot see into is run on detached values, and its
+//!   answer for every input, `None` included, is tied to all it may depend on
+//!   with a node that fails when it is differentiated ([`with_custom_rule`]).
+//!   The gradient can be used, but never passes for a constant.
 //!
 //! The new nodes point at the old graph, never the other way round, so a traced
 //! gradient keeps the graph it came from alive and forms no cycle with it.
@@ -68,9 +68,10 @@
 //!
 //! The [`func`](crate::func) transforms differentiate with respect to one
 //! tensor, made by [`fork`], and [`pull`] walks only the nodes that lead to it.
-//! A fork of an untraced tensor is a leaf without a key. Results that are still
-//! traced for another reason may lead back to it, and an ordinary walk prunes
-//! such paths, since no gradient is wanted there any more.
+//! A fork of an untraced tensor is a leaf without a key, and a live one only
+//! while the transform runs. [`settle`] detaches a result that leads to no live
+//! leaf. One that is traced for another reason may still lead back to a dead
+//! leaf, and an ordinary walk prunes such paths.
 
 use crate::device::Device;
 use crate::dtype::DType;
@@ -80,8 +81,8 @@ use crate::tensor::Tensor;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// A stable identity for one gradient slot: either a
 /// [`Param`](crate::nn::Param) leaf or a [`traced`]-created input leaf.
@@ -253,12 +254,40 @@ pub(crate) struct Node {
     /// The public op name that created this node (for diagnostics); on a leaf,
     /// the method that hands it out.
     op: &'static str,
-    /// Set on **leaf** nodes (from [`make_leaf`]); `None` on interior nodes.
-    key: Option<GradKey>,
+    /// What kind of leaf it is; `None` on interior nodes.
+    leaf: Option<Leaf>,
     /// Parent nodes, one slot per input (`None` = a non-traced input).
     inputs: Vec<Option<Arc<Node>>>,
     /// The backward closure; `None` on leaves.
     backward: Option<BackwardFn>,
+}
+
+/// A node without parents, where a graph starts.
+enum Leaf {
+    /// From [`make_leaf`]: gradients are reported under the key.
+    Keyed(GradKey),
+    /// The argument of a [`func`](crate::func) transform, from [`fork`]. The
+    /// token lives as long as the transform runs.
+    Argument(Weak<()>),
+}
+
+impl Node {
+    fn key(&self) -> Option<GradKey> {
+        match self.leaf {
+            Some(Leaf::Keyed(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a leaf that anyone can still differentiate with respect
+    /// to.
+    fn is_live_leaf(&self) -> bool {
+        match &self.leaf {
+            Some(Leaf::Keyed(_)) => true,
+            Some(Leaf::Argument(transform)) => transform.strong_count() > 0,
+            None => false,
+        }
+    }
 }
 
 /// Identity of a node: the address of its `Arc` allocation.
@@ -383,7 +412,7 @@ where
     });
     let node = Arc::new(Node {
         op,
-        key: None,
+        leaf: None,
         inputs: parents,
         backward: Some(Box::new(backward)),
     });
@@ -394,10 +423,18 @@ where
 /// [`record`] around a rule this crate did not write, whose every answer is
 /// therefore checked against the input it is for before the engine accumulates
 /// it.
+///
+/// A rule that is `once` differentiable sees detached values in a walk that
+/// creates a graph, and each gradient becomes the output of a node over the
+/// inputs of the op and the cotangent. A later walk that reaches the node fails
+/// with [`Error::NotDifferentiable`]. That goes for `None` too, as an explicit
+/// zero: the rule may return it for this cotangent only, and `func::jvp`
+/// differentiates at a cotangent of its own choosing.
 pub(crate) fn with_custom_rule<F>(
     op: &'static str,
     value: &Tensor,
     inputs: &[&Tensor],
+    once: bool,
     build: impl FnOnce(&BackwardCtx<'_>) -> F,
 ) -> Result<Tensor>
 where
@@ -420,7 +457,12 @@ where
             .map(|t| (t.shape().clone(), t.dtype(), t.device()))
             .collect();
         move |ctx, g| {
-            let grads = backward(ctx, g)?;
+            let opaque = once && ctx.creates_graph();
+            let mut grads = if opaque {
+                backward(ctx, &g.untraced())?
+            } else {
+                backward(ctx, g)?
+            };
             if grads.len() != expected.len() {
                 return Err(Error::InvalidArg {
                     op,
@@ -438,43 +480,26 @@ where
                     require_like(op, grad, shape, *dtype, *device)?;
                 }
             }
+            if opaque {
+                let sources: Vec<_> = [ctx.parents, &[g.node().cloned()]].concat();
+                for (i, (grad, (shape, dtype, device))) in
+                    grads.iter_mut().zip(&expected).enumerate()
+                {
+                    if !ctx.needs(i) {
+                        continue;
+                    }
+                    let value = match grad.take() {
+                        Some(grad) => grad.detach(),
+                        None => Tensor::zeros(shape.clone(), *dtype, device)?,
+                    };
+                    *grad = Some(record_on(op, value, sources.clone(), |_| {
+                        move |_, _| Err(Error::NotDifferentiable { op })
+                    }));
+                }
+            }
             Ok(grads)
         }
     }))
-}
-
-/// The answer of `rule`, which the engine knows nothing about, to the cotangent
-/// `g` of the op named `op`.
-///
-/// In a walk that creates a graph the rule still sees detached values, and each
-/// gradient becomes the output of a node over all that it may depend on, the
-/// inputs of the op and `g`. A later walk that reaches the node fails with
-/// [`Error::NotDifferentiable`].
-pub(crate) fn once_differentiable(
-    op: &'static str,
-    ctx: &BackwardCtx<'_>,
-    g: &Tensor,
-    rule: impl FnOnce(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>>,
-) -> Result<Vec<Option<Tensor>>> {
-    if !ctx.creates_graph() {
-        return rule(ctx, g);
-    }
-    let sources: Vec<_> = ctx
-        .parents
-        .iter()
-        .cloned()
-        .chain([g.node().cloned()])
-        .collect();
-    let opaque = |gradient: Tensor| {
-        record_on(op, gradient.detach(), sources.clone(), |_| {
-            move |_, _| Err(Error::NotDifferentiable { op })
-        })
-    };
-    let gradients = rule(ctx, &g.untraced())?;
-    Ok(gradients
-        .into_iter()
-        .map(|gradient| gradient.map(opaque))
-        .collect())
 }
 
 /// Check that a caller-supplied cotangent has exactly the metadata of the
@@ -516,7 +541,7 @@ pub(crate) fn require_like(
 pub(crate) fn make_leaf(op: &'static str, value: Tensor, key: GradKey) -> Tensor {
     let node = Arc::new(Node {
         op,
-        key: Some(key),
+        leaf: Some(Leaf::Keyed(key)),
         inputs: Vec::new(),
         backward: None,
     });
@@ -594,7 +619,9 @@ impl BackwardOptions {
     }
 
     /// Start the walk from `cotangent` instead of ones, so that it computes
-    /// the gradient of `sum(output · cotangent)`.
+    /// `Jᵀ·cotangent`, where `J` is the Jacobian of the output. For a cotangent
+    /// that does not depend on the inputs, that is the gradient of
+    /// `sum(output · cotangent)`; how one does depend on them is not included.
     ///
     /// It must have the shape, dtype and device of the tensor `backward_with`
     /// is called on.
@@ -668,7 +695,7 @@ impl BackwardOptions {
     ///
     /// Every operation of this crate can be differentiated again, to any order.
     /// The gradient of one defined with [`Tensor::with_gradient`] can be used
-    /// but not differentiated: the backward pass that tries to is an
+    /// but not differentiated: a backward pass that tries to is an
     /// [`Error::NotDifferentiable`](crate::Error::NotDifferentiable) naming the
     /// operation. Define it with
     /// [`Tensor::with_differentiable_gradient`](crate::Tensor::with_differentiable_gradient)
@@ -677,18 +704,14 @@ impl BackwardOptions {
     /// # Cost and accuracy
     ///
     /// Every gradient computation saves what differentiating it takes, like a
-    /// second forward pass. Two operations need noticeably more than their
-    /// ordinary gradient: [`prod`](crate::Tensor::prod), already in this
-    /// backward pass, and [`max_pool2d`](crate::Tensor::max_pool2d), in the
-    /// next one.
+    /// second forward pass. [`prod`](crate::Tensor::prod) needs noticeably more
+    /// than its ordinary gradient.
     ///
     /// The gradients agree with the ordinary ones up to rounding, not always
-    /// bit for bit: [`gelu`](crate::Tensor::gelu),
-    /// [`prod`](crate::Tensor::prod) and [`LayerNorm`](crate::nn::LayerNorm)
-    /// take a formula that can be differentiated. In `F32` the difference stays
-    /// within about 1e-5 of the largest entry of the gradient. An entry that is
-    /// tiny next to it can differ by a few percent of itself, such as the slope
-    /// of `gelu` far below zero.
+    /// bit for bit: [`prod`](crate::Tensor::prod) and
+    /// [`LayerNorm`](crate::nn::LayerNorm) take a formula that can be
+    /// differentiated. In `F32` the difference stays within about 1e-5 of the
+    /// largest entry of the gradient.
     ///
     /// # Examples
     ///
@@ -770,7 +793,9 @@ pub(crate) fn backward(op: &'static str, t: Tensor, options: &BackwardOptions) -
 /// to. It continues the graph of a traced `x`, so what is computed from it can
 /// still be differentiated with respect to whatever `x` came from, while being
 /// a different node: another use of `x` is not a use of the fork.
-pub(crate) fn fork(x: &Tensor) -> Tensor {
+///
+/// `transform` is held by the transform that asks, for as long as it runs.
+pub(crate) fn fork(x: &Tensor, transform: &Arc<()>) -> Tensor {
     const OP: &str = "func input";
     if x.node().is_some() {
         return record(OP, x.detach(), &[x], |_| {
@@ -779,7 +804,7 @@ pub(crate) fn fork(x: &Tensor) -> Tensor {
     }
     let node = Arc::new(Node {
         op: OP,
-        key: None,
+        leaf: Some(Leaf::Argument(Arc::downgrade(transform))),
         inputs: Vec::new(),
         backward: None,
     });
@@ -816,7 +841,20 @@ pub(crate) fn depends_beyond(y: &Tensor, input: &Tensor) -> bool {
     !target.inputs.is_empty()
         || topological_order(Arc::clone(root), Some(target))
             .iter()
-            .any(|node| node.inputs.is_empty() && !Arc::ptr_eq(node, target))
+            .any(|node| node.is_live_leaf() && !Arc::ptr_eq(node, target))
+}
+
+/// `t`, detached if its graph leads to nothing that anyone can still
+/// differentiate with respect to: only to arguments of finished transforms.
+pub(crate) fn settle(t: Tensor) -> Tensor {
+    let is_live = |root: &Arc<Node>| {
+        let order = topological_order(Arc::clone(root), None);
+        order.iter().any(|node| node.is_live_leaf())
+    };
+    match t.node() {
+        Some(root) if !is_live(root) => t.detach(),
+        _ => t,
+    }
 }
 
 /// What one walk found: the cotangent of every leaf, or that of the one target.
@@ -907,7 +945,7 @@ fn walk(
             gradients.target = Some(cotangent);
             continue;
         }
-        if let Some(key) = node.key {
+        if let Some(key) = node.key() {
             // Leaves have no parents and no backward closure. Two of them
             // share a key when a parameter was `set` between two reads.
             let summed = accumulate(op, &mut gradients.leaves, key, cotangent)?;
@@ -996,8 +1034,8 @@ fn walk(
 /// `target`, or without one, those that lead to a leaf with a key. `None` when
 /// that is all of them, which is every walk that no [`fork`] is involved in.
 fn wanted_nodes(order: &[Arc<Node>], target: Option<&Arc<Node>>) -> Option<HashSet<usize>> {
-    let keyless = |node: &Arc<Node>| node.key.is_none() && node.inputs.is_empty();
-    if target.is_none() && !order.iter().any(keyless) {
+    let is_argument = |node: &Arc<Node>| matches!(node.leaf, Some(Leaf::Argument(_)));
+    if target.is_none() && !order.iter().any(is_argument) {
         return None;
     }
     let mut wanted = HashSet::new();
@@ -1005,7 +1043,7 @@ fn wanted_nodes(order: &[Arc<Node>], target: Option<&Arc<Node>>) -> Option<HashS
     for node in order.iter().rev() {
         let is_end = match target {
             Some(target) => Arc::ptr_eq(target, node),
-            None => node.key.is_some(),
+            None => node.key().is_some(),
         };
         let mut parents = node.inputs.iter().flatten();
         if is_end || parents.any(|parent| wanted.contains(&node_id(parent))) {
@@ -1400,6 +1438,9 @@ impl Grads {
     /// within budget leaves the gradients untouched. The norm itself is
     /// [`norm`](Self::norm).
     ///
+    /// Traced gradients (see [`BackwardOptions::with_create_graph`]) stay
+    /// differentiable, through the norm they were divided by as well.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidArg`] (`op: "clip_norm"`) if `max_norm` is not finite
@@ -1423,12 +1464,43 @@ impl Grads {
         if norm <= max_norm {
             return Ok(self);
         }
+        if self.grads.values().any(|grad| grad.value.node().is_some()) {
+            return self.clip_traced(norm, max_norm);
+        }
         let factor = max_norm / norm;
         if factor.is_normal() {
             self.scale(factor)
         } else {
             self.scale(1.0 / norm)?.scale(max_norm)
         }
+    }
+
+    /// [`clip_norm`](Self::clip_norm) of traced gradients whose `norm` is above
+    /// `max_norm`, as recorded ops: every clipped gradient depends on every
+    /// other one through the norm.
+    fn clip_traced(self, norm: f64, max_norm: f64) -> Result<Grads> {
+        // Dividing by a constant near the norm keeps the squares in range, and
+        // cancels, so that it leaves no trace in the derivative.
+        let mut unit = self.scale(1.0 / norm)?;
+        // One dtype and device to sum in, wide enough for all of them.
+        let values = || unit.grads.values().map(|grad| &grad.value);
+        let Some(home) = values().max_by_key(|value| value.dtype() == DType::F64) else {
+            return Ok(unit);
+        };
+        let (dtype, device) = (home.dtype(), home.device());
+        let mut total = Tensor::zeros((), dtype, &device)?;
+        for value in values() {
+            let squares = value.mul(value)?.sum_all()?;
+            total = total.add(&squares.to_device(&device)?.to_dtype(dtype)?)?;
+        }
+        let relative = total.sqrt()?;
+        for grad in unit.grads.values_mut() {
+            let value = &grad.value;
+            let relative = relative.to_dtype(value.dtype())?;
+            let relative = relative.to_device(&value.device())?;
+            grad.value = value.div(&relative)?.mul_scalar(max_norm)?;
+        }
+        Ok(unit)
     }
 
     /// The global L2 norm, shared by [`norm`](Self::norm) and
@@ -1521,7 +1593,7 @@ impl Grads {
     ///   traced leaf that never reached the differentiated tensor.
     pub fn wrt_input(&self, input: &Tensor) -> Result<Tensor> {
         let node = input.node().ok_or(Error::NotTraced { op: "wrt_input" })?;
-        let key = node.key.ok_or_else(|| Error::InvalidArg {
+        let key = node.key().ok_or_else(|| Error::InvalidArg {
             op: "wrt_input",
             msg: format!(
                 "expected the leaf returned by traced(), got the output of `{}`",

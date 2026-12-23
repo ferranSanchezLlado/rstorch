@@ -6,7 +6,6 @@ use crate::backend::launches;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::nn::{Mode, Param};
-use std::sync::Weak;
 
 const CPU: Device = Device::Cpu;
 
@@ -75,7 +74,7 @@ fn make_leaf_shares_storage_and_carries_the_key() {
     let value = t(&[1.0, 2.0, 3.0], [3]);
     let key = GradKey::fresh();
     let leaf = make_leaf("traced", value.clone(), key);
-    assert_eq!(leaf.node().unwrap().key, Some(key));
+    assert_eq!(leaf.node().unwrap().key(), Some(key));
     assert_eq!(v(&leaf), v(&value));
     assert_eq!(leaf.dims(), value.dims());
 }
@@ -791,12 +790,88 @@ fn an_optimizer_step_does_not_keep_the_graph_of_a_traced_gradient() {
 }
 
 #[test]
+fn clipping_traced_gradients_is_differentiated_through_the_norm() {
+    let x = Tensor::from_vec(vec![2.0f64], [1], &CPU).unwrap();
+    let (x, y) = (
+        x.traced().unwrap(),
+        x.mul_scalar(1.5).unwrap().traced().unwrap(),
+    );
+    let f64s = |t: &Tensor| t.to_vec::<f64>().unwrap();
+    let clipped = |loss: &Tensor, max_norm| {
+        let grads = loss.backward_with(&create_graph()).unwrap();
+        grads.clip_norm(max_norm).unwrap()
+    };
+    let square = |t: &Tensor| t.mul(t).unwrap();
+
+    // One gradient clips to its sign, whose derivative is zero.
+    let sign = clipped(&square(&x), 1.0).wrt_input(&x).unwrap();
+    assert_eq!(f64s(&sign), vec![1.0]);
+    let second = sign.backward().unwrap().wrt_input(&x).unwrap();
+    assert!(f64s(&second)[0].abs() < 1e-15);
+
+    // Two depend on each other: with gradients (2x, 2y) = (4, 6), the first
+    // clips to x/√(x² + y²), at whatever magnitude.
+    for scale in [1.0, 1e-200, 1e200] {
+        let loss = square(&x)
+            .add(&square(&y))
+            .unwrap()
+            .mul_scalar(scale)
+            .unwrap();
+        let norm = 13f64.sqrt();
+        let grads = clipped(&loss, scale);
+        let dx = grads.wrt_input(&x).unwrap();
+        assert!((f64s(&dx)[0] / (scale * 2.0 / norm) - 1.0).abs() < 1e-14);
+        let second = dx.backward().unwrap();
+        let [dxx, dxy] = [&x, &y].map(|t| f64s(&second.wrt_input(t).unwrap())[0] / scale);
+        assert!((dxx - 9.0 / norm.powi(3)).abs() < 1e-13, "{dxx}");
+        assert!((dxy + 6.0 / norm.powi(3)).abs() < 1e-13, "{dxy}");
+    }
+
+    // Within budget nothing is divided.
+    let kept = clipped(&square(&x), 10.0).wrt_input(&x).unwrap();
+    let second = kept.backward().unwrap().wrt_input(&x).unwrap();
+    assert_eq!(f64s(&second), vec![2.0]);
+
+    // The norm depends on every gradient, one of an opaque rule included.
+    let opaque = Tensor::with_gradient("opaque", &y, &[&y], |_, g| Ok(vec![Some(g.clone())]));
+    let loss = square(&x).add(&opaque.unwrap()).unwrap();
+    let dx = clipped(&loss, 1.0).wrt_input(&x).unwrap();
+    assert!(matches!(
+        dx.backward(),
+        Err(Error::NotDifferentiable { op: "opaque" })
+    ));
+}
+
+#[test]
+fn clipping_traced_gradients_of_several_dtypes() {
+    let narrow = t(&[3.0], [1]).traced().unwrap();
+    let wide = Tensor::from_vec(vec![4.0f64], [1], &CPU)
+        .unwrap()
+        .traced()
+        .unwrap();
+    let grads = |options: &BackwardOptions| {
+        let half = |t: &Tensor| t.mul(t).unwrap().mul_scalar(0.5).unwrap();
+        let first = half(&narrow).backward_with(options).unwrap();
+        first
+            .merge(half(&wide).backward_with(options).unwrap())
+            .unwrap()
+    };
+    for options in [BackwardOptions::new(), create_graph()] {
+        let clipped = grads(&options).clip_norm(1.0).unwrap();
+        assert!((v(&clipped.wrt_input(&narrow).unwrap())[0] - 0.6).abs() < 1e-6);
+        let wide = clipped.wrt_input(&wide).unwrap().to_vec::<f64>().unwrap();
+        assert!((wide[0] - 0.8).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn a_transform_walks_only_towards_its_input() {
     let x = t(&[0.1, 0.2, 0.3, 0.4], [2, 2]);
     let w = Param::new(t(&[1.0, -1.0, 0.5, 2.0], [2, 2]));
     let matmuls = |log: Vec<String>| log.iter().filter(|k| *k == "matmul").count();
 
-    let input = fork(&x);
+    let transform = Arc::new(());
+    let input = fork(&x, &transform);
     let y = input.matmul(&w.get(Mode::TRAIN)).unwrap().tanh().unwrap();
     assert!(depends_beyond(&y, &input));
     let (slope, log) = launches::during(|| pull("test", &y, &input, None, true).unwrap().unwrap());
@@ -1197,7 +1272,7 @@ fn identity_chain(depth: usize) -> (Tensor, Weak<Node>) {
     let value = Tensor::full((), 1.0, DType::F32, &CPU).unwrap();
     let leaf = Arc::new(Node {
         op: "leaf",
-        key: Some(GradKey::fresh()),
+        leaf: Some(Leaf::Keyed(GradKey::fresh())),
         inputs: Vec::new(),
         backward: None,
     });
@@ -1206,7 +1281,7 @@ fn identity_chain(depth: usize) -> (Tensor, Weak<Node>) {
     for _ in 0..depth {
         head = Arc::new(Node {
             op: "identity",
-            key: None,
+            leaf: None,
             inputs: vec![Some(head)],
             backward: Some(Box::new(|_, g: &Tensor| Ok(vec![Some(g.clone())]))),
         });

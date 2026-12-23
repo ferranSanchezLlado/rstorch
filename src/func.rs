@@ -80,10 +80,11 @@
 //! functions, and differentiating a result, are an
 //! [`Error::NotDifferentiable`] if they involve its second derivative.
 
-use crate::autograd::{depends_beyond, fork, pull, require_like};
+use crate::autograd::{depends_beyond, fork, pull, require_like, settle};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
+use std::sync::Arc;
 
 /// The gradient of the single-element output of `f` at `x`, with `x`'s shape.
 ///
@@ -111,7 +112,8 @@ where
 {
     const OP: &str = "func::grad";
     let applied = Applied::scalar(OP, f, x)?;
-    applied.pull(&applied.y, None, applied.keep)
+    let gradient = applied.pull(&applied.y, None, applied.keep)?;
+    Ok(applied.finish(gradient))
 }
 
 /// The value `f(x)` and the vector-Jacobian product `vᵀ·J`, where `J` is the
@@ -145,7 +147,9 @@ where
     require_like(OP, v, y.shape(), y.dtype(), y.device())?;
     let keep = applied.keep || v.node().is_some();
     let product = applied.pull(y, Some(v), keep)?;
-    Ok((applied.value(), product))
+    let y = applied.y.clone();
+    drop(applied);
+    Ok((settle(y), settle(product)))
 }
 
 /// The value `f(x)` and the Jacobian-vector product `J·v`, where `J` is the
@@ -185,8 +189,9 @@ where
     let y = &applied.y;
     let keep = applied.keep || v.node().is_some();
     // vjp(u) = uᵀ·J is linear in u, so its derivative does not depend on where
-    // it is taken, and pulling v back through it gives J·v.
-    let u = fork(&y.zeros_like()?);
+    // it is taken, and pulling v back through it gives J·v. Zero would do, but
+    // invites a custom rule to take a shortcut.
+    let u = fork(&y.ones_like()?, &applied.running);
     let product = match pull(OP, y, &applied.input, Some(&u), true)? {
         Some(vjp) => pull(OP, &vjp, &u, Some(v), keep)?,
         None => None,
@@ -195,7 +200,9 @@ where
         Some(product) => product,
         None => y.zeros_like()?.inheriting_checks(y)?,
     };
-    Ok((applied.value(), product))
+    let y = applied.y.clone();
+    drop(applied);
+    Ok((settle(y), settle(product)))
 }
 
 /// The Hessian-vector product `H·v`, where `H` is the matrix of second
@@ -216,7 +223,8 @@ where
     require_like(OP, v, x.shape(), x.dtype(), x.device())?;
     let applied = Applied::scalar(OP, f, x)?;
     let slope = applied.pull(&applied.y, None, true)?;
-    applied.pull(&slope, Some(v), applied.keep || v.node().is_some())
+    let product = applied.pull(&slope, Some(v), applied.keep || v.node().is_some())?;
+    Ok(applied.finish(product))
 }
 
 /// The full Jacobian of `f` at `x`, shaped as the output's dimensions followed
@@ -245,7 +253,8 @@ where
     F: FnOnce(&Tensor) -> Result<Tensor>,
 {
     let applied = Applied::new("func::jacobian", f, x)?;
-    applied.jacobian_of(&applied.y)
+    let jacobian = applied.jacobian_of(&applied.y)?;
+    Ok(applied.finish(jacobian))
 }
 
 /// The full Hessian at `x` of `f`, whose output has a single element, shaped as
@@ -277,17 +286,20 @@ where
 {
     let applied = Applied::scalar("func::hessian", f, x)?;
     let slope = applied.pull(&applied.y, None, true)?;
-    applied.jacobian_of(&slope)
+    let hessian = applied.jacobian_of(&slope)?;
+    Ok(applied.finish(hessian))
 }
 
 /// `f` applied to a fork of its argument.
 struct Applied {
     op: &'static str,
+    /// Held while the transform runs, which is how long `input` is of use.
+    running: Arc<()>,
     /// What to differentiate with respect to.
     input: Tensor,
     y: Tensor,
     /// Whether `y` depends on anything traced besides `input`, so that results
-    /// have to stay differentiable.
+    /// may have to stay differentiable.
     keep: bool,
 }
 
@@ -307,11 +319,18 @@ impl Applied {
             })
         };
         require_float("input", x.dtype())?;
-        let input = fork(x);
+        let running = Arc::new(());
+        let input = fork(x, &running);
         let y = f(&input)?;
         require_float("output of the function", y.dtype())?;
         let keep = depends_beyond(&y, &input);
-        Ok(Applied { op, input, y, keep })
+        Ok(Applied {
+            op,
+            running,
+            input,
+            y,
+            keep,
+        })
     }
 
     fn scalar(
@@ -332,13 +351,11 @@ impl Applied {
         Ok(applied)
     }
 
-    /// The value of `f`, without a graph that only leads to `input`.
-    fn value(&self) -> Tensor {
-        if self.keep {
-            self.y.clone()
-        } else {
-            self.y.detach()
-        }
+    /// End the transform and hand out its `result`, without a graph if that
+    /// only led to `input`.
+    fn finish(self, result: Tensor) -> Tensor {
+        drop(self);
+        settle(result)
     }
 
     /// The gradient of `sum(y · seed)` in the input, zero if there is none.
@@ -355,7 +372,8 @@ impl Applied {
         let dims = [y.dims(), self.input.dims()].concat();
         let rows = y.num_elements();
         if rows == 0 || y.node().is_none() {
-            return Tensor::zeros(dims, self.input.dtype(), &self.input.device());
+            let (dtype, device) = (self.input.dtype(), self.input.device());
+            return Tensor::zeros(dims, dtype, &device)?.inheriting_checks(y);
         }
         let device = y.device();
         let positions = Tensor::index_range(rows, &device)?;

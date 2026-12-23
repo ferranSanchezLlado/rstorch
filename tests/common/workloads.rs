@@ -365,6 +365,39 @@ pub(crate) fn transformer_matches_cpu(device: &Device) -> Result<()> {
     assert_matches_cpu(run_transformer, device)
 }
 
+/// A transform must report an index out of range that its function used, also
+/// where the derivative is a zero that nothing was computed for.
+pub(crate) fn transforms_report_bad_indices(device: &Device) -> Result<()> {
+    let _exclusive = exclusive();
+    let x = Tensor::ones([2], DType::F32, device)?;
+    let indices = Tensor::from_vec(vec![7i64], [1], device)?;
+    let linear = |x: &Tensor| x.index_select(0, &indices)?.sum_all();
+    let constant = |x: &Tensor| linear(&x.detach());
+    let read = |t: Result<Tensor>| t.and_then(|t| t.to_vec::<f32>());
+    let product = |pair: Result<(Tensor, Tensor)>| read(pair.map(|(_, product)| product));
+    let seed = Tensor::ones((), DType::F32, device)?;
+    for (name, result) in [
+        ("grad", read(func::grad(linear, &x))),
+        ("vjp", product(func::vjp(linear, &x, &seed))),
+        ("jvp", product(func::jvp(linear, &x, &x))),
+        ("hvp", read(func::hvp(linear, &x, &x))),
+        ("jacobian", read(func::jacobian(linear, &x))),
+        ("hessian", read(func::hessian(linear, &x))),
+        ("grad, constant", read(func::grad(constant, &x))),
+        ("vjp, constant", product(func::vjp(constant, &x, &seed))),
+        ("jvp, constant", product(func::jvp(constant, &x, &x))),
+        ("hvp, constant", read(func::hvp(constant, &x, &x))),
+        ("jacobian, constant", read(func::jacobian(constant, &x))),
+        ("hessian, constant", read(func::hessian(constant, &x))),
+    ] {
+        assert!(
+            matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })),
+            "{device}, {name}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Second derivatives, which take the backward rules through paths that a
 /// first-order pass has no use for: Hessian-vector products of one function per
 /// family of rule, and the parameter gradients of a gradient penalty.
@@ -436,7 +469,9 @@ pub(crate) fn second_order_matches_cpu(device: &Device) -> Result<()> {
         let x = x.to_device(device)?;
         let score = model.forward(&x, Mode::TRAIN)?.mean_all()?;
         let slope = func::grad(|x| model.forward(x, Mode::TRAIN)?.sum_all(), &x)?;
-        let penalty = slope.norm(1, 2.0)?.sub_scalar(1.0)?.pow(2.0)?.mean_all()?;
+        let excess = slope.norm(1, 2.0)?.sub_scalar(1.0)?;
+        // Not `pow`, which CUDA has no kernel for.
+        let penalty = excess.mul(&excess)?.mean_all()?;
         let grads = score.add(&penalty)?.into_backward()?;
         gradients(&mut model, grads)
     };
