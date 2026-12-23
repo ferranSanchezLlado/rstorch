@@ -986,10 +986,12 @@ mod tests {
         let context = config().max_seq_len();
         for device in devices() {
             let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(4)).unwrap();
-            model.to_device(&device).unwrap();
             let ids: Vec<i64> = (0..2 * context as i64).map(|i| (i * i + 4) % 11).collect();
-            let ids = Tensor::from_vec(ids, [2, context], &device).unwrap();
+            let ids = Tensor::from_vec(ids, [2, context], &CPU).unwrap();
+            // On the CPU, because WGPU cannot run the uncached pass.
             let full = model.logits(&ids, Mode::EVAL).unwrap();
+            model.to_device(&device).unwrap();
+            let ids = ids.to_device(&device).unwrap();
             let at = |position: usize| full.narrow(1, position, 1).unwrap();
 
             for prompt_len in [1, 2, context - 1, context] {
