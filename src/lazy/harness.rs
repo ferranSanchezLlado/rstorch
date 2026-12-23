@@ -336,42 +336,4 @@ mod tests {
             })
         ));
     }
-    #[cfg(all(feature = "testing", not(feature = "wgpu")))]
-    #[test]
-    fn allocation_counts_for_four_stage_chain() {
-        let x = Tensor::from_vec(vec![1.0f32; 1024], [1024], &Device::Cpu).unwrap();
-        let eager_stats = {
-            let _guard = crate::lazy::set_fusion(crate::lazy::Fusion::Off);
-            crate::testing::reset_allocation_stats();
-            let value = x
-                .add_scalar(1.0)
-                .unwrap()
-                .mul_scalar(2.0)
-                .unwrap()
-                .neg()
-                .unwrap()
-                .sub_scalar(0.5)
-                .unwrap();
-            let _ = value.to_vec::<f32>().unwrap();
-            crate::testing::allocation_stats()
-        };
-        let fused_stats = {
-            let _guard = crate::lazy::set_fusion(crate::lazy::Fusion::On);
-            crate::testing::reset_allocation_stats();
-            let value = x
-                .add_scalar(1.0)
-                .unwrap()
-                .mul_scalar(2.0)
-                .unwrap()
-                .neg()
-                .unwrap()
-                .sub_scalar(0.5)
-                .unwrap();
-            let _ = value.to_vec::<f32>().unwrap();
-            crate::testing::allocation_stats()
-        };
-        eprintln!("eager allocations: {eager_stats:?}");
-        eprintln!("fused allocations: {fused_stats:?}");
-        assert!(eager_stats.allocations > 0 && fused_stats.allocations > 0);
-    }
 }

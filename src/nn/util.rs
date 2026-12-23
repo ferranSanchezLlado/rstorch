@@ -38,7 +38,7 @@ use crate::error::{Error, Result};
 use crate::nn::Module;
 use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut};
 use crate::tensor::Tensor;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Total number of scalar elements across all **trainable parameters** of
 /// `module` (buffers are excluded).
@@ -141,6 +141,23 @@ pub(crate) fn state_dict<M: Module + ?Sized>(module: &M) -> Result<StateDict> {
 ///
 /// Nothing is swapped unless every check passes.
 pub(crate) fn load_state_dict<M: Module + ?Sized>(module: &mut M, state: &StateDict) -> Result<()> {
+    load_entries(module, state, false)
+}
+
+/// [`load_state_dict`] for a `state` that may omit paths. An omitted leaf is
+/// not written at all, so a buffer also keeps its autograd history.
+pub(crate) fn load_partial_state_dict<M: Module + ?Sized>(
+    module: &mut M,
+    state: &StateDict,
+) -> Result<()> {
+    load_entries(module, state, true)
+}
+
+fn load_entries<M: Module + ?Sized>(
+    module: &mut M,
+    state: &StateDict,
+    partial: bool,
+) -> Result<()> {
     const OP: &str = "load_state_dict";
     // The current values double as the schema every incoming value must match.
     let current = mapped(OP, module, |t| Ok(t.clone()))?;
@@ -159,8 +176,13 @@ pub(crate) fn load_state_dict<M: Module + ?Sized>(module: &mut M, state: &StateD
         }
     }
 
+    let mut kept = BTreeSet::new();
     for (path, target) in &current {
         let Some(entry) = state.entries.get(path) else {
+            if partial {
+                kept.insert(path.clone());
+                continue;
+            }
             return Err(Error::invalid_arg(
                 OP,
                 format!("missing key `{path}` in state dict (expected by the target module)"),
@@ -212,12 +234,10 @@ pub(crate) fn load_state_dict<M: Module + ?Sized>(module: &mut M, state: &StateD
     let values = current
         .into_iter()
         .map(|(path, target)| {
-            let value = state
-                .entries
-                .get(&path)
-                .expect("load_state_dict validated every current path")
-                .value
-                .clone();
+            let value = match state.entries.get(&path) {
+                Some(entry) => entry.value.clone(),
+                None => target.value,
+            };
             (
                 path,
                 Mapped {
@@ -227,7 +247,7 @@ pub(crate) fn load_state_dict<M: Module + ?Sized>(module: &mut M, state: &StateD
             )
         })
         .collect();
-    commit(OP, module, &values)
+    commit(OP, module, &values, &kept)
 }
 
 /// Move every parameter and buffer of `module` to `device` (constructors
@@ -249,7 +269,7 @@ pub(crate) fn load_state_dict<M: Module + ?Sized>(module: &mut M, state: &StateD
 pub(crate) fn to_device<M: Module + ?Sized>(module: &mut M, device: &Device) -> Result<()> {
     const OP: &str = "to_device";
     let values = mapped(OP, module, |t| t.to_device(device))?;
-    commit(OP, module, &values)
+    commit(OP, module, &values, &BTreeSet::new())
 }
 
 /// Cast every **floating-point** parameter and buffer of `module` to `dtype`
@@ -291,7 +311,7 @@ pub(crate) fn to_dtype<M: Module + ?Sized>(module: &mut M, dtype: DType) -> Resu
             Ok(t.clone())
         }
     })?;
-    commit(OP, module, &values)
+    commit(OP, module, &values, &BTreeSet::new())
 }
 
 /// The discoverable, method-call spelling of this module's five model-level
@@ -654,7 +674,8 @@ fn mapped<M: Module + ?Sized>(
 }
 
 /// The commit half: validate and write `values` through one final mutable
-/// walk. Every leaf is checked again immediately before its replacement is
+/// walk, except that the leaves in `kept` are checked but not written. Every
+/// leaf is checked again immediately before its replacement is
 /// applied, because a safe hand-written `Module` may make successive walks
 /// disagree.
 ///
@@ -666,9 +687,10 @@ fn commit<M: Module + ?Sized>(
     op: &'static str,
     module: &mut M,
     values: &BTreeMap<String, Mapped>,
+    kept: &BTreeSet<String>,
 ) -> Result<()> {
     let mut failure: Option<Error> = None;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut originals = BTreeMap::new();
 
     visit_all_mut(module, &mut |path, leaf| {
@@ -711,6 +733,9 @@ fn commit<M: Module + ?Sized>(
             ));
             return;
         }
+        if kept.contains(&path) {
+            return;
+        }
 
         let current = mutable_value(&leaf);
         if current.dims() != expected.value.dims() {
@@ -728,7 +753,8 @@ fn commit<M: Module + ?Sized>(
         originals.insert(
             path,
             Mapped {
-                value: current.detach(),
+                // Not detached: a rollback must give a buffer its graph back.
+                value: current.clone(),
                 identity: actual,
             },
         );
@@ -789,7 +815,7 @@ fn restore<M: Module + ?Sized>(
     originals: &BTreeMap<String, Mapped>,
 ) -> Result<()> {
     let mut failure: Option<Error> = None;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     visit_all_mut(module, &mut |path, leaf| {
         if failure.is_some() {
             return;
@@ -820,7 +846,7 @@ fn restore<M: Module + ?Sized>(
             ));
             return;
         }
-        if let Err(error) = set_mutable_value(leaf, original.value.detach()) {
+        if let Err(error) = set_mutable_value(leaf, original.value.clone()) {
             failure = Some(error);
         }
     });
@@ -1134,6 +1160,33 @@ mod tests {
         assert!(err_msg(error).contains("not by visit"));
         assert_eq!(values(target.a.value()), vec![0.0]);
         assert_eq!(values(target.b.value()), vec![0.0]);
+    }
+
+    #[test]
+    fn rollback_restores_a_traced_buffer_with_its_graph() {
+        struct Drifting {
+            buffer: Tensor,
+            weight: Param,
+        }
+        impl Module for Drifting {
+            fn visit(&self, v: &mut Visitor) {
+                v.buffer("buffer", &self.buffer);
+                v.param("weight", &self.weight);
+            }
+            fn visit_mut(&mut self, v: &mut VisitorMut) {
+                v.buffer("buffer", &mut self.buffer);
+                v.param("other", &mut self.weight);
+            }
+        }
+        let mut m = Drifting {
+            buffer: t(&[0.0], &[1]).traced().unwrap(),
+            weight: Param::new(t(&[0.0], &[1])),
+        };
+        let mut state = state_dict(&m).unwrap();
+        state.insert("buffer", t(&[1.0], &[1])).unwrap();
+        assert!(load_state_dict(&mut m, &state).is_err());
+        assert_eq!(values(&m.buffer), vec![0.0]);
+        assert!(m.buffer.backward().is_ok());
     }
 
     #[test]
