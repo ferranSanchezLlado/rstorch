@@ -288,6 +288,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `tanh` on WGPU over Metal is 1 for large positive inputs. It was 0 around 44
   and NaN from 44.5 up, in both F32 and F16. Its gradient and everything built
   on it, such as `Rnn`, `Lstm` and `Gru`, were affected.
+- `argmax` and `argmin` of `F16` values on WGPU over Metal select the first NaN,
+  as they do in `F32` and on the other devices. They used to ignore every NaN
+  after the first element.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, every gradient reports an out-of-range index or class label behind

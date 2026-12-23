@@ -775,15 +775,10 @@ fn known_bug(device: Device, case: &Case) -> Option<&'static str> {
     }
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
     if matches!(device, Device::Wgpu(_)) {
-        // Metal compiles the shaders with fast math, which other APIs do not.
-        let on_metal = crate::backend::wgpu::tests::runs_on_metal(device);
         let x = case.operands.first()?;
         return match &case.call {
             Call::Reduce(ReduceOp::Prod, _) => any_float(x, |v| v.abs() > 1e18)
                 .then_some("a product is regrouped, so it can overflow where the cpu's does not"),
-            Call::ArgReduce(..) if on_metal && x.host.dtype() == DType::F16 => {
-                any_float(x, f64::is_nan).then_some("the F16 kernel does not recognise a NaN")
-            }
             _ => None,
         };
     }
@@ -2450,13 +2445,6 @@ fn push_known_bugs(cases: &mut Vec<Case>) {
             f32s(&[1], &[0.2]),
         ],
     );
-    for op in ARG_REDUCE_OPS {
-        push(
-            &format!("arg_reduce.{op:?}.f16.nan_last"),
-            Call::ArgReduce(op, 0),
-            vec![reduceds(DType::F16, &[2], &[1.0, f32::NAN])],
-        );
-    }
     push(
         "reduce.Prod.f32.seesaw",
         Call::Reduce(ReduceOp::Prod, 0),
@@ -2766,6 +2754,14 @@ fn push_non_finite(cases: &mut Vec<Case>) {
         }
     }
     for op in ARG_REDUCE_OPS {
+        // Behind a number, where a kernel that sees no NaN stops at the number.
+        for dtype in FLOATS {
+            cases.push(Case::new(
+                format!("arg_reduce.{op:?}.{dtype}.nan_last"),
+                Call::ArgReduce(op, 0),
+                vec![floats(dtype, &[2], &[1.0, f32::NAN])],
+            ));
+        }
         // A NaN must win *both* directions, so `max`/`argmax` name the same
         // element. Both axes, because the NaN is in a different position
         // relative to the walk in each.
