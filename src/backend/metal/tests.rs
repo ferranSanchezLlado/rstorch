@@ -241,6 +241,23 @@ fn subnormals_count_as_zero() {
     assert_eq!(zero, [true, true, true]);
 }
 
+/// A documented divergence from the CPU, which adds F32 values in F64: here they
+/// are added in F32, and from 64 on as partial sums.
+#[test]
+fn sums_overflow_like_f32() {
+    let Some(_lane) = hardware_lane() else { return };
+    let sum = |data: Vec<f32>, device| {
+        let x = Tensor::from_vec(data.clone(), [data.len()], &device).unwrap();
+        x.sum(0).unwrap().item().unwrap()
+    };
+    let alternating = [3e38f32, -3e38].repeat(2);
+    let halves = [[3e38f32; 32], [-3e38; 32]].concat();
+    assert_eq!(sum(alternating.clone(), Device::Cpu), 0.0);
+    assert_eq!(sum(alternating, METAL), 0.0);
+    assert_eq!(sum(halves.clone(), Device::Cpu), 0.0);
+    assert!(sum(halves, METAL).is_nan());
+}
+
 /// A dtype this backend cannot honor must be an `Unsupported`, never any
 /// other error.
 ///

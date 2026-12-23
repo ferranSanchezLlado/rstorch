@@ -151,6 +151,11 @@ where its driver does. `1e-40` equals `0` there, `argmax` of `[0, 1e-40]` is `0`
 instead of `1`, and on Metal, but not on WGPU, casting `1e-40` to `Bool` gives
 `false`. Sorting on Metal orders them as the CPU does.
 
+The CPU adds F32 values in F64. The accelerators add them in F32, WGPU always and
+Metal and CUDA from 64 elements on as partial sums, so a `sum` or `mean` of
+values near the F32 limit can overflow there although its result would not.
+`[3e38, -3e38, 3e38, -3e38]` sums to `0` on the CPU and to NaN on WGPU.
+
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU
 ordinals are process-local adapter indices, not stable device identities; do

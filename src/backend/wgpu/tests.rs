@@ -274,7 +274,7 @@ fn f16_is_native_or_loudly_unsupported() {
     }
 }
 
-pub(crate) fn runs_on_metal(device: Device) -> bool {
+fn runs_on_metal(device: Device) -> bool {
     let Device::Wgpu(ordinal) = device else {
         return false;
     };
@@ -405,6 +405,16 @@ fn subnormals_count_as_zero_except_in_casts() {
     if adapter_available() && runs_on_metal(device) {
         let zero = conformance::treats_subnormals_as_zero(device).unwrap();
         assert_eq!(zero, [true, true, false]);
+    }
+}
+
+/// A documented divergence from the CPU, which adds F32 values in F64: here
+/// partial sums are added in F32, and one of them can overflow.
+#[test]
+fn sums_overflow_like_f32() {
+    if adapter_available() {
+        let x = crate::Tensor::from_vec(vec![3e38f32, -3e38, 3e38, -3e38], [4], &Device::Wgpu(0));
+        assert!(x.unwrap().sum(0).unwrap().item().unwrap().is_nan());
     }
 }
 

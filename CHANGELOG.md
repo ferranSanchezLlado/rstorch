@@ -291,6 +291,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `argmax` and `argmin` of `F16` values on WGPU over Metal select the first NaN,
   as they do in `F32` and on the other devices. They used to ignore every NaN
   after the first element.
+- `prod` on WGPU multiplies in order, as the CPU and Metal do. It used to
+  multiply halves first, so `[1e30, 1e-30, 1e30, 1e-30]` gave NaN instead of 1.
+  A product along one very long axis is slower for it: 65,536 elements take
+  15 ms instead of 2 ms on an Apple M4 Pro.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, every gradient reports an out-of-range index or class label behind

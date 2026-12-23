@@ -773,26 +773,7 @@ fn known_bug(device: Device, case: &Case) -> Option<&'static str> {
             _ => None,
         };
     }
-    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-    if matches!(device, Device::Wgpu(_)) {
-        let x = case.operands.first()?;
-        return match &case.call {
-            Call::Reduce(ReduceOp::Prod, _) => any_float(x, |v| v.abs() > 1e18)
-                .then_some("a product is regrouped, so it can overflow where the cpu's does not"),
-            _ => None,
-        };
-    }
     None
-}
-
-/// Whether any element of a float operand's buffer satisfies `test`.
-#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-fn any_float(operand: &Operand, test: impl Fn(f64) -> bool) -> bool {
-    match &operand.host {
-        CpuStorage::F16(values) => values.iter().any(|v| test(v.to_f64())),
-        CpuStorage::F32(values) => values.iter().any(|&v| test(f64::from(v))),
-        _ => false,
-    }
 }
 
 /// Where `device` takes the F32 subnormal `1e-40` for zero: when it compares it
@@ -2445,11 +2426,6 @@ fn push_known_bugs(cases: &mut Vec<Case>) {
             f32s(&[1], &[0.2]),
         ],
     );
-    push(
-        "reduce.Prod.f32.seesaw",
-        Call::Reduce(ReduceOp::Prod, 0),
-        vec![f32s(&[4], &[1e30, 1e-30, 1e30, 1e-30])],
-    );
 }
 
 /// The dimensions kernels actually break in: values (NaN, infinities, signed
@@ -2752,6 +2728,15 @@ fn push_non_finite(cases: &mut Vec<Case>) {
                 vec![f32s(&[2, 4], &NAN_A)],
             ));
         }
+    }
+    // In order the product never leaves the range of the dtype. Multiplied in
+    // any other grouping it overflows, underflows, and ends up NaN.
+    for dtype in [DType::BF16, DType::F32, DType::F64] {
+        cases.push(Case::new(
+            format!("reduce.Prod.{dtype}.seesaw"),
+            Call::Reduce(ReduceOp::Prod, 0),
+            vec![floats(dtype, &[128], &[1e30, 1e-30].repeat(64))],
+        ));
     }
     for op in ARG_REDUCE_OPS {
         // Behind a number, where a kernel that sees no NaN stops at the number.
