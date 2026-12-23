@@ -27,7 +27,7 @@ rust-version.workspace = true
 exclude = [".github/", "test-tools/", ".gitignore", "deny.toml"]
 
 # docs.rs renders the whole surface, not just the default features, so `typed`,
-# `hub`, `rayon`, `metal`, and `wgpu` are documented. `metal` compiles only on macOS, so
+# `hub`, `rayon`, `accelerate`, `metal`, and `wgpu` are documented. `metal` compiles only on macOS, so
 # that target is built as well as the default Linux one.
 [package.metadata.docs.rs]
 all-features = true
@@ -35,6 +35,9 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 
 [dependencies]
 half = "2"
+# The packed f32/f64 kernel under CPU matmul and convolution: pure Rust, SIMD
+# picked at runtime. Its own `threading` feature stays off; `rayon` is ours.
+matrixmultiply = "0.3.10"
 rayon = { version = "1", optional = true }
 rstorch-derive = { version = "=1.0.0", path = "rstorch-derive" }
 safetensors = "0.8"
@@ -67,6 +70,11 @@ trybuild = "1"
 
 [[bench]]
 name = "tensor_ops"
+harness = false
+
+# Matmul, convolution and two training steps at model-sized shapes.
+[[bench]]
+name = "cpu_kernels"
 harness = false
 
 [[bench]]
@@ -155,6 +163,11 @@ default = ["metal"]
 typed = []
 hub = ["dep:flate2", "dep:ureq"]
 rayon = ["dep:rayon"]
+# Send CPU f32/f64 matmul and convolution to Apple's Accelerate BLAS. macOS
+# only; a no-op elsewhere. It adds no dependency, only a system framework, but
+# its results can differ with the thread count, which the default kernels'
+# do not.
+accelerate = []
 # Enables the `resnet_mnist` bench target only — no library code depends on it.
 # It exists so a minutes-long big-model benchmark cannot be picked up by a plain
 # `cargo bench`.

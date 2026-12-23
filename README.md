@@ -111,6 +111,7 @@ The examples that download data need network access. The hub cache uses
 |---|---|---|
 | `typed` | off | Experimental compile-time checked rank, dimensions, dtype, and placement over the same `Tensor` |
 | `rayon` | off | Parallel CPU kernels |
+| `accelerate` | off | Apple's Accelerate BLAS under F32/F64 CPU matmul and convolution. macOS only, a no-op elsewhere; results can also differ with the thread count |
 | `hub` | off | Dataset downloads |
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |

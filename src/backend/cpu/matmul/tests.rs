@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::backend::View;
+use crate::dtype::DType;
 use crate::layout::Layout;
 use crate::shape::Shape;
 use crate::storage::CpuStorage;
@@ -294,6 +295,146 @@ fn matmul_matches_naive_reference_random() {
         }
         for (g, e) in got.iter().zip(expected.iter()) {
             assert!((g - e).abs() < 1e-3, "matmul mismatch {g} vs {e}");
+        }
+    }
+}
+
+/// F32 and F64 take [`gemm`]; the generic kernel, which the other dtypes run,
+/// is the reference. Batched, broadcast and transposed operands, within the
+/// `k · eps · Σ|a·b|` either summation order is allowed.
+#[test]
+fn matmul_agrees_with_the_generic_kernel() {
+    let mut rng = Prng(0x0BAD_CAFE_1234_5678);
+    let (m, k, n) = (13, 40, 21);
+    for (lhs_batch, rhs_batch) in [
+        (vec![], vec![]),
+        (vec![3], vec![3]),
+        (vec![], vec![2]),
+        (vec![2, 1], vec![3]),
+    ] {
+        for transpose_rhs in [false, true] {
+            let tail = if transpose_rhs { [n, k] } else { [k, n] };
+            let la = Layout::contiguous([&lhs_batch[..], &[m, k]].concat()).unwrap();
+            let mut lb = Layout::contiguous([&rhs_batch[..], &tail].concat()).unwrap();
+            if transpose_rhs {
+                lb = lb.transpose(lb.rank() - 2, lb.rank() - 1).unwrap();
+            }
+            let a: Vec<f32> = (0..la.shape().num_elements()).map(|_| rng.f()).collect();
+            let b: Vec<f32> = (0..lb.shape().num_elements()).map(|_| rng.f()).collect();
+            let plan = plan(&la, &lb).unwrap();
+            let expected = matmul_generic(&a, &b, &plan);
+            // Inputs are below 2 in magnitude, so `Σ|a·b| <= 4k`.
+            let bound = (2 * k * 4 * k) as f64;
+
+            let (wide_a, wide_b) = (
+                a.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+                b.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+            );
+            let wide_expected = matmul_generic(&wide_a, &wide_b, &plan);
+
+            let got = as_f32(
+                &matmul(
+                    View::new(&f32_storage(a), &la),
+                    View::new(&f32_storage(b), &lb),
+                )
+                .unwrap(),
+            );
+            assert_eq!(got.len(), expected.len());
+            for (g, e) in got.iter().zip(&expected) {
+                let error = f64::from((g - e).abs());
+                assert!(error <= bound * f64::from(f32::EPSILON), "{g} vs {e}");
+            }
+
+            let f64_storage = |data| Storage::Cpu(CpuStorage::F64(Arc::new(data)));
+            let wide = matmul(
+                View::new(&f64_storage(wide_a), &la),
+                View::new(&f64_storage(wide_b), &lb),
+            )
+            .unwrap();
+            let Storage::Cpu(CpuStorage::F64(wide)) = wide else {
+                panic!("expected f64 storage")
+            };
+            assert_eq!(wide.len(), wide_expected.len());
+            for (g, e) in wide.iter().zip(&wide_expected) {
+                assert!((g - e).abs() <= bound * f64::EPSILON, "{g} vs {e}");
+            }
+        }
+    }
+}
+
+/// One rhs shared by the whole batch is one product over the flattened rows,
+/// down to the bits, whichever way the lhs rows can be flattened.
+#[test]
+fn a_shared_rhs_folds_the_batch_into_rows() {
+    let mut rng = Prng(0x51AB_0000_7777_0001);
+    let (k, n) = (40, 17);
+    let b: Vec<f32> = (0..k * n).map(|_| rng.f()).collect();
+    let rhs = f32_storage(b);
+    let rhs_flat = Layout::contiguous([n, k]).unwrap().transpose(0, 1).unwrap();
+    for dims in [
+        vec![6, 5, k],
+        vec![2, 3, 5, k],
+        vec![30, 1, k],
+        vec![1, 30, k],
+    ] {
+        let a: Vec<f32> = (0..30 * k).map(|_| rng.f()).collect();
+        let lhs = f32_storage(a);
+        let batched = Layout::contiguous(dims.clone()).unwrap();
+        let mut target = dims.clone();
+        target.truncate(dims.len() - 2);
+        target.extend([k, n]);
+        for rhs_layout in [
+            rhs_flat.clone(),
+            rhs_flat.broadcast_to(&Shape::from(target)).unwrap(),
+        ] {
+            assert!(shared_rhs_row_stride(&plan(&batched, &rhs_layout).unwrap()).is_some());
+            let flat = Layout::contiguous([30, k]).unwrap();
+            let got = matmul(View::new(&lhs, &batched), View::new(&rhs, &rhs_layout)).unwrap();
+            let expected = matmul(View::new(&lhs, &flat), View::new(&rhs, &rhs_flat)).unwrap();
+            assert_eq!(as_f32(&got), as_f32(&expected), "{dims:?}");
+        }
+    }
+
+    // Rows that are not evenly spaced, or a rhs per item, stay separate.
+    let gapped = Layout::contiguous([6, 7, k]).unwrap();
+    let gapped = gapped.narrow(1, 0, 5).unwrap();
+    assert!(shared_rhs_row_stride(&plan(&gapped, &rhs_flat).unwrap()).is_none());
+    let own = Layout::contiguous([6, k, n]).unwrap();
+    let batched = Layout::contiguous([6, 5, k]).unwrap();
+    assert!(shared_rhs_row_stride(&plan(&batched, &own).unwrap()).is_none());
+}
+
+/// The batched paths through the scheduler: a shared rhs, which becomes one
+/// large product, and one that cannot be folded.
+#[cfg(feature = "rayon")]
+#[test]
+fn batched_products_give_the_same_bits_on_any_pool() {
+    let mut rng = Prng(0x51AB_0000_7777_0002);
+    let (batch, m, k, n) = (24, 6, 96, 80);
+    let a = f32_storage((0..batch * (m + 1) * k).map(|_| rng.f()).collect());
+    let w = f32_storage((0..k * n).map(|_| rng.f()).collect());
+    let rhs = Layout::contiguous([n, k]).unwrap().transpose(0, 1).unwrap();
+    let gapped = Layout::contiguous([batch, m + 1, k]).unwrap();
+    for lhs in [
+        Layout::contiguous([batch, m, k]).unwrap(),
+        gapped.narrow(1, 0, m).unwrap(),
+    ] {
+        let on = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let out = pool.install(|| matmul(View::new(&a, &lhs), View::new(&w, &rhs)).unwrap());
+            as_f32(&out)
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        };
+        // Largest first: `parallel` keeps the first pool size it sees, and with
+        // one thread it would never split anything.
+        let most = on(12);
+        for threads in [5, 2, 1] {
+            assert!(on(threads) == most, "{threads} threads");
         }
     }
 }
