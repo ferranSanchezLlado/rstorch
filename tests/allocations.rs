@@ -14,6 +14,10 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// How far the live bytes may move without this test's doing: the harness
+/// starts, reports and joins the other tests' threads whenever it gets to.
+const HARNESS_NOISE: usize = 64 << 10;
+
 fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -39,7 +43,9 @@ fn eager_and_fused_chains_both_report_allocations() {
 }
 
 /// Growing and shrinking blocks on several threads at once must balance: a
-/// lost update would leave the live count permanently off.
+/// lost update would leave the live count permanently off. The blocks are small
+/// to keep the threads on the counter: they then lose updates by the hundred,
+/// far more than [`HARNESS_NOISE`].
 #[test]
 fn concurrent_reallocations_balance() {
     let _serial = serial();
@@ -47,7 +53,7 @@ fn concurrent_reallocations_balance() {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    for _ in 0..2_000 {
+                    for _ in 0..10_000 {
                         let mut block = vec![0u8; 1_000];
                         block.reserve_exact(3_000);
                         block.shrink_to_fit();
@@ -61,7 +67,7 @@ fn concurrent_reallocations_balance() {
     churn();
     let after = allocation_stats().live_bytes;
     assert!(
-        after.abs_diff(before) < 8_192,
+        after.abs_diff(before) < HARNESS_NOISE,
         "live bytes drifted from {before} to {after}"
     );
 }
@@ -86,7 +92,7 @@ fn dropped_lazy_chains_leave_no_live_bytes() {
     }
     let after = allocation_stats().live_bytes;
     assert!(
-        after.abs_diff(before) < 8_192,
+        after.abs_diff(before) < HARNESS_NOISE,
         "live bytes grew from {before} to {after} over 20000 dropped nodes"
     );
 }
