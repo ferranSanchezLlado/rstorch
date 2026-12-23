@@ -2180,7 +2180,7 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::conformance;
+    use crate::backend::conformance::{self, coverage, generated};
 
     static HARDWARE_LANE: Mutex<()> = Mutex::new(());
 
@@ -2236,6 +2236,26 @@ mod tests {
             report.skipped
         );
         report.into_result(Device::Cuda(0)).unwrap();
+    }
+
+    #[test]
+    fn generated_cases_match_cpu_and_reach_every_kernel_if_device_exists() {
+        let _lane = HARDWARE_LANE.lock().unwrap();
+        if !hardware_available() {
+            return;
+        }
+        let dead = "every F32 and I64 call its fast path covers takes the atomic kernel";
+        let huge = "only runs past 65535 batches or tile rows";
+        let excused = [
+            ("index_add_axis0_f32", dead),
+            ("index_add_axis0_i64", dead),
+            ("scatter_add_last_f32", dead),
+            ("scatter_add_last_i64", dead),
+            ("matmul_f16", huge),
+            ("matmul_f32", huge),
+        ];
+        let declared = coverage::declared(PTX, ".entry", " ");
+        generated::check(Device::Cuda(0), &declared, &excused, |_| vec![]);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, atomic::Ordering};
 
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
-use crate::backend::conformance::{self, coverage};
+use crate::backend::conformance::{self, Call, generated};
 use crate::backend::{FusedOp, View, dispatch};
 use crate::layout::Layout;
 use crate::nn::{Forward, Linear, Mode, Param};
@@ -126,7 +126,7 @@ fn declared_kernels() -> BTreeSet<String> {
 #[test]
 fn required_backend_table_matches_cpu() {
     let Some(_lane) = hardware_lane() else { return };
-    let (report, dispatched) = coverage::during(|| conformance::run_device(METAL));
+    let report = conformance::run_device(METAL);
     eprintln!(
         "Metal conformance: {} matched, {} expected unsupported, {} unexpected skips, {} failed",
         report.matched.len(),
@@ -140,49 +140,29 @@ fn required_backend_table_matches_cpu() {
         report.skipped
     );
     report.into_result(METAL).unwrap();
-    let row_kernel = "runs from width 64, and no row is that wide";
-    let missing = "no row has this dtype and layout";
-    let mut excused = vec![
-        ("reduce_parallel_f16", row_kernel),
-        ("reduce_parallel_f32", row_kernel),
-        ("softmax_parallel_f16", row_kernel),
-        ("softmax_parallel_f32", row_kernel),
-        ("layer_norm_parallel_f16", row_kernel),
-        ("layer_norm_parallel_f32", row_kernel),
-        ("layer_norm_backward_parallel_f16", row_kernel),
-        ("layer_norm_backward_parallel_f32", row_kernel),
-        ("conv_input_grad_i64", missing),
-        ("conv_weight_grad_i64", missing),
-        ("pool_backward_i64", missing),
-        ("gather_i64", missing),
-        ("gather_bool", missing),
-        ("gather_last_bool", missing),
-        ("index_select_axis0_f16", missing),
-        ("index_select_axis0_f32", missing),
-        ("index_select_axis0_i64", missing),
-        ("index_select_axis0_bool", missing),
-        (
-            "matmul_tiled_f16",
-            "runs without simdgroup matrices, from size 16",
-        ),
-        (
-            "matmul_tiled_f32",
-            "runs without simdgroup matrices, from size 16",
-        ),
-    ];
-    excused.extend(if super::context(0).unwrap().simdgroup_matrix {
-        [
-            ("matmul_f16", "runs without simdgroup matrices"),
-            ("matmul_f32", "runs without simdgroup matrices"),
-        ]
+}
+
+/// The seeded cases, and with them every shader. Matmuls also run the kernels
+/// a GPU without simdgroup matrices gets, which this one may never pick.
+#[test]
+fn generated_cases_match_cpu_and_reach_every_kernel() {
+    let Some(_lane) = hardware_lane() else { return };
+    let metal = super::MetalBackend { ordinal: 0 };
+    let excused: &[_] = if super::context(0).unwrap().simdgroup_matrix {
+        &[]
     } else {
-        [
+        &[
             ("gemm_f16", "needs simdgroup matrices"),
             ("gemm_f32", "needs simdgroup matrices"),
         ]
+    };
+    generated::check(METAL, &declared_kernels(), excused, |seeds| {
+        let matmuls = seeds.filter(|&seed| matches!(generated::generate(seed).call, Call::Matmul));
+        generated::run(METAL, matmuls, |_, views| {
+            let product = metal.matmul_with(views[0], views[1], false)?;
+            Ok(vec![product])
+        })
     });
-    coverage::check(&declared_kernels(), &dispatched, &excused)
-        .unwrap_or_else(|gap| panic!("{gap}"));
 }
 
 /// A dtype this backend cannot honor must be an `Unsupported`, never any

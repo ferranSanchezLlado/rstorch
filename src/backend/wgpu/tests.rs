@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::backend::conformance::{self, coverage};
+use crate::backend::conformance::{self, coverage, generated};
 
 pub(crate) fn adapter_available() -> bool {
     if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
@@ -314,20 +314,26 @@ fn conformance_if_adapter_exists() {
     if !adapter_available() {
         return;
     }
-    let (report, dispatched) = coverage::during(|| conformance::run_device(Device::Wgpu(0)));
+    let report = conformance::run_device(Device::Wgpu(0));
     assert!(
         report.skipped.is_empty(),
         "unexpected unsupported rows: {:?}",
         report.skipped
     );
     report.into_result(Device::Wgpu(0)).unwrap();
-    let mut excused = vec![(
-        "validate_indices",
-        "runs when a selection is empty but its indices are not, and no row is",
-    )];
-    excused.extend(unused_row_kernels());
-    coverage::check(&declared_kernels(), &dispatched, &excused)
-        .unwrap_or_else(|gap| panic!("{gap}"));
+}
+
+#[test]
+fn generated_cases_match_cpu_and_reach_every_kernel() {
+    if adapter_available() {
+        let device = Device::Wgpu(0);
+        generated::check(
+            device,
+            &declared_kernels(),
+            &unused_row_kernels(),
+            |_| vec![],
+        );
+    }
 }
 
 /// Two selected elements, the second through index `bad`.

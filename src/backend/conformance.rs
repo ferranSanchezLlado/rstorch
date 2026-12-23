@@ -37,6 +37,25 @@
 //! capability declarations cover; the CPU self-check keeps the full table
 //! runnable on every target.
 //!
+//! # Beyond the table
+//!
+//! The rows here pin past bugs and the edges of each contract. Breadth comes
+//! from [`generated`], which draws op x dtype x layout x size from a seed, and
+//! completeness from [`coverage`], which fails a backend's test if those cases
+//! leave any of its kernels undispatched. So a new kernel needs a generated
+//! case that selects it:
+//!
+//! - A new variant of an op enum joins the list both suites sweep
+//!   (`BINARY_OPS`, `UNARY_OPS`, ...).
+//! - A new entry point, or a new encoding of one, gets a `Call` variant and a
+//!   function in `generated::RECIPES` that draws its arguments and operands
+//!   from `generated::Gen`. Draw each length with `Gen::dim`, or a failure
+//!   cannot be shrunk.
+//! - A kernel for some size or layout class needs a length in
+//!   `generated::LENGTHS`, or a layout `Gen::view` can draw, that selects it.
+//! - A kernel this machine's dispatch never picks is excused by name, with the
+//!   reason, where the backend's test calls `generated::check`.
+//!
 //! A bug that cannot be fixed at once gets an entry in `known_bug` and the
 //! smallest row that shows it in `push_known_bugs`.
 
@@ -52,6 +71,7 @@ use crate::shape::Shape;
 use crate::storage::{CpuStorage, Storage};
 
 pub(crate) mod coverage;
+pub(crate) mod generated;
 
 /// Default relative tolerance for float comparisons. Exact for CPU-vs-CPU;
 /// the slack exists for accelerators whose fused-multiply-add ordering
@@ -97,6 +117,7 @@ impl Operand {
 /// This mirrors the trait one-for-one, which is the point: the table can
 /// only exercise the coarse enum-routed surface, so it stays valid as
 /// kernels are added behind it.
+#[derive(Debug)]
 pub(crate) enum Call {
     /// [`BackendOps::full`].
     Full {
@@ -273,7 +294,7 @@ pub(crate) struct Case {
     /// Human-readable identity, e.g. `"binary.Add.f32"`; appears verbatim in
     /// failure reports.
     pub(crate) name: String,
-    call: Call,
+    pub(crate) call: Call,
     operands: Vec<Operand>,
     tol: f64,
     outcome: Outcome,
@@ -715,8 +736,8 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
 }
 
 /// The kernel bugs nobody has fixed yet, by the narrowest description of the
-/// cases they get wrong. Such a case may diverge; [`push_known_bugs`] has a row
-/// for each that must.
+/// cases they get wrong. Such a case may diverge, here and in the generated
+/// suite; [`push_known_bugs`] has a row for each that must.
 ///
 /// **Delete an entry when its kernel is fixed** (its row then insists). The row
 /// itself stays, as an ordinary regression test.
@@ -781,6 +802,15 @@ pub(crate) fn run_device(device: Device) -> Report {
 /// every element (and any length divergence) without the table having to
 /// restate each op's output shape.
 fn evaluate(backend: &dyn BackendOps, case: &Case) -> Result<Vec<CpuStorage>> {
+    evaluate_with(backend, case, |views| case.call.apply(backend, views))
+}
+
+/// [`evaluate`], but computing the result with `apply`.
+fn evaluate_with(
+    backend: &dyn BackendOps,
+    case: &Case,
+    apply: impl FnOnce(&[View<'_>]) -> Result<Vec<Storage>>,
+) -> Result<Vec<CpuStorage>> {
     let storages = case
         .operands
         .iter()
@@ -791,8 +821,7 @@ fn evaluate(backend: &dyn BackendOps, case: &Case) -> Result<Vec<CpuStorage>> {
         .zip(&case.operands)
         .map(|(s, o)| View::new(s, &o.layout))
         .collect();
-    case.call
-        .apply(backend, &views)?
+    apply(&views)?
         .iter()
         .map(|out| {
             let layout = Layout::contiguous([out.len()])?;
