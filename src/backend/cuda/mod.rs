@@ -378,6 +378,15 @@ fn direct_contiguous(layout: &Layout) -> bool {
     layout.offset() == 0 && layout.is_contiguous()
 }
 
+/// Whether `x` and `indices` have the same extent on every axis strictly
+/// between the first and `axis`. Then a flat row number in one is the same row
+/// in the other, however many leading rows either has.
+fn same_inner_rows(x: View<'_>, indices: View<'_>, axis: usize) -> bool {
+    let x = &x.layout().dims()[..axis];
+    let indices = &indices.layout().dims()[..axis];
+    x.iter().skip(1).eq(indices.iter().skip(1))
+}
+
 fn checked_product(op: &'static str, values: impl IntoIterator<Item = usize>) -> Result<usize> {
     values.into_iter().try_fold(1usize, |product, value| {
         product.checked_mul(value).ok_or_else(|| Error::InvalidArg {
@@ -1723,10 +1732,15 @@ impl BackendOps for CudaBackend {
         let iv = storage("gather", self.ordinal, indices)?;
         let len = indices.layout().num_elements();
         let mut output = allocate_raw(&context, x.dtype(), len)?;
+        // `gather_last` numbers its rows by flat position in the index grid,
+        // which is the row of `x` only while the two agree on every axis
+        // between the first and the last; a shorter first axis just stops
+        // early.
         let fast = x.dtype() != DType::Bool
             && axis + 1 == x.layout().rank()
             && direct_contiguous(x.layout())
-            && direct_contiguous(indices.layout());
+            && direct_contiguous(indices.layout())
+            && same_inner_rows(x, indices, axis);
         if fast {
             let len64 = len as u64;
             let classes = x.layout().dims()[axis] as u64;
@@ -1777,11 +1791,19 @@ impl BackendOps for CudaBackend {
         let sv = storage("scatter_add", self.ordinal, src)?;
         let len = x.layout().num_elements();
         let mut output = allocate_raw(&context, dtype, len)?;
-        let fast = axis + 1 == x.layout().rank()
+        let last_axis = axis + 1 == x.layout().rank()
             && direct_contiguous(x.layout())
             && direct_contiguous(indices.layout())
             && indices.layout().dims() == src.layout().dims();
-        let atomic = fast && matches!(dtype, DType::F32 | DType::I64);
+        // The atomic kernel walks the index grid and, like `gather_last`,
+        // takes a row's flat position there for its row in `x`. The other one
+        // walks `x` and reads a row of indices for each of its rows, so the
+        // grid must have every one of them: a shorter first axis would read
+        // past the end of the index buffer.
+        let atomic = last_axis
+            && matches!(dtype, DType::F32 | DType::I64)
+            && same_inner_rows(x, indices, axis);
+        let fast = last_axis && x.layout().dims()[..axis] == indices.layout().dims()[..axis];
         if atomic {
             if len != 0 {
                 let bytes = len * element_size(dtype);
