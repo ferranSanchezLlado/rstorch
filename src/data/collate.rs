@@ -3,6 +3,7 @@
 use crate::data::dataset::check_same_kind;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
+use crate::tensor::ops::require_fillable;
 
 /// Stacks sequences of different lengths into one batch, padding the short
 /// ones at the end, and returns the batch with its padding mask.
@@ -18,6 +19,11 @@ use crate::tensor::Tensor;
 /// that [`Tensor::cross_entropy_ignore_index`] is told to ignore, and padding
 /// does not count towards the loss either.
 ///
+/// The recurrent layers take lengths instead of a mask, through
+/// [`RecurrentInput::with_lengths`](crate::nn::RecurrentInput::with_lengths).
+/// They are read off the same sequences:
+/// `sequences.iter().map(|s| s.dims()[0]).collect::<Vec<_>>()`.
+///
 /// For integer sequences a fractional `pad_value` is narrowed the way
 /// [`Tensor::full`] does it.
 ///
@@ -26,7 +32,8 @@ use crate::tensor::Tensor;
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArg`] (`op: "pad_sequences"`) for no sequences,
+/// [`Error::InvalidArg`] (`op: "pad_sequences"`) for no sequences or for NaN as
+/// the padding of integer ones,
 /// [`Error::RankMismatch`] for a scalar, and [`Error::DTypeMismatch`],
 /// [`Error::DeviceMismatch`] or [`Error::ShapeMismatch`] if a sequence
 /// disagrees with the first on dtype, device, or the axes after the length.
@@ -62,6 +69,7 @@ pub fn pad_sequences(sequences: &[&Tensor], pad_value: f64) -> Result<(Tensor, T
             msg: "there are no sequences to stack".to_string(),
         });
     };
+    require_fillable(OP, first.dtype(), pad_value)?;
     for sequence in sequences {
         if sequence.rank() == 0 {
             return Err(Error::RankMismatch {
@@ -184,6 +192,15 @@ mod tests {
     fn sequences_that_cannot_share_a_batch_are_rejected() {
         let ok = sequence(2, 0.0);
         let error = |other: Tensor| pad_sequences(&[&ok, &other], 0.0).unwrap_err();
+        // Refused although nothing here needs padding.
+        let ints = Tensor::zeros([2], DType::I64, &CPU).unwrap();
+        assert!(matches!(
+            pad_sequences(&[&ints, &ints], f64::NAN),
+            Err(Error::InvalidArg {
+                op: "pad_sequences",
+                ..
+            })
+        ));
         assert!(matches!(
             pad_sequences(&[], 0.0),
             Err(Error::InvalidArg { .. })

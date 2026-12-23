@@ -59,7 +59,7 @@ impl TextLineDataset {
     ///
     /// [`Error::Io`](crate::Error::Io) if the file cannot be read or is not
     /// UTF-8.
-    pub fn open(path: impl AsRef<Path>) -> Result<TextLineDataset> {
+    pub fn load(path: impl AsRef<Path>) -> Result<TextLineDataset> {
         Ok(TextLineDataset::from_text(&std::fs::read_to_string(path)?))
     }
 

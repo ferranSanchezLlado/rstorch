@@ -40,10 +40,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   shows epoch 0 forever to a `Transformed` inside it: forward `batch_for_epoch`
   as well.
 - `data::hub::Cifar10Dataset`, `data::CsvDataset` for numeric tables, and
-  `data::TextLineDataset`.
+  `data::TextLineDataset`. The last two `load` a file or take its contents with
+  `from_text`.
 - `Tensor::into_backward` runs backward while consuming the loss, so each saved
   activation is freed as soon as its op is differentiated instead of living
-  through the optimizer step.
+  through the optimizer step. The typed tensors have it too.
 - `Tensor::with_gradient` attaches a hand-written backward rule to a value, for
   straight-through estimators, gradient reversal and similar. The rule receives
   a `BackwardCtx` that says which inputs need a gradient, and what it returns is
@@ -75,7 +76,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   `ceil`, `round`, and `erf`. Sorting is still unsupported there.
 - `DecoderTransformer::generate_with` samples text. `GenerateOptions` sets the
   temperature, top-k, top-p, repetition penalty and stop tokens, and an optional
-  callback receives each token as it is chosen and can end the output. Each row
+  callback receives each token as it is chosen and can end the output. Ids are
+  `usize`, like the tokenizers', so they go to `decode` as they are. Each row
   of a batch draws from its own random stream, so its choices do not depend on
   the other rows.
 - `models::sample` and `models::generate_tokens` are the same sampler and
@@ -143,12 +145,15 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 - Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
   `mul_scalar`, `div_scalar`) returns `Error::InvalidArg` for a NaN, infinite,
-  or out-of-range scalar, and `masked_fill` does for NaN; the operator forms
-  panic with the same message, as they do for any invalid operand. NaN used to
-  act as `0`, and an infinity as the nearest limit. Finite fractions are still
-  truncated toward zero, as before.
+  or out-of-range scalar; the operator forms panic with the same message, as
+  they do for any invalid operand. `masked_fill`, `Tensor::full` and `full_like`
+  return it for NaN, and still turn an infinity into the nearest limit. NaN used
+  to act as `0`, and an infinity in arithmetic as the nearest limit. Finite
+  fractions are still truncated toward zero, as before.
 - `clamp` on an `I64` tensor rounds fractional bounds inwards, so the result
-  stays in the interval: `clamp(2.5, 5.0)` could return `2`.
+  stays in the interval: `clamp(2.5, 5.0)` could return `2`. Bounds with no
+  integer between them, as in `clamp(2.2, 2.8)`, are now `Error::InvalidArg`;
+  every element used to become `2`.
 - A model load that allows missing paths no longer rewrites the leaves the
   checkpoint omits, and a rolled-back load restores buffers with their autograd
   history. Both used to detach traced buffers.
@@ -157,8 +162,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   them, so the second could overwrite the first's result before every thread
   had read it. The race depends on timing: on Metal it hit 9 rows in 23,520
   forwards of 1.0.0, and none with the barrier in place. **CUDA `softmax` and
-  `LayerNorm` have the same race and are still affected**; that fix needs the
-  precompiled PTX regenerated on a machine with the CUDA toolkit.
+  `LayerNorm`, including its gradient, have the same race for rows of 64 or
+  more elements and are still affected**; that fix needs the precompiled PTX
+  regenerated on a machine with the CUDA toolkit.
 - `softplus` and `elu` keep their precision for small results:
   `softplus(-20)` is `2.06e-9` and `elu(-1e-9)` is `-1e-9`, both formerly `0`.
 - `Tensor::rand` stays below `1.0` in `F16`, `BF16` and `F32`. A draw that

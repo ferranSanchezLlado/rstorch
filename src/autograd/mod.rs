@@ -980,8 +980,9 @@ impl Grads {
     }
 
     /// Whether every gradient is free of NaNs and infinities, for skipping a
-    /// diverged step. Reads one value from the device however many parameters
-    /// there are, and does not overflow on gradients that are large but finite.
+    /// diverged step. Reads one value per device and accumulation dtype the
+    /// gradients span, however many parameters there are, and does not overflow
+    /// on gradients that are large but finite.
     ///
     /// A reduced-precision gradient is judged in the wider dtype it was
     /// accumulated in, which is what the optimizer consumes.

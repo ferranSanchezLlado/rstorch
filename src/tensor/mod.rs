@@ -450,6 +450,10 @@ impl Tensor {
 
     /// A tensor filled with `value` (narrowed to `dtype`).
     ///
+    /// For [`I64`](crate::DType::I64) a fraction is truncated toward zero and
+    /// an infinity becomes the nearest limit, as in
+    /// [`masked_fill`](Self::masked_fill).
+    ///
     /// The single overflow-validation point for constructed tensors is the
     /// contiguous layout, which errors with
     /// [`Error::InvalidArg`](crate::Error::InvalidArg) (`op: "layout"`) if the
@@ -458,7 +462,8 @@ impl Tensor {
     /// # Errors
     ///
     /// Returns [`Error::InvalidArg`](crate::Error::InvalidArg) if `shape`'s
-    /// element count overflows `usize`, or
+    /// element count overflows `usize` or `value` is NaN and `dtype` is
+    /// [`I64`](crate::DType::I64), or
     /// [`Error::Backend`](crate::Error::Backend) if the host cannot allocate
     /// that many elements.
     pub fn full(
@@ -467,6 +472,7 @@ impl Tensor {
         dtype: DType,
         device: &Device,
     ) -> Result<Tensor> {
+        ops::require_fillable("full", dtype, value)?;
         let layout = Layout::contiguous(shape)?;
         let storage = if crate::lazy::enabled() {
             crate::lazy::constant("full", value, dtype, *device, layout.dims().to_vec())?
