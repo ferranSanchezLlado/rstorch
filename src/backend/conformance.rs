@@ -36,6 +36,9 @@
 //! CPU is the reference. Metal, CUDA, and WGPU reuse `run` for the rows their
 //! capability declarations cover; the CPU self-check keeps the full table
 //! runnable on every target.
+//!
+//! A bug that cannot be fixed at once gets an entry in `known_bug` and the
+//! smallest row that shows it in `push_known_bugs`.
 
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
@@ -259,6 +262,10 @@ pub(crate) enum Outcome {
     },
     /// Both backends are deliberately expected to decline the row.
     Declined,
+    /// Must return values, but a backend named in [`known_bug`] returns wrong
+    /// ones. There the row has to *fail*, so a fix cannot leave its excuse
+    /// behind; everywhere else it is an ordinary row.
+    KnownBug,
 }
 
 /// One row of the conformance table.
@@ -358,6 +365,8 @@ pub(crate) struct Report {
     pub(crate) expected_unsupported: Vec<String>,
     /// Cases where one backend rejected differently from the other.
     pub(crate) rejection_mismatches: Vec<String>,
+    /// Cases that diverged as [`known_bug`] says they do.
+    pub(crate) known_bugs: Vec<String>,
     /// Cases that diverged or errored, one rendered message each.
     pub(crate) failures: Vec<String>,
 }
@@ -366,6 +375,9 @@ impl Report {
     /// Turn the report into a single [`Result`], failing loudly with every
     /// divergence listed. `device` names the backend under test.
     pub(crate) fn into_result(self, device: Device) -> Result<()> {
+        for bug in &self.known_bugs {
+            eprintln!("known bug on {device}: {bug}");
+        }
         if self.failures.is_empty() && self.rejection_mismatches.is_empty() {
             return Ok(());
         }
@@ -379,6 +391,7 @@ impl Report {
                 self.matched.len()
                     + self.skipped.len()
                     + self.expected_unsupported.len()
+                    + self.known_bugs.len()
                     + failures.len(),
                 failures.join("\n  ")
             ),
@@ -419,69 +432,91 @@ fn outcome_variant(result: &Result<Vec<CpuStorage>>) -> &'static str {
 /// Run the standard [`suite`] on `candidate` (labelled `device`) against the
 /// CPU reference backend.
 pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
-    let reference = dispatch::backend(Device::Cpu);
     let mut report = Report {
         matched: Vec::new(),
         skipped: Vec::new(),
         expected_unsupported: Vec::new(),
         rejection_mismatches: Vec::new(),
+        known_bugs: Vec::new(),
         failures: Vec::new(),
     };
     for case in suite() {
-        let reference_result = evaluate(reference, &case);
-        let candidate_result = evaluate(candidate, &case);
-        match case.outcome {
-            Outcome::Rejected { variant } => {
-                let reference_variant = outcome_variant(&reference_result);
-                let candidate_variant = outcome_variant(&candidate_result);
-                if reference_variant == variant && candidate_variant == variant {
-                    report.matched.push(case.name);
-                } else if candidate_variant == "Unsupported" && expected_unsupported(device, &case)
-                {
-                    report.expected_unsupported.push(case.name);
-                } else {
-                    report.rejection_mismatches.push(format!(
-                        "{}: expected rejection {variant}, cpu={reference_variant}, \
-                         {device}={candidate_variant}",
-                        case.name
-                    ));
-                }
+        let name = &case.name;
+        let known = known_bug(device, &case);
+        match judge(device, &case, evaluate(candidate, &case)) {
+            Verdict::Matched if known.is_some() && case.outcome == Outcome::KnownBug => {
+                report.failures.push(format!(
+                    "{name}: matches the cpu again, so its entry in `known_bug` must go"
+                ));
             }
-            Outcome::Declined => {
-                let reference_variant = outcome_variant(&reference_result);
-                let candidate_variant = outcome_variant(&candidate_result);
-                if reference_variant == "Unsupported" && candidate_variant == "Unsupported" {
-                    report.matched.push(case.name);
-                } else {
-                    report.rejection_mismatches.push(format!(
-                        "{}: expected Declined, cpu={reference_variant}, \
-                         {device}={candidate_variant}",
-                        case.name
-                    ));
-                }
+            Verdict::Matched => report.matched.push(case.name),
+            Verdict::Skipped => report.skipped.push(case.name),
+            Verdict::ExpectedUnsupported => report.expected_unsupported.push(case.name),
+            Verdict::RejectionMismatch(why) => {
+                report.rejection_mismatches.push(format!("{name}: {why}"));
             }
-            Outcome::Value => match (reference_result, candidate_result) {
-                (Err(Error::Unsupported { .. }), _) | (_, Err(Error::Unsupported { .. })) => {
-                    if expected_unsupported(device, &case) {
-                        report.expected_unsupported.push(case.name);
-                    } else {
-                        report.skipped.push(case.name);
-                    }
-                }
-                (Err(e), _) => report
-                    .failures
-                    .push(format!("{}: cpu reference failed: {e}", case.name)),
-                (_, Err(e)) => report
-                    .failures
-                    .push(format!("{}: {device} backend failed: {e}", case.name)),
-                (Ok(want), Ok(got)) => match compare_all(&want, &got, case.tol) {
-                    Ok(()) => report.matched.push(case.name),
-                    Err(diff) => report.failures.push(format!("{}: {diff}", case.name)),
-                },
+            Verdict::Failed(why) => match known {
+                Some(bug) => report.known_bugs.push(format!("{name}: {why} ({bug})")),
+                None => report.failures.push(format!("{name}: {why}")),
             },
         }
     }
     report
+}
+
+/// What came of one case; [`Report`] describes each outcome.
+enum Verdict {
+    Matched,
+    Skipped,
+    ExpectedUnsupported,
+    RejectionMismatch(String),
+    Failed(String),
+}
+
+/// Compare what `device` answered for `case` with the CPU reference.
+fn judge(device: Device, case: &Case, candidate_result: Result<Vec<CpuStorage>>) -> Verdict {
+    let reference_result = evaluate(dispatch::backend(Device::Cpu), case);
+    let reference_variant = outcome_variant(&reference_result);
+    let candidate_variant = outcome_variant(&candidate_result);
+    let (want, got) = match case.outcome {
+        Outcome::Rejected { variant } => {
+            return if reference_variant == variant && candidate_variant == variant {
+                Verdict::Matched
+            } else if candidate_variant == "Unsupported" && expected_unsupported(device, case) {
+                Verdict::ExpectedUnsupported
+            } else {
+                Verdict::RejectionMismatch(format!(
+                    "expected rejection {variant}, cpu={reference_variant}, \
+                     {device}={candidate_variant}"
+                ))
+            };
+        }
+        Outcome::Declined => {
+            return if reference_variant == "Unsupported" && candidate_variant == "Unsupported" {
+                Verdict::Matched
+            } else {
+                Verdict::RejectionMismatch(format!(
+                    "expected Declined, cpu={reference_variant}, {device}={candidate_variant}"
+                ))
+            };
+        }
+        Outcome::Value | Outcome::KnownBug => (reference_result, candidate_result),
+    };
+    match (want, got) {
+        (Err(Error::Unsupported { .. }), _) | (_, Err(Error::Unsupported { .. })) => {
+            if expected_unsupported(device, case) {
+                Verdict::ExpectedUnsupported
+            } else {
+                Verdict::Skipped
+            }
+        }
+        (Err(e), _) => Verdict::Failed(format!("cpu reference failed: {e}")),
+        (_, Err(e)) => Verdict::Failed(format!("{device} backend failed: {e}")),
+        (Ok(want), Ok(got)) => match compare_all(&want, &got, case.tol) {
+            Ok(()) => Verdict::Matched,
+            Err(diff) => Verdict::Failed(diff),
+        },
+    }
 }
 
 /// The ops no CUDA kernel exists for.
@@ -676,6 +711,60 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
         (Call::Fused(..), _) => false,
         (_, Some(dtype)) => float_supported(dtype),
         (_, None) => false,
+    }
+}
+
+/// The kernel bugs nobody has fixed yet, by the narrowest description of the
+/// cases they get wrong. Such a case may diverge; [`push_known_bugs`] has a row
+/// for each that must.
+///
+/// **Delete an entry when its kernel is fixed** (its row then insists). The row
+/// itself stays, as an ordinary regression test.
+#[allow(unused_variables)] // A build may have neither backend.
+fn known_bug(device: Device, case: &Case) -> Option<&'static str> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if matches!(device, Device::Metal(_)) {
+        return match (&case.call, case.operands.as_slice()) {
+            (Call::Fused(FusedOp::LayerNorm, _), [_, _, inv_std, _]) => {
+                let dense = Layout::contiguous(inv_std.layout.shape().clone()).ok()?;
+                (inv_std.layout.strides() != dense.strides())
+                    .then_some("the backward row kernels ignore the strides of `inv_std`")
+            }
+            (Call::Fused(FusedOp::SgdStep | FusedOp::AdamStep, _), operands) => operands
+                .iter()
+                .any(|o| o.layout.is_contiguous() && o.host.len() != o.layout.num_elements())
+                .then_some("the optimizer steps run over whole buffers instead of the views"),
+            _ => None,
+        };
+    }
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    if matches!(device, Device::Wgpu(_)) {
+        // Metal compiles the shaders with fast math, which other APIs do not.
+        let on_metal = crate::backend::wgpu::tests::runs_on_metal(device);
+        let x = case.operands.first()?;
+        return match &case.call {
+            Call::Reduce(ReduceOp::Prod, _) => any_float(x, |v| v.abs() > 1e18)
+                .then_some("a product is regrouped, so it can overflow where the cpu's does not"),
+            Call::ArgReduce(..) if on_metal && x.host.dtype() == DType::F16 => {
+                any_float(x, f64::is_nan).then_some("the F16 kernel does not recognise a NaN")
+            }
+            Call::Unary(UnaryOp::Tanh) if on_metal => {
+                any_float(x, |v| v.is_finite() && v.abs() > 40.0)
+                    .then_some("Metal's tanh overflows long before infinity")
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Whether any element of a float operand's buffer satisfies `test`.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+fn any_float(operand: &Operand, test: impl Fn(f64) -> bool) -> bool {
+    match &operand.host {
+        CpuStorage::F16(values) => values.iter().any(|v| test(v.to_f64())),
+        CpuStorage::F32(values) => values.iter().any(|&v| test(f64::from(v))),
+        _ => false,
     }
 }
 
@@ -976,6 +1065,7 @@ pub(crate) fn suite() -> Vec<Case> {
     push_fused(&mut cases);
     push_edges(&mut cases);
     push_rejection_cases(&mut cases);
+    push_known_bugs(&mut cases);
     cases
 }
 
@@ -2292,6 +2382,68 @@ fn push_rejection_cases(cases: &mut Vec<Case>) {
         ],
         "InvalidArg",
     ));
+}
+
+/// The smallest case for each entry of [`known_bug`].
+fn push_known_bugs(cases: &mut Vec<Case>) {
+    let mut push = |name: &str, call, operands| {
+        let name = name.to_owned();
+        cases.push(Case::with_outcome(name, call, operands, Outcome::KnownBug));
+    };
+    // The first `len` elements of a longer buffer.
+    let head = |data: &[f32], len: usize| {
+        let layout = Layout::contiguous([len]).expect("conformance table: head layout");
+        floats_strided(DType::F32, data, layout)
+    };
+    let one_std = Layout::from_parts(Shape::from([2, 1]), Box::from([0usize, 1]), 0)
+        .expect("conformance table: broadcast statistics layout");
+    push(
+        "fused.LayerNormBackward.f32.broadcast_inv_std",
+        Call::Fused(FusedOp::LayerNorm, vec![]),
+        vec![
+            f32s(&[2, 1], &[1.0, 1.0]),
+            f32s(&[2, 1], &[1.0, 1.0]),
+            floats_strided(DType::F32, &[2.0, 0.5], one_std),
+            f32s(&[1], &[1.0]),
+        ],
+    );
+    push(
+        "fused.SgdStep.f32.head_of_a_buffer",
+        Call::Fused(FusedOp::SgdStep, vec![0.1, 0.0, 0.0]),
+        vec![head(&[1.0, 2.0, 3.0], 1), f32s(&[1], &[0.5])],
+    );
+    push(
+        "fused.AdamStep.f32.head_of_a_buffer",
+        Call::Fused(
+            FusedOp::AdamStep,
+            vec![0.1, 0.9, 0.999, 1e-8, 0.0, 0.19, 0.002, 0.0],
+        ),
+        vec![
+            head(&[1.0, 2.0, 3.0], 1),
+            f32s(&[1], &[0.5]),
+            f32s(&[1], &[0.1]),
+            f32s(&[1], &[0.2]),
+        ],
+    );
+    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+        push(
+            &format!("arg_reduce.{op:?}.f16.nan_last"),
+            Call::ArgReduce(op, 0),
+            vec![reduceds(DType::F16, &[2], &[1.0, f32::NAN])],
+        );
+    }
+    for dtype in [DType::F16, DType::F32] {
+        push(
+            &format!("unary.Tanh.{dtype}.large"),
+            Call::Unary(UnaryOp::Tanh),
+            vec![floats(dtype, &[4], &[44.0, -44.0, 88.0, -88.0])],
+        );
+    }
+    push(
+        "reduce.Prod.f32.seesaw",
+        Call::Reduce(ReduceOp::Prod, 0),
+        vec![f32s(&[4], &[1e30, 1e-30, 1e30, 1e-30])],
+    );
 }
 
 /// The dimensions kernels actually break in: values (NaN, infinities, signed

@@ -139,11 +139,7 @@ fn required_backend_table_matches_cpu() {
         "unexpected skips: {:?}",
         report.skipped
     );
-    assert!(
-        report.failures.is_empty(),
-        "Metal conformance failures:\n{}",
-        report.failures.join("\n")
-    );
+    report.into_result(METAL).unwrap();
     let row_kernel = "runs from width 64, and no row is that wide";
     let missing = "no row has this dtype and layout";
     let mut excused = vec![

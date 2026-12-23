@@ -274,6 +274,13 @@ fn f16_is_native_or_loudly_unsupported() {
     }
 }
 
+pub(crate) fn runs_on_metal(device: Device) -> bool {
+    let Device::Wgpu(ordinal) = device else {
+        return false;
+    };
+    adapters()[ordinal].get_info().backend == ::wgpu::Backend::Metal
+}
+
 /// Every entry point of the modules this adapter compiles.
 fn declared_kernels() -> BTreeSet<String> {
     let mut sources = vec![SOURCE];
