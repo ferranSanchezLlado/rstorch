@@ -26,6 +26,15 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   infinite gradient with an `Error::NonFiniteGrad` that names the op.
 - `Grads::all_finite` reports whether a step diverged, with one device read per
   device and accumulation dtype the gradients span.
+- `CharTokenizer` and `BpeTokenizer` can be saved to and loaded from a versioned
+  JSON file, or rebuilt with `CharTokenizer::from_chars` and
+  `BpeTokenizer::from_merges`, so a trained text model can be restored without
+  its corpus.
+- `ByteLevelBpe` (in `text` and the prelude) loads GPT-2's `vocab.json` and
+  `merges.txt`, or a byte-level BPE `tokenizer.json`, and produces the same ids
+  as Hugging Face `tokenizers`. Files that would be numbered differently, or use
+  an unsupported component, are rejected with the reason. This adds one crate
+  without dependencies, `unicode-general-category`.
 
 ### Changed
 
@@ -36,6 +45,16 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   gradient would read. Ops with no traced input build no backward state at all.
 - `Grads::norm` and `Grads::clip_norm` accept gradients spread over several
   devices, which used to be a device-mismatch error.
+- `BpeTokenizer::train` updates its pair counts per merge instead of recounting
+  the corpus: 1000 merges over 200 KB of prose take about 40 ms instead of
+  several seconds. `encode` no longer scans the text once per merge when the
+  vocabulary has more than 64 of them: on English text it is about 2x faster
+  with 65 merges and 5x with 256. Text that is one long run of a character is
+  the exception: with a vocabulary trained on such runs it is 2x to 16x slower,
+  at up to 40 ns per byte. Merges and ids are unchanged.
+- The minimum `serde_json` is 1.0.157. Tokenizer files are parsed into
+  `serde_json::Value`, which a crafted file could use to overflow the stack in
+  earlier releases (RUSTSEC-2026-0650).
 
 ### Fixed
 

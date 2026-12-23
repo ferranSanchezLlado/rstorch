@@ -12,7 +12,7 @@ pub use crate::nn::{BatchNorm2d, LayerNorm, RMSNorm};
 // Optimizers commonly used in the examples.
 pub use crate::optim::{Adam, AdamW, Sgd};
 
-pub use crate::text::{BpeTokenizer, CharTokenizer, Tokenizer};
+pub use crate::text::{BpeTokenizer, ByteLevelBpe, CharTokenizer, Tokenizer};
 
 // In-memory datasets and the data loader.
 pub use crate::data::{DataLoader, Dataset, TensorDataset, VecDataset};
