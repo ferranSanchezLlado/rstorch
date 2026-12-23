@@ -505,3 +505,40 @@ fn threads_share_a_batch_without_mixing_results() {
         }
     });
 }
+
+/// A device of its own, so that a test can narrow its limits or break it
+/// without disturbing the others.
+fn private_context(adjust: impl FnOnce(&mut Context)) -> Arc<Context> {
+    let mut context = create_context(0).unwrap();
+    adjust(Arc::get_mut(&mut context).unwrap());
+    context
+}
+
+#[test]
+fn a_tensor_larger_than_a_binding_is_an_error() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let context = private_context(|context| context.max_tensor_bytes = 1000);
+    // Rounding the allocation up must not carry it past the limit.
+    assert_eq!(context.allocate("add", 250, DType::F32)?.size(), 1000);
+    for (len, dtype) in [
+        (251, DType::F32),
+        (126, DType::I64),
+        (usize::MAX, DType::I64),
+    ] {
+        let result = context.allocate("add", len, dtype);
+        assert!(matches!(result, Err(Error::InvalidArg { op: "add", .. })));
+    }
+
+    // Just past the 128 MiB every adapter offers: computed or declined.
+    let len = (1 << 25) + 1;
+    let sum = crate::Tensor::full([len], 1.5, DType::F32, &Device::Wgpu(0))
+        .and_then(|x| x.add(&x)?.narrow(0, len - 3, 3)?.to_vec::<f32>());
+    if adapters()[0].limits().max_storage_buffer_binding_size as usize >= len * 4 {
+        assert_eq!(sum?, vec![3.0; 3]);
+    } else {
+        assert!(matches!(sum, Err(Error::InvalidArg { .. })));
+    }
+    Ok(())
+}

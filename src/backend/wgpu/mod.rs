@@ -120,6 +120,8 @@ struct Context {
     readbacks: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
     batch: Mutex<Option<Batch>>,
     params: ::wgpu::Buffer,
+    /// Every kernel binds whole buffers, so one binding bounds a tensor.
+    max_tensor_bytes: u64,
     dummy: Arc<::wgpu::Buffer>,
     status: Arc<::wgpu::Buffer>,
 }
@@ -194,6 +196,17 @@ fn required_limits() -> ::wgpu::Limits {
     limits
 }
 
+/// The portable minimum, except for the sizes a tensor may reach: those are
+/// whatever the adapter offers.
+fn device_limits(adapter: &::wgpu::Limits) -> ::wgpu::Limits {
+    ::wgpu::Limits {
+        max_buffer_size: adapter.max_buffer_size,
+        // A storage binding is a whole number of words.
+        max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size / 4 * 4,
+        ..required_limits()
+    }
+}
+
 pub(crate) fn supports_f16(device: Device) -> bool {
     match device {
         Device::Wgpu(ordinal) => adapters()
@@ -255,7 +268,10 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
     let adapter = adapters()
         .get(ordinal)
         .ok_or_else(|| format!("adapter ordinal {ordinal} is unavailable"))?;
-    let limits = required_limits();
+    let limits = device_limits(&adapter.limits());
+    let max_tensor_bytes = limits
+        .max_buffer_size
+        .min(u64::from(limits.max_storage_buffer_binding_size));
     let shader_f16 = adapter.features().contains(::wgpu::Features::SHADER_F16);
     let adapter_info = adapter.get_info();
     let serial_row_kernels = std::env::var_os("RSTORCH_WGPU_SERIAL_ROWS").is_some()
@@ -344,6 +360,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         readbacks: Mutex::new(HashMap::new()),
         batch: Mutex::new(None),
         params,
+        max_tensor_bytes,
         dummy,
         status,
     }))
@@ -535,12 +552,29 @@ impl Context {
             .clone()
     }
 
-    fn allocate(&self, bytes: usize, label: &'static str) -> Arc<::wgpu::Buffer> {
-        let requested = bytes.max(4) as u64;
+    /// The storage size of `len` elements, if one binding can hold it.
+    fn tensor_bytes(&self, op: &'static str, len: usize, dtype: DType) -> Result<usize> {
+        let width = element_bytes(dtype)
+            .ok_or_else(|| Error::unsupported(op, Device::Wgpu(self.ordinal), dtype))?;
+        len.checked_mul(width)
+            .filter(|&bytes| bytes as u64 <= self.max_tensor_bytes)
+            .ok_or_else(|| Error::InvalidArg {
+                op,
+                msg: format!(
+                    "{len} {dtype} elements exceed the {} bytes one tensor may occupy on this \
+                     wgpu adapter",
+                    self.max_tensor_bytes
+                ),
+            })
+    }
+
+    /// A buffer for `len` elements of `dtype`, reused if one is idle.
+    fn allocate(&self, op: &'static str, len: usize, dtype: DType) -> Result<Arc<::wgpu::Buffer>> {
+        let requested = self.tensor_bytes(op, len, dtype)?.max(4) as u64;
         let alignment = if requested <= 1 << 20 { 256 } else { 4096 };
         let size = requested
-            .checked_add(alignment - 1)
-            .map_or(requested, |rounded| rounded / alignment * alignment);
+            .next_multiple_of(alignment)
+            .min(self.max_tensor_bytes);
         // Held across the allocation below on purpose: releasing it early
         // would let two callers race past the reuse check and each allocate
         // a fresh buffer instead of one reusing the other's.
@@ -548,10 +582,10 @@ impl Context {
         let mut buffers = self.buffers.lock().expect("wgpu buffer pool poisoned");
         let entries = buffers.entry(size).or_default();
         if let Some(buffer) = entries.iter().find(|buffer| Arc::strong_count(buffer) == 1) {
-            return Arc::clone(buffer);
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.device.create_buffer(&::wgpu::BufferDescriptor {
-            label: Some(label),
+            label: Some(op),
             size,
             usage: ::wgpu::BufferUsages::STORAGE
                 | ::wgpu::BufferUsages::COPY_SRC
@@ -559,7 +593,7 @@ impl Context {
             mapped_at_creation: false,
         }));
         entries.push(Arc::clone(&buffer));
-        buffer
+        Ok(buffer)
     }
 
     // Keep this submission boundary flat: each argument maps directly to one
@@ -752,9 +786,12 @@ impl Context {
         if requested == 0 {
             return Ok(Vec::new());
         }
-        let size = requested
-            .checked_add(255)
-            .map_or(requested, |rounded| rounded / 256 * 256);
+        let largest = self.device.limits().max_buffer_size;
+        if requested > largest && bytes != 0 && !unread.is_empty() {
+            self.read(validations, source, 0)?;
+            return self.read(validations, source, bytes);
+        }
+        let size = requested.next_multiple_of(256).min(largest);
         let staging = {
             // Held across the allocation below on purpose: releasing it early
             // would let two callers race past the reuse check and each
@@ -897,11 +934,7 @@ impl WgpuBackend {
         for (view, base) in inputs.iter().zip([8usize, 26, 44]) {
             descriptor(&mut params, base, view.layout(), entry)?;
         }
-        let output = context.allocate(
-            len * element_bytes(dtype)
-                .ok_or_else(|| Error::unsupported(entry, Device::Wgpu(self.ordinal), dtype))?,
-            entry,
-        );
+        let output = context.allocate(entry, len, dtype)?;
         context
             .dispatch(
                 entry, &values, output, len, len, dtype, &params, validate, None,
@@ -948,8 +981,7 @@ impl BackendOps for WgpuBackend {
     fn transfer_in(&self, host: CpuStorage) -> Result<Storage> {
         let dtype = host.dtype();
         let context = context(self.ordinal)?;
-        element_bytes(dtype)
-            .ok_or_else(|| Error::unsupported("transfer_in", Device::Wgpu(self.ordinal), dtype))?;
+        context.tensor_bytes("transfer_in", host.len(), dtype)?;
         if dtype == DType::F16 && context.f16_shaders.is_none() {
             return Err(Error::unsupported(
                 "transfer_in",
@@ -977,7 +1009,7 @@ impl BackendOps for WgpuBackend {
         };
         let contents = f16_data.as_deref().unwrap_or_else(|| bytes_of_words(&data));
         let buffer = if contents.is_empty() {
-            context.allocate(4, "rstorch upload")
+            context.allocate("transfer_in", 0, dtype)?
         } else {
             Arc::new(
                 context
@@ -1443,7 +1475,7 @@ impl BackendOps for WgpuBackend {
                 got: input.device(),
             });
         }
-        let output = context.allocate(len * element_bytes(dtype).unwrap(), "reduce");
+        let output = context.allocate("reduce", len, dtype)?;
         context
             .dispatch(
                 if dtype == DType::F16 {
@@ -1524,7 +1556,7 @@ impl BackendOps for WgpuBackend {
         let context = context(self.ordinal)?;
         let a = storage(lhs, "matmul", self.ordinal)?;
         let b = storage(rhs, "matmul", self.ordinal)?;
-        let output = context.allocate(batch * m * n * element_bytes(dtype).unwrap(), "matmul");
+        let output = context.allocate("matmul", batch * m * n, dtype)?;
         context
             .dispatch(
                 if dtype == DType::F16 {
@@ -1676,10 +1708,7 @@ impl BackendOps for WgpuBackend {
             storage(indices, "scatter_add", self.ordinal)?,
             storage(src, "scatter_add", self.ordinal)?,
         ];
-        let output = context.allocate(
-            x.layout().num_elements() * element_bytes(dtype).unwrap(),
-            "scatter_add",
-        );
+        let output = context.allocate("scatter_add", x.layout().num_elements(), dtype)?;
         context
             .dispatch(
                 if dtype == DType::F16 {
@@ -1867,10 +1896,7 @@ impl BackendOps for WgpuBackend {
         for (view, base) in inputs.iter().zip([8usize, 26, 44]) {
             descriptor(&mut params, base, view.layout(), entry)?;
         }
-        let output = context.allocate(
-            x.layout().num_elements() * element_bytes(dtype).unwrap(),
-            entry,
-        );
+        let output = context.allocate(entry, x.layout().num_elements(), dtype)?;
         let result = context.dispatch(
             entry,
             &values,

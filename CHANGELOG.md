@@ -22,9 +22,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
-- WGPU row-wise operations (softmax, layer norm, reductions) over more than
-  65,535 rows, and elementwise operations over more than 16.7 million elements,
-  no longer panic in the driver validation layer.
+- WGPU operations are no longer limited to 65,535 rows (softmax, layer norm,
+  reductions) or 16.7 million elements (elementwise). A tensor may be as large
+  as the adapter lets one buffer binding be, instead of 128 MiB everywhere, and
+  a larger one returns `Error::InvalidArg` instead of panicking.
 - On WGPU, `cat` and `stack` report an out-of-range index behind any of their
   parts instead of only the last one, and a tensor carries each deferred bounds
   check once, so reusing an indexed result no longer multiplies readbacks.
