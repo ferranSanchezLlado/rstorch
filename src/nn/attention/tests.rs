@@ -216,6 +216,39 @@ fn sdpa_gradients_match_finite_differences() {
 }
 
 #[test]
+fn reduced_precision_scores_only_overflow_after_the_scale() {
+    // 64 · 33² does not fit in F16, but divided by √64 it does.
+    let run = |dtype: DType| {
+        let of = |values: Vec<f32>, shape: [usize; 2]| {
+            let x = Tensor::from_vec(values, shape, &CPU).unwrap();
+            x.to_dtype(dtype).unwrap().traced().unwrap()
+        };
+        let q = of(vec![33.0; 64], [1, 64]);
+        // The second key scores one less than the first.
+        let mut keys = vec![33.0; 128];
+        keys[127] -= 8.0 / 33.0;
+        let (k, val) = (of(keys, [2, 64]), of(vec![1.0, 2.0], [2, 1]));
+        let out = scaled_dot_product_attention(&q, &k, &val, None).unwrap();
+        let grads = out.backward().unwrap();
+        [
+            out,
+            grads.wrt_input(&q).unwrap(),
+            grads.wrt_input(&k).unwrap(),
+        ]
+        .map(|x| v(&x.to_dtype(DType::F32).unwrap()))
+        .concat()
+    };
+    let wide = run(DType::F32);
+    // The scores have a spacing of 8 in F16, and one of 64 in BF16.
+    assert!((1.0..=1.5).contains(&wide[0]), "{wide:?}");
+    for dtype in [DType::F16, DType::BF16] {
+        let narrow = run(dtype);
+        assert!((1.0..=1.5).contains(&narrow[0]), "{dtype}: {narrow:?}");
+        assert!(narrow.iter().all(|x| x.is_finite()), "{dtype}: {narrow:?}");
+    }
+}
+
+#[test]
 fn sdpa_rejects_shapes_that_do_not_line_up() {
     let ok = t(&[3, 4]);
     // head_dim disagreement between q and k.

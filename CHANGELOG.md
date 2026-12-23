@@ -290,6 +290,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - On WGPU, every gradient reports an out-of-range index or class label behind
   the value it was computed from, whether or not it depends on what was
   selected, so a bad batch cannot update parameters unnoticed.
+- `scaled_dot_product_attention` divides the queries by `√head_dim` instead of
+  the product, which could overflow `F16` where the scores do not and turn the
+  output into NaN. `F32` results change in the last bits, unless `head_dim` is a
+  power of four.
 
 ## [1.0.0] - 2026-09-07
 
