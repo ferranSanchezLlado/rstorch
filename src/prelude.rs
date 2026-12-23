@@ -23,8 +23,8 @@ pub use crate::nn::{AttentionInput, Embedding, MultiHeadAttention};
 // The trait and derive macro intentionally share the name `Module`.
 pub use crate::Module;
 
-// Transformer model and generation cache.
-pub use crate::models::{DecoderTransformer, KvCache, TransformerConfig};
+// Transformer model, generation options and generation cache.
+pub use crate::models::{DecoderTransformer, GenerateOptions, KvCache, TransformerConfig};
 
 // Convolution and pooling layers.
 pub use crate::nn::{AvgPool2d, Conv2d, Flatten, Identity, MaxPool2d};
