@@ -48,8 +48,8 @@ fn check_index_operand(op: &'static str, data: &Tensor, indices: &Tensor) -> Res
 /// zero tensor of `shape` with the upstream gradient's slices accumulated
 /// back at `indices` (backend `index_add`).
 ///
-/// Not a differentiable op — it runs *inside* a backward closure, on an
-/// already-computed cotangent.
+/// The adjoint of `index_select`, which is therefore its own gradient. Recorded
+/// for the sake of a backward pass that creates a graph.
 fn index_add_into_zeros(
     shape: &Shape,
     dtype: DType,
@@ -65,17 +65,18 @@ fn index_add_into_zeros(
         indices.ready_view()?,
         src.ready_view()?,
     )?;
-    Ok(Tensor::from_parts(
-        storage,
-        Layout::contiguous(shape.clone())?,
-    ))
+    let out = Tensor::from_parts(storage, Layout::contiguous(shape.clone())?);
+    Ok(autograd::record("index_add", out, &[src], |_| {
+        let indices = indices.clone();
+        move |_, g| Ok(vec![Some(g.index_select(axis as isize, &indices)?)])
+    }))
 }
 
 /// The cotangent of a [`gather`](Tensor::gather) input: a fresh zero tensor
 /// of `shape` with the upstream gradient scattered back element-wise through
 /// `indices` (backend `scatter_add`); duplicate destinations accumulate.
 ///
-/// Not a differentiable op — see [`index_add_into_zeros`].
+/// Recorded with `gather` as its gradient, like [`index_add_into_zeros`].
 fn scatter_add_into_zeros(
     shape: &Shape,
     dtype: DType,
@@ -91,10 +92,11 @@ fn scatter_add_into_zeros(
         indices.ready_view()?,
         src.ready_view()?,
     )?;
-    Ok(Tensor::from_parts(
-        storage,
-        Layout::contiguous(shape.clone())?,
-    ))
+    let out = Tensor::from_parts(storage, Layout::contiguous(shape.clone())?);
+    Ok(autograd::record("scatter_add", out, &[src], |_| {
+        let indices = indices.clone();
+        move |_, g| Ok(vec![Some(g.gather(axis as isize, &indices)?)])
+    }))
 }
 
 impl Tensor {
@@ -352,18 +354,26 @@ impl Tensor {
     /// As [`index_range`](Self::index_range): [`Error::InvalidArg`] if `t`
     /// is not exactly representable as an `f64` range bound.
     pub fn causal_mask(t: usize, device: &Device) -> Result<Tensor> {
+        Tensor::causal_mask_from(0, t, device)
+    }
+
+    /// The rows `start..t` of [`causal_mask`](Tensor::causal_mask), without
+    /// building the ones before them: what queries that follow `start` cached
+    /// positions need.
+    pub(crate) fn causal_mask_from(start: usize, t: usize, device: &Device) -> Result<Tensor> {
         let positions = Tensor::index_range(t, device)?;
-        let square = Shape::from([t, t]);
+        let rows = positions.layout().narrow(0, start, t - start)?;
+        let shape = Shape::from([t - start, t]);
         // Query index down the rows, key index across the columns: two
         // zero-copy stride-0 views of the same `[t]` buffer.
-        let queries = positions.layout().unsqueeze(1)?.broadcast_to(&square)?;
-        let keys = positions.layout().unsqueeze(0)?.broadcast_to(&square)?;
+        let queries = rows.unsqueeze(1)?.broadcast_to(&shape)?;
+        let keys = positions.layout().unsqueeze(0)?.broadcast_to(&shape)?;
         let storage = dispatch::backend(*device).compare(
             CmpOp::Gt,
             View::ready(positions.storage(), &keys)?,
             View::ready(positions.storage(), &queries)?,
         )?;
-        Ok(Tensor::from_parts(storage, Layout::contiguous(square)?))
+        Ok(Tensor::from_parts(storage, Layout::contiguous(shape)?))
     }
 
     // ---- triangular masks, one-hot, flip, sort -----------------------

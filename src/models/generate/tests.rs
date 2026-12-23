@@ -125,7 +125,7 @@ fn top_p_sees_the_distribution_after_temperature_and_top_k() {
 fn the_repetition_penalty_lowers_logits_of_either_sign_once() {
     let greedy = options().with_temperature(0.0).with_repetition_penalty(2.0);
     let mut rng = Rng::seed(0);
-    let mut pick = |values: &[f32], history: &[i64]| {
+    let mut pick = |values: &[f32], history: &[usize]| {
         sample(&row(values), &[history.to_vec()], &greedy, &mut rng).unwrap()[0]
     };
     // 4 / 2 = 2 drops below 3, and stays above 1.9 however often it occurred.
@@ -159,7 +159,7 @@ fn every_float_dtype_is_read_and_extreme_scales_stay_finite() {
     assert_eq!(sample(&huge, &[], &cold, &mut rng).unwrap(), [1]);
 }
 
-fn assert_invalid(logits: &Tensor, history: &[Vec<i64>], options: &GenerateOptions) {
+fn assert_invalid(logits: &Tensor, history: &[Vec<usize>], options: &GenerateOptions) {
     let result = sample(logits, history, options, &mut Rng::seed(0));
     assert!(
         matches!(result, Err(Error::InvalidArg { op: "sample", .. })),
@@ -207,7 +207,7 @@ fn negative_infinity_bans_a_token_under_every_option() {
 
     let mut rng = Rng::seed(0);
     let greedy = options().with_temperature(0.0);
-    let pick = |options: &GenerateOptions, history: &[i64], rng: &mut Rng| {
+    let pick = |options: &GenerateOptions, history: &[usize], rng: &mut Rng| {
         sample(&logits, &[history.to_vec()], options, rng).unwrap()[0]
     };
     assert_eq!(pick(&greedy, &[], &mut rng), 1);
@@ -239,7 +239,7 @@ fn options_and_operands_out_of_range_are_errors() {
     }
     for penalty in [1.0, 1.5] {
         let options = options().with_repetition_penalty(penalty);
-        for history in [vec![vec![2]], vec![vec![-1]], vec![vec![0], vec![0]]] {
+        for history in [vec![vec![2]], vec![vec![0], vec![0]]] {
             assert_invalid(&logits, &history, &options);
         }
     }
@@ -263,7 +263,7 @@ fn rows_end_independently_and_the_model_sees_only_new_ids() {
     let prompt = Tensor::from_vec(vec![5i64, 5, 6, 6], [2, 2], &Device::Cpu).unwrap();
     // Row 0 counts 0, 1, 2, ... and row 1 counts 3, 4, 5, ...
     let (mut step, mut inputs, mut streamed) = (0, Vec::new(), Vec::new());
-    let mut on_token = |row: usize, id: i64| {
+    let mut on_token = |row: usize, id: usize| {
         streamed.push((row, id));
         if id == 5 {
             ControlFlow::Break(())
@@ -292,12 +292,12 @@ fn rows_end_independently_and_the_model_sees_only_new_ids() {
 
 /// Rows of prompt `[row]` over uniform logits, so that the output shows nothing
 /// but the draws. Row `r` ends after `lengths[r]` tokens.
-fn draw_rows(lengths: &[usize], options: &GenerateOptions, rng: &mut Rng) -> Vec<Vec<i64>> {
+fn draw_rows(lengths: &[usize], options: &GenerateOptions, rng: &mut Rng) -> Vec<Vec<usize>> {
     let batch = lengths.len();
     let prompt = (0..batch as i64).collect();
     let prompt = Tensor::from_vec(prompt, [batch, 1], &Device::Cpu).unwrap();
     let mut left = lengths.to_vec();
-    let mut on_token = |row: usize, _id: i64| {
+    let mut on_token = |row: usize, _id: usize| {
         left[row] -= 1;
         if left[row] == 0 {
             ControlFlow::Break(())
@@ -364,6 +364,8 @@ fn the_loop_rejects_bad_prompts_options_and_logits() {
     assert!(run(&prompt, &options(), certain(1, 3, |_| 0)).is_ok());
     assert!(run(&prompt, &options(), certain(2, 3, |_| 0)).is_err());
     assert!(run(&prompt, &options().with_top_p(2.0), certain(1, 3, |_| 0)).is_err());
+    let negative = Tensor::from_vec(vec![-1i64], [1, 1], &Device::Cpu).unwrap();
+    assert!(run(&negative, &options(), certain(1, 3, |_| 0)).is_err());
     let empty = prompt.narrow(1, 0, 0).unwrap();
     assert!(run(&empty, &options(), certain(1, 3, |_| 0)).is_err());
 }

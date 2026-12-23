@@ -25,7 +25,7 @@ use std::path::Path;
 /// use rstorch::{DType, Device};
 ///
 /// let table = "length,width,species\n5.1,3.5,0\n6.2,2.9,1\n";
-/// let flowers = CsvDataset::parse(table, "species", DType::I64, &Device::Cpu)?;
+/// let flowers = CsvDataset::from_text(table, "species", DType::I64, &Device::Cpu)?;
 /// assert_eq!(flowers.feature_names(), ["length", "width"]);
 ///
 /// let (x, y) = flowers.batch(&[1])?;
@@ -40,19 +40,19 @@ pub struct CsvDataset {
 }
 
 impl CsvDataset {
-    /// Reads the CSV file at `path`; see [`parse`](Self::parse).
+    /// Reads the CSV file at `path`; see [`from_text`](Self::from_text).
     ///
     /// # Errors
     ///
     /// [`Error::Io`] if the file cannot be read or is not UTF-8, and as
-    /// [`parse`](Self::parse).
-    pub fn open(
+    /// [`from_text`](Self::from_text).
+    pub fn load(
         path: impl AsRef<Path>,
         target: &str,
         target_dtype: DType,
         device: &Device,
     ) -> Result<CsvDataset> {
-        CsvDataset::parse(
+        CsvDataset::from_text(
             &std::fs::read_to_string(path)?,
             target,
             target_dtype,
@@ -71,7 +71,7 @@ impl CsvDataset {
     /// naming the line, for malformed quoting, a record whose length differs
     /// from the header's, or a cell that is not a number of the right kind,
     /// and for a header without `target` or with it twice.
-    pub fn parse(
+    pub fn from_text(
         text: &str,
         target: &str,
         target_dtype: DType,
@@ -79,7 +79,7 @@ impl CsvDataset {
     ) -> Result<CsvDataset> {
         if !matches!(target_dtype, DType::I64 | DType::F32) {
             return Err(Error::InvalidArg {
-                op: "CsvDataset::parse",
+                op: "CsvDataset::from_text",
                 msg: format!("targets can be read as i64 or f32, not {target_dtype}"),
             });
         }
@@ -280,20 +280,20 @@ mod tests {
     #[test]
     fn the_target_can_be_any_column_and_either_kind() {
         let text = "\u{feff}y,\"a, b\", c \r\n1, 2.5 ,3e1\r\n-4,\"5\",6\r\n";
-        let ds = CsvDataset::parse(text, "y", DType::F32, &CPU).unwrap();
+        let ds = CsvDataset::from_text(text, "y", DType::F32, &CPU).unwrap();
         assert_eq!(ds.feature_names(), ["a, b", "c"]);
         let (x, y) = ds.batch(&[0, 1]).unwrap();
         assert_eq!(x.to_vec::<f32>().unwrap(), [2.5, 30.0, 5.0, 6.0]);
         assert_eq!(y.to_vec::<f32>().unwrap(), [1.0, -4.0]);
 
-        let ds = CsvDataset::parse(text, "y", DType::I64, &CPU).unwrap();
+        let ds = CsvDataset::from_text(text, "y", DType::I64, &CPU).unwrap();
         assert_eq!(ds.tensors().targets().to_vec::<i64>().unwrap(), [1, -4]);
     }
 
     #[test]
     fn bad_tables_are_rejected_with_their_line() {
         let error = |text| {
-            CsvDataset::parse(text, "y", DType::I64, &CPU)
+            CsvDataset::from_text(text, "y", DType::I64, &CPU)
                 .unwrap_err()
                 .to_string()
         };
@@ -308,6 +308,6 @@ mod tests {
         // A long header promises nothing about the rows.
         let wide = format!("{}y\n{}", ",".repeat(5000), "1\n".repeat(5000));
         assert!(error(&wide).contains("line 2 has 1 fields"));
-        assert!(CsvDataset::parse("y\n1\n", "y", DType::Bool, &CPU).is_err());
+        assert!(CsvDataset::from_text("y\n1\n", "y", DType::Bool, &CPU).is_err());
     }
 }

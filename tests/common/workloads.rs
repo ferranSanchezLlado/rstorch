@@ -1,4 +1,5 @@
-//! The crate's two flagship training loops, run on a device and on CPU.
+//! The crate's two flagship training loops, and second derivatives, run on a
+//! device and on CPU.
 //!
 //! These are the programs the README and `models` advertise, driven only
 //! through the public API: a backend that cannot run one of them cannot train,
@@ -8,10 +9,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use rstorch::BackwardOptions;
 use rstorch::lazy::set_fusion;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
+use rstorch::{BackwardOptions, func};
 
 /// Largest accepted `|device - cpu|`, relative to the largest CPU magnitude in
 /// the same tensor, so that small gradients are held to the same standard as
@@ -212,8 +213,14 @@ enum BadIndex {
 }
 
 /// Takes one optimizer step that involves index 7 of an axis of three, then
-/// reads `target` of the result: the loss, or one parameter.
-fn step_on_a_bad_index(device: &Device, case: BadIndex, target: Option<&str>) -> Result<()> {
+/// reads `target` of the result: the loss, or one parameter. `create_graph` is
+/// the option of that name, which walks the graph in a different way.
+fn step_on_a_bad_index(
+    device: &Device,
+    case: BadIndex,
+    create_graph: bool,
+    target: Option<&str>,
+) -> Result<()> {
     let mut rng = Rng::seed(3);
     let mut model = Mlp {
         fc1: Linear::new(4, 5, device, &mut rng)?,
@@ -224,25 +231,26 @@ fn step_on_a_bad_index(device: &Device, case: BadIndex, target: Option<&str>) ->
     let table = Tensor::ones([3, 3], DType::F32, device)?;
     let selected = || table.index_select(0, &indices);
     let logits = model.forward(&x, Mode::TRAIN)?;
-    let with = |cotangent| BackwardOptions::new().with_cotangent(cotangent);
+    let options = BackwardOptions::new().with_create_graph(create_graph);
+    let with = |cotangent| options.clone().with_cotangent(cotangent);
     let (loss, grads) = match case {
         BadIndex::Label | BadIndex::LabelBesideIgnored => {
             let loss = match case {
                 BadIndex::Label => logits.cross_entropy(&indices)?,
                 _ => logits.cross_entropy_ignore_index(&indices, 0)?,
             };
-            let grads = loss.backward()?;
+            let grads = loss.backward_with(&options)?;
             (loss, grads)
         }
         BadIndex::AddedTerm => {
             let loss = logits.add(&selected()?)?.mean_all()?;
-            let grads = loss.backward()?;
+            let grads = loss.backward_with(&options)?;
             (loss, grads)
         }
         BadIndex::ZeroedTerm => {
             let zeroed = selected()?.mul_scalar(0.0)?;
             let loss = logits.add(&zeroed)?.mean_all()?;
-            (loss.clone(), loss.into_backward()?)
+            (loss.clone(), loss.into_backward_with(&options)?)
         }
         BadIndex::AddedTermWithCotangent => {
             let output = logits.add(&selected()?)?;
@@ -255,11 +263,14 @@ fn step_on_a_bad_index(device: &Device, case: BadIndex, target: Option<&str>) ->
         }
         BadIndex::BesideConstantRule => {
             let constant = table.clone();
-            let flat = Tensor::with_gradient("constant", &logits, &[&logits], move |_, _| {
-                Ok(vec![Some(constant.clone())])
-            })?;
+            let flat = Tensor::with_differentiable_gradient(
+                "constant",
+                &logits,
+                &[&logits],
+                move |_, _, _| Ok(vec![Some(constant.clone())]),
+            )?;
             let loss = flat.add(&selected()?)?.mean_all()?;
-            let grads = loss.backward()?;
+            let grads = loss.backward_with(&options)?;
             (loss, grads)
         }
     };
@@ -300,12 +311,13 @@ pub(crate) fn bad_indices_are_reported(device: &Device) {
                 continue;
             }
             for device in [&Device::Cpu, device] {
-                for fusion in [false, true] {
+                for (fusion, create_graph) in [(false, false), (true, false), (false, true)] {
                     let _fusion = set_fusion(fusion);
-                    let result = step_on_a_bad_index(device, case, target);
+                    let result = step_on_a_bad_index(device, case, create_graph, target);
                     if !matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })) {
                         missed.push(format!(
-                            "{device}, fusion {fusion}: {case:?}, reading {target:?}: {result:?}"
+                            "{device}, fusion {fusion}, create_graph {create_graph}: {case:?}, \
+                             reading {target:?}: {result:?}"
                         ));
                     }
                 }
@@ -333,4 +345,121 @@ pub(crate) fn classifier_matches_cpu(device: &Device) -> Result<()> {
 pub(crate) fn transformer_matches_cpu(device: &Device) -> Result<()> {
     let _exclusive = exclusive();
     assert_matches_cpu(run_transformer, device)
+}
+
+/// A transform must report an index out of range that its function used, also
+/// where the derivative is a zero that nothing was computed for.
+pub(crate) fn transforms_report_bad_indices(device: &Device) -> Result<()> {
+    let _exclusive = exclusive();
+    let x = Tensor::ones([2], DType::F32, device)?;
+    let indices = Tensor::from_vec(vec![7i64], [1], device)?;
+    let linear = |x: &Tensor| x.index_select(0, &indices)?.sum_all();
+    let constant = |x: &Tensor| linear(&x.detach());
+    let read = |t: Result<Tensor>| t.and_then(|t| t.to_vec::<f32>());
+    let product = |pair: Result<(Tensor, Tensor)>| read(pair.map(|(_, product)| product));
+    let seed = Tensor::ones((), DType::F32, device)?;
+    for (name, result) in [
+        ("grad", read(func::grad(linear, &x))),
+        ("vjp", product(func::vjp(linear, &x, &seed))),
+        ("jvp", product(func::jvp(linear, &x, &x))),
+        ("hvp", read(func::hvp(linear, &x, &x))),
+        ("jacobian", read(func::jacobian(linear, &x))),
+        ("hessian", read(func::hessian(linear, &x))),
+        ("grad, constant", read(func::grad(constant, &x))),
+        ("vjp, constant", product(func::vjp(constant, &x, &seed))),
+        ("jvp, constant", product(func::jvp(constant, &x, &x))),
+        ("hvp, constant", read(func::hvp(constant, &x, &x))),
+        ("jacobian, constant", read(func::jacobian(constant, &x))),
+        ("hessian, constant", read(func::hessian(constant, &x))),
+    ] {
+        assert!(
+            matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })),
+            "{device}, {name}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Second derivatives, which take the backward rules through paths that a
+/// first-order pass has no use for: Hessian-vector products of one function per
+/// family of rule, and the parameter gradients of a gradient penalty.
+pub(crate) fn second_order_matches_cpu(device: &Device) -> Result<()> {
+    type Function = fn(&Tensor) -> Result<Tensor>;
+    let _exclusive = exclusive();
+    let functions: [(&str, Function); 12] = [
+        ("activations", |x| {
+            let h = x.gelu()?.add(&x.tanh()?)?.add(&x.sigmoid()?)?;
+            h.add(&x.softplus()?)?.add(&x.elu(1.0)?)
+        }),
+        ("division and roots", |x| {
+            let positive = x.mul(x)?.add_scalar(0.5)?;
+            x.div(&positive)?.add(&positive.sqrt()?.ln()?)
+        }),
+        ("extrema", |x| {
+            x.max_keepdim(1)?.mul(&x.exp()?.min_keepdim(0)?)
+        }),
+        ("statistics", |x| {
+            x.std_keepdim(1)?.mul(&x.norm_keepdim(0, 2.0)?)
+        }),
+        ("softmax", |x| x.softmax(-1)?.mul(&x.log_softmax(0)?)),
+        ("cumsum", |x| x.cumsum(1)?.exp()),
+        ("matmul", |x| x.matmul(&x.transpose(0, 1)?)?.tanh()),
+        ("indexing", |x| {
+            let rows = Tensor::index_vec(&[2, 0, 2], &x.device())?;
+            let picked = x.index_select(0, &rows)?;
+            Tensor::cat(&[&picked.exp()?, &x.narrow(0, 1, 2)?.tanh()?], 0)
+        }),
+        ("losses", |x| {
+            let labels = Tensor::from_vec(vec![1i64, 3, 0], [3], &x.device())?;
+            x.cross_entropy(&labels)?.add(&x.tanh()?.mse_loss(x)?)
+        }),
+        ("layer norm", |x| {
+            LayerNorm::new([4], &x.device())?
+                .forward(x, Mode::EVAL.recorded())?
+                .tanh()
+        }),
+        ("convolution", |x| {
+            let weight = x.narrow(0, 0, 2)?.narrow(1, 1, 2)?.reshape([1, 1, 2, 2])?;
+            let image = x.reshape([1, 1, 3, 4])?;
+            image.conv2d(&weight, (1, 2), (1, 1), (1, 1))?.tanh()
+        }),
+        ("pooling", |x| {
+            let image = x.exp()?.reshape([1, 1, 3, 4])?;
+            let largest = image.max_pool2d((2, 2), (1, 1), (1, 1))?;
+            largest.mul(&image.avg_pool2d((2, 2), (1, 1), (1, 1))?)
+        }),
+    ];
+    let mut rng = Rng::seed(17);
+    let x = Tensor::randn([3, 4], DType::F32, &Device::Cpu, &mut rng)?;
+    let direction = Tensor::randn([3, 4], DType::F32, &Device::Cpu, &mut rng)?;
+    for (name, function) in functions {
+        let product = |device: &Device| {
+            let (x, direction) = (x.to_device(device)?, direction.to_device(device)?);
+            func::hvp(|x| function(x)?.sum_all(), &x, &direction)?.to_vec::<f32>()
+        };
+        let cpu = product(&Device::Cpu)?;
+        assert!(cpu.iter().any(|v| v.abs() > 1e-3), "{name}: {cpu:?}");
+        assert_close(name, &cpu, &product(device)?);
+    }
+
+    let penalty = |device: &Device| {
+        let mut rng = Rng::seed(3);
+        let mut model = Mlp {
+            fc1: Linear::new(4, 5, device, &mut rng)?,
+            fc2: Linear::new(5, 3, device, &mut rng)?,
+        };
+        let x = x.to_device(device)?;
+        let score = model.forward(&x, Mode::TRAIN)?.mean_all()?;
+        let slope = func::grad(|x| model.forward(x, Mode::TRAIN)?.sum_all(), &x)?;
+        let excess = slope.norm(1, 2.0)?.sub_scalar(1.0)?;
+        // Not `pow`, which CUDA has no kernel for.
+        let penalty = excess.mul(&excess)?.mean_all()?;
+        let grads = score.add(&penalty)?.into_backward()?;
+        gradients(&model, &grads)
+    };
+    let (cpu, got) = (penalty(&Device::Cpu)?, penalty(device)?);
+    for (path, cpu) in &cpu {
+        assert_close(path, cpu, &got[path]);
+    }
+    Ok(())
 }

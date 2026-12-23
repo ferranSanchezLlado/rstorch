@@ -157,9 +157,9 @@ impl Scratch {
 
     fn repo(&self, server: &Server) -> HfRepo {
         HfRepo::new("owner/name")
-            .endpoint(&server.url)
-            .token("hf_secret")
-            .cache(DatasetHub::new(&self.0))
+            .with_endpoint(&server.url)
+            .with_token("hf_secret")
+            .with_cache(DatasetHub::new(&self.0))
     }
 
     /// The temporary files, of any download.
@@ -196,7 +196,7 @@ fn weights() -> &'static [u8] {
 fn a_small_file_downloads_once_and_is_then_served_from_the_cache() {
     let scratch = Scratch::new("small");
     let server = Server::start(|request| reply_to(request, &[("ETag", "\"10c6\"")], b"{}"));
-    let repo = scratch.repo(&server).revision("refs/pr/1");
+    let repo = scratch.repo(&server).with_revision("refs/pr/1");
 
     let path = repo.get("sub dir/config.json").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"{}");
@@ -231,9 +231,9 @@ fn a_dataset_repository_has_its_own_url_and_directory() {
     let scratch = Scratch::new("dataset");
     let server = Server::start(|request| reply_to(request, &[], b"a,b"));
     let path = HfRepo::dataset("owner/name")
-        .endpoint(format!("{}/", server.url))
-        .token("")
-        .cache(DatasetHub::new(&scratch.0))
+        .with_endpoint(format!("{}/", server.url))
+        .with_token("")
+        .with_cache(DatasetHub::new(&scratch.0))
         .get("train.csv")
         .unwrap();
     assert!(path.ends_with("huggingface/datasets--owner--name/main/train.csv"));
@@ -700,14 +700,14 @@ fn names_that_differ_only_in_case_are_never_confused() {
     ] {
         let scratch = Scratch::new(&format!("case-{case}"));
         let get = |(revision, file): (&str, &str)| {
-            let repo = scratch.repo(&server).revision(revision);
+            let repo = scratch.repo(&server).with_revision(revision);
             repo.get(file).map(|path| fs::read_to_string(path).unwrap())
         };
         let expected = |(revision, file)| format!("/owner/name/resolve/{revision}/{file}");
         assert_eq!(get(first).unwrap(), expected(first));
         let ignores_case = scratch
             .repo(&server)
-            .revision(second.0)
+            .with_revision(second.0)
             .path(second.1)
             .unwrap()
             .exists();
@@ -733,7 +733,7 @@ fn names_that_differ_only_in_case_are_never_confused_when_downloaded_together() 
     let scratch = Scratch::new("case-together");
     let server = Server::start(|request| reply_to(request, &[], request.path.as_bytes()));
     for round in 0..100 {
-        let repo = scratch.repo(&server).revision(format!("r{round}"));
+        let repo = scratch.repo(&server).with_revision(format!("r{round}"));
         let names = ["VEC1", "vec1"];
         let own = |name| format!("/owner/name/resolve/r{round}/{name}");
         let read = |path: PathBuf| fs::read_to_string(path).unwrap();
@@ -908,12 +908,12 @@ fn an_endpoint_that_redirects_elsewhere_is_named_in_the_error() {
 
 #[test]
 fn debug_output_hides_credentials_in_the_endpoint() {
-    let repo = HfRepo::new("a/b").token("");
+    let repo = HfRepo::new("a/b").with_token("");
     for endpoint in [
         "https://user:pw@mirror.example/hf",
         "user:pw@mirror.example",
     ] {
-        let text = format!("{:?}", repo.clone().endpoint(endpoint));
+        let text = format!("{:?}", repo.clone().with_endpoint(endpoint));
         assert!(text.contains("mirror.example"), "{text}");
         assert!(!text.contains("pw"), "{text}");
     }
@@ -936,7 +936,7 @@ fn http_errors_name_the_file_and_never_the_token() {
     let server = Server::start(|_| unreachable!("a bad token must not be sent"));
     let error = scratch
         .repo(&server)
-        .token("hf_secret\n")
+        .with_token("hf_secret\n")
         .get("config.json")
         .unwrap_err();
     assert!(!format!("{error:?}").contains("hf_secret"), "{error:?}");
@@ -1020,17 +1020,19 @@ fn names_that_leave_the_cache_are_rejected_before_any_request() {
     for id in [
         "", "..", "../x", "a/..", "a/b/c", "a/", "a--b", "a b", "a?b",
     ] {
-        let repo = HfRepo::new(id).token("").cache(DatasetHub::new(&scratch.0));
+        let repo = HfRepo::new(id)
+            .with_token("")
+            .with_cache(DatasetHub::new(&scratch.0));
         assert!(matches!(repo.get("f"), Err(Error::Data { .. })), "{id:?}");
     }
     for revision in ["", ".", ".."] {
-        let repo = repo.clone().revision(revision);
+        let repo = repo.clone().with_revision(revision);
         assert!(
             matches!(repo.get("f"), Err(Error::Data { .. })),
             "{revision:?}"
         );
     }
-    let escaped = repo.revision("../../x").path("f").unwrap();
+    let escaped = repo.with_revision("../../x").path("f").unwrap();
     assert!(escaped.ends_with("models--owner--name/..%2F..%2Fx/f"));
 }
 
@@ -1041,8 +1043,8 @@ fn a_real_file_downloads_from_hugging_face() {
     let scratch = Scratch::new("network");
     // The first file is stored in git and the second, 1 MB, in LFS.
     let repo = HfRepo::new("hf-internal-testing/tiny-random-gpt2")
-        .token("")
-        .cache(DatasetHub::new(&scratch.0));
+        .with_token("")
+        .with_cache(DatasetHub::new(&scratch.0));
     let config = fs::read_to_string(repo.get("config.json").unwrap()).unwrap();
     assert!(config.contains("\"gpt2\""), "{config}");
     let weights = repo.get("pytorch_model.bin").unwrap();

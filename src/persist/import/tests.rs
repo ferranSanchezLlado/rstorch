@@ -215,7 +215,7 @@ fn float_casts_are_opt_in_and_keep_values() {
     let stat = tensor(&[0.0], &[1]);
     let host = HostTensor::from_tensor(&tensor(&exact, &[2, 3])).unwrap();
     for dtype in [DType::F16, DType::BF16, DType::F64] {
-        let a = host.clone().cast_float(dtype).unwrap();
+        let a = host.cast_float(dtype).unwrap();
         let a = a.to_tensor(&CPU).unwrap();
         assert_eq!(a.dtype(), dtype);
         let path = dir.save("m.safetensors", &[("a", &a), ("b", &b), ("stat", &stat)]);
@@ -329,7 +329,7 @@ fn float_narrowing_matches_to_dtype() {
     let host = HostTensor::from_tensor(&t).unwrap();
     for dtype in [DType::F16, DType::BF16] {
         let want = HostTensor::from_tensor(&t.to_dtype(dtype).unwrap()).unwrap();
-        assert!(host.clone().cast_float(dtype).unwrap() == want, "{dtype}");
+        assert!(host.cast_float(dtype).unwrap() == want, "{dtype}");
     }
 }
 

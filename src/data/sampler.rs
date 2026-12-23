@@ -104,7 +104,7 @@ impl Sampler for ShuffledSampler {
 /// # let x = Tensor::arange(0.0, 10.0, 1.0, DType::F32, &Device::Cpu)?;
 /// # let dataset = TensorDataset::new(x.clone(), x)?;
 /// let train = DataLoader::new(&dataset, 4)
-///     .with_sampler(SubsetSampler::new(0..8).shuffled(1));
+///     .with_sampler(SubsetSampler::new(0..8).shuffle(1));
 /// let validation = DataLoader::new(&dataset, 4).with_sampler(SubsetSampler::new(8..10));
 /// assert_eq!((train.num_batches(), validation.num_batches()), (2, 1));
 /// # Ok(())
@@ -125,9 +125,10 @@ impl SubsetSampler {
         }
     }
 
-    /// Visits them in an order shuffled anew each epoch, derived from `seed`.
+    /// Visits them in an order shuffled anew each epoch, derived from `seed`,
+    /// like [`DataLoader::shuffle`](crate::data::DataLoader::shuffle).
     #[must_use]
-    pub fn shuffled(mut self, seed: u64) -> SubsetSampler {
+    pub fn shuffle(mut self, seed: u64) -> SubsetSampler {
         self.seed = Some(seed);
         self
     }
@@ -297,7 +298,7 @@ mod tests {
             Box::new(SequentialSampler),
             Box::new(ShuffledSampler::new(3)),
             Box::new(SubsetSampler::new([4, 1, 1])),
-            Box::new(SubsetSampler::new(2..9).shuffled(3)),
+            Box::new(SubsetSampler::new(2..9).shuffle(3)),
             Box::new(WeightedSampler::new([1.0; 9], 20, 3).unwrap()),
         ];
         for sampler in &samplers {
@@ -311,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_shuffled_subset_keeps_its_items_and_changes_order_by_epoch() {
-        let sampler = SubsetSampler::new(10..40).shuffled(0);
+        let sampler = SubsetSampler::new(10..40).shuffle(0);
         let (mut first, second) = (sampler.positions(100, 0), sampler.positions(100, 1));
         assert_ne!(first, second);
         first.sort_unstable();

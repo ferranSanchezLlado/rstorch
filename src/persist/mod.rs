@@ -43,7 +43,7 @@ mod host_tensor;
 mod import;
 mod options;
 mod restore;
-mod safetensors_io;
+pub(crate) mod safetensors_io;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

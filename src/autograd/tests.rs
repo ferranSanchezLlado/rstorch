@@ -6,7 +6,6 @@ use crate::backend::launches;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::nn::{Mode, Param};
-use std::sync::Weak;
 
 const CPU: Device = Device::Cpu;
 
@@ -75,7 +74,7 @@ fn make_leaf_shares_storage_and_carries_the_key() {
     let value = t(&[1.0, 2.0, 3.0], [3]);
     let key = GradKey::fresh();
     let leaf = make_leaf("traced", value.clone(), key);
-    assert_eq!(leaf.node().unwrap().key, Some(key));
+    assert_eq!(leaf.node().unwrap().key(), Some(key));
     assert_eq!(v(&leaf), v(&value));
     assert_eq!(leaf.dims(), value.dims());
 }
@@ -348,27 +347,26 @@ fn every_other_two_input_rule_does_less_work_for_one_input() {
 
 #[test]
 fn a_frozen_operand_keeps_only_what_the_other_gradient_reads() {
-    // The strong count of the storage buffer says who still holds it.
-    let holders = |t: &Tensor| match t.storage() {
-        crate::storage::Storage::Cpu(crate::storage::CpuStorage::F32(data)) => {
-            Arc::strong_count(data)
-        }
+    let buffer = |t: &Tensor| match t.storage() {
+        crate::storage::Storage::Cpu(crate::storage::CpuStorage::F32(data)) => Arc::downgrade(data),
         _ => unreachable!("an f32 CPU tensor"),
     };
-    let data = t(&[1.0, 2.0, 3.0, 4.0], [2, 2]);
+    let input = t(&[1.0, 2.0, 3.0, 4.0], [2, 2]).traced().unwrap();
     let weight = t(&[1.0, 0.0, 0.0, 1.0], [2, 2]);
-    let traced = weight.traced().unwrap();
-    let (data_before, weight_before) = (holders(&data), holders(&weight));
+    let (input_buffer, weight_buffer) = (buffer(&input), buffer(&weight));
 
-    let out = data.matmul(&traced).unwrap();
-    assert_eq!(holders(&data), data_before + 1, "d(weight) reads the data");
-    assert_eq!(
-        holders(&weight),
-        weight_before,
-        "only d(data) reads the weight"
+    let out = input.matmul(&weight).unwrap();
+    drop((input, weight));
+    assert!(
+        weight_buffer.upgrade().is_some(),
+        "d(input) reads the weight"
+    );
+    assert!(
+        input_buffer.upgrade().is_none(),
+        "only d(weight) reads the input"
     );
     drop(out);
-    assert_eq!(holders(&data), data_before);
+    assert!(weight_buffer.upgrade().is_none());
 }
 
 #[test]
@@ -607,14 +605,6 @@ fn anomaly_detection_names_the_earliest_of_several_anomalies() {
 }
 
 #[test]
-fn options_do_not_keep_the_graph_of_their_cotangent() {
-    let c = t(&[1.0], [1]).traced().unwrap();
-    let node = Arc::downgrade(c.node().unwrap());
-    let _options = BackwardOptions::new().with_cotangent(c);
-    assert!(node.upgrade().is_none());
-}
-
-#[test]
 fn accumulation_errors_name_the_method_that_was_called() {
     // The parameter changes dtype between two reads that share a gradient.
     let mut p = Param::new(t(&[1.0], [1]));
@@ -645,6 +635,293 @@ fn all_finite_is_not_fooled_by_large_or_empty_gradients() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(!grads(&[0.0, bad]).all_finite().unwrap());
     }
+}
+
+// ------------------------------------------------------------------
+// Differentiable gradients
+// ------------------------------------------------------------------
+
+fn create_graph() -> BackwardOptions {
+    BackwardOptions::new().with_create_graph(true)
+}
+
+#[test]
+fn gradients_are_traced_only_on_request_and_only_where_they_depend_on_a_leaf() {
+    let x = t(&[3.0], [1]).traced().unwrap();
+    let cube = x.mul(&x).unwrap().mul(&x).unwrap();
+    let slope = |options| {
+        let grads = cube.backward_with(&options).unwrap();
+        grads.wrt_input(&x).unwrap()
+    };
+    assert!(slope(BackwardOptions::new()).node().is_none());
+    let traced = slope(create_graph());
+    assert!(traced.node().is_some());
+    assert_eq!(v(&traced), vec![27.0]);
+
+    // The slope of a linear function is a constant.
+    let line = x.mul_scalar(2.0).unwrap().backward_with(&create_graph());
+    assert!(line.unwrap().wrt_input(&x).unwrap().node().is_none());
+}
+
+#[test]
+fn a_first_order_custom_rule_yields_a_gradient_that_cannot_be_differentiated() {
+    let x = t(&[2.0], [1]).traced().unwrap();
+    let c = t(&[5.0], [1]).traced().unwrap();
+    // y = c·opaque(x)·x, with d(opaque)/dx = 3.
+    let y = Tensor::with_gradient("opaque", &x, &[&x], |_, g| {
+        assert!(g.node().is_none());
+        Ok(vec![Some(g.mul_scalar(3.0)?)])
+    });
+    let y = y.unwrap().mul(&x).unwrap().mul(&c).unwrap();
+    let grads = y.backward_with(&create_graph()).unwrap();
+    let dx = grads.wrt_input(&x).unwrap();
+    assert_eq!(v(&dx), vec![40.0]);
+    assert_eq!(v(&y.backward().unwrap().wrt_input(&x).unwrap()), vec![40.0]);
+
+    // d(dx) runs into the rule, whichever leaf it is taken for.
+    let blocked = |t: &Tensor| t.backward().err().map(|e| e.to_string());
+    assert!(
+        blocked(&dx)
+            .unwrap()
+            .starts_with("opaque: its gradient cannot be")
+    );
+    assert!(matches!(
+        dx.backward(),
+        Err(Error::NotDifferentiable { op: "opaque" })
+    ));
+    // d(dc) does not: dy/dc = opaque(x)·x never went through the rule.
+    let dc = grads.wrt_input(&c).unwrap();
+    assert_eq!(blocked(&dc), None);
+}
+
+#[test]
+fn a_traced_cotangent_is_differentiated_through_only_when_a_graph_is_created() {
+    // g = d(x³)/dx · c², at x = 2 and c = 3.
+    let x = t(&[2.0], [1]).traced().unwrap();
+    let c = t(&[3.0], [1]).traced().unwrap();
+    let y = x.pow(3.0).unwrap();
+    let cotangent = || c.mul(&c).unwrap();
+    for options in [
+        create_graph().with_cotangent(cotangent()),
+        BackwardOptions::new()
+            .with_cotangent(cotangent())
+            .with_create_graph(true),
+    ] {
+        let g = y.backward_with(&options).unwrap().wrt_input(&x).unwrap();
+        assert_eq!(v(&g), vec![108.0]);
+        let second = g.backward().unwrap();
+        assert_eq!(v(&second.wrt_input(&x).unwrap()), vec![108.0]);
+        assert_eq!(v(&second.wrt_input(&c).unwrap()), vec![72.0]);
+    }
+
+    let options = BackwardOptions::new().with_cotangent(cotangent());
+    let grads = y.backward_with(&options).unwrap();
+    assert_eq!(grads.len(), 1);
+    assert!(grads.wrt_input(&x).unwrap().node().is_none());
+
+    // The options keep what they were given, and nothing else does.
+    let cotangent = cotangent();
+    let node = Arc::downgrade(cotangent.node().unwrap());
+    let options = create_graph().with_cotangent(cotangent);
+    let grads = y.backward_with(&options).unwrap();
+    drop(options);
+    assert!(node.upgrade().is_some(), "the gradient refers to it");
+    drop(grads);
+    assert!(node.upgrade().is_none());
+}
+
+#[test]
+fn creating_a_graph_composes_with_the_other_options() {
+    let x = t(&[1.0, 2.0], [2]).traced().unwrap();
+    let y = x.mul(&x).unwrap().mul(&x).unwrap();
+    // d/dx (c·3x²) = 6cx
+    let options = create_graph()
+        .with_cotangent(t(&[1.0, 10.0], [2]))
+        .with_anomaly_detection(true);
+    let slope = y.backward_with(&options).unwrap().wrt_input(&x).unwrap();
+    assert_eq!(v(&slope), vec![3.0, 120.0]);
+    let second = slope.backward_with(&options).unwrap();
+    assert_eq!(v(&second.wrt_input(&x).unwrap()), vec![6.0, 1200.0]);
+
+    // 1/x is finite at 1e-30 and its derivative is not.
+    let x = t(&[1e-30], [1]).traced().unwrap();
+    let slope = x
+        .ln()
+        .unwrap()
+        .backward_with(&options.with_cotangent(t(&[1.0], [1])));
+    let slope = slope.unwrap().wrt_input(&x).unwrap();
+    let checked = BackwardOptions::new().with_anomaly_detection(true);
+    assert!(matches!(
+        slope.backward_with(&checked),
+        Err(Error::NonFiniteGrad { node: "div", .. })
+    ));
+}
+
+#[test]
+fn a_traced_gradient_keeps_its_graph_alive_and_nothing_else_does() {
+    let x = t(&[0.5, -0.5], [2]).traced().unwrap();
+    let interior = x.tanh().unwrap();
+    let node = Arc::downgrade(interior.node().unwrap());
+    let loss = interior.exp().unwrap();
+    drop(interior);
+    let grads = loss.into_backward_with(&create_graph()).unwrap();
+    // The walk cannot free what the gradient still refers to.
+    assert!(node.upgrade().is_some());
+    let slope = grads.wrt_input(&x).unwrap();
+    drop(grads);
+    assert!(slope.backward().is_ok());
+    drop(slope);
+    assert!(node.upgrade().is_none());
+}
+
+#[test]
+fn an_optimizer_step_does_not_keep_the_graph_of_a_traced_gradient() {
+    use crate::nn::{Forward, Linear};
+    let mut rng = crate::rng::Rng::seed(0);
+    let mut model = Linear::new(2, 1, &CPU, &mut rng).unwrap();
+    let mut optimizer = crate::optim::Adam::new(0.1);
+    let y = model.forward(&t(&[1.0, 2.0], [1, 2]), Mode::TRAIN).unwrap();
+    let y = y.exp().unwrap();
+    let node = Arc::downgrade(y.node().unwrap());
+    let grads = y.into_backward_with(&create_graph()).unwrap();
+    assert!(node.upgrade().is_some());
+    optimizer.step(&mut model, grads).unwrap();
+    assert!(node.upgrade().is_none(), "the moments hold the graph");
+}
+
+#[test]
+fn clipping_traced_gradients_is_differentiated_through_the_norm() {
+    let x = Tensor::from_vec(vec![2.0f64], [1], &CPU).unwrap();
+    let (x, y) = (
+        x.traced().unwrap(),
+        x.mul_scalar(1.5).unwrap().traced().unwrap(),
+    );
+    let f64s = |t: &Tensor| t.to_vec::<f64>().unwrap();
+    let clipped = |loss: &Tensor, max_norm| {
+        let grads = loss.backward_with(&create_graph()).unwrap();
+        grads.clip_norm(max_norm).unwrap()
+    };
+    let square = |t: &Tensor| t.mul(t).unwrap();
+
+    // One gradient clips to its sign, whose derivative is zero.
+    let sign = clipped(&square(&x), 1.0).wrt_input(&x).unwrap();
+    assert_eq!(f64s(&sign), vec![1.0]);
+    let second = sign.backward().unwrap().wrt_input(&x).unwrap();
+    assert!(f64s(&second)[0].abs() < 1e-15);
+
+    // Two depend on each other: with gradients (2x, 2y) = (4, 6), the first
+    // clips to x/√(x² + y²), at whatever magnitude.
+    for scale in [1.0, 1e-200, 1e200] {
+        let loss = square(&x)
+            .add(&square(&y))
+            .unwrap()
+            .mul_scalar(scale)
+            .unwrap();
+        let norm = 13f64.sqrt();
+        let grads = clipped(&loss, scale);
+        let dx = grads.wrt_input(&x).unwrap();
+        assert!((f64s(&dx)[0] / (scale * 2.0 / norm) - 1.0).abs() < 1e-14);
+        let second = dx.backward().unwrap();
+        let [dxx, dxy] = [&x, &y].map(|t| f64s(&second.wrt_input(t).unwrap())[0] / scale);
+        assert!((dxx - 9.0 / norm.powi(3)).abs() < 1e-13, "{dxx}");
+        assert!((dxy + 6.0 / norm.powi(3)).abs() < 1e-13, "{dxy}");
+    }
+
+    // Within budget nothing is divided.
+    let kept = clipped(&square(&x), 10.0).wrt_input(&x).unwrap();
+    let second = kept.backward().unwrap().wrt_input(&x).unwrap();
+    assert_eq!(f64s(&second), vec![2.0]);
+
+    // The norm depends on every gradient, one of an opaque rule included.
+    let opaque = Tensor::with_gradient("opaque", &y, &[&y], |_, g| Ok(vec![Some(g.clone())]));
+    let loss = square(&x).add(&opaque.unwrap()).unwrap();
+    let dx = clipped(&loss, 1.0).wrt_input(&x).unwrap();
+    assert!(matches!(
+        dx.backward(),
+        Err(Error::NotDifferentiable { op: "opaque" })
+    ));
+}
+
+#[test]
+fn clipping_traced_gradients_of_several_dtypes() {
+    let narrow = t(&[3.0], [1]).traced().unwrap();
+    let wide = Tensor::from_vec(vec![4.0f64], [1], &CPU)
+        .unwrap()
+        .traced()
+        .unwrap();
+    let grads = |options: &BackwardOptions| {
+        let half = |t: &Tensor| t.mul(t).unwrap().mul_scalar(0.5).unwrap();
+        let first = half(&narrow).backward_with(options).unwrap();
+        first
+            .merge(half(&wide).backward_with(options).unwrap())
+            .unwrap()
+    };
+    for options in [BackwardOptions::new(), create_graph()] {
+        let clipped = grads(&options).clip_norm(1.0).unwrap();
+        assert!((v(&clipped.wrt_input(&narrow).unwrap())[0] - 0.6).abs() < 1e-6);
+        let wide = clipped.wrt_input(&wide).unwrap().to_vec::<f64>().unwrap();
+        assert!((wide[0] - 0.8).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn second_order_pooling_launches_do_not_grow_with_the_kernel() {
+    let launched = |size: usize, kernel: usize| {
+        let mut rng = crate::rng::Rng::seed(0);
+        let x = Tensor::randn([1, 1, size, size], DType::F32, &CPU, &mut rng);
+        let x = x.unwrap().traced().unwrap();
+        let y = x.max_pool2d((kernel, kernel), (1, 1), (0, 0)).unwrap();
+        let slope = y.mul(&y).unwrap().backward_with(&create_graph()).unwrap();
+        let slope = slope.wrt_input(&x).unwrap();
+        launches::during(|| slope.backward().unwrap()).1.len()
+    };
+    let small = launched(8, 2);
+    assert!(small < 40, "{small} kernels");
+    // Overlapping windows, and a global pool with a single one.
+    assert_eq!(launched(8, 5), small);
+    assert_eq!(launched(16, 16), small);
+}
+
+#[test]
+fn a_transform_walks_only_towards_its_input() {
+    let x = t(&[0.1, 0.2, 0.3, 0.4], [2, 2]);
+    let w = Param::new(t(&[1.0, -1.0, 0.5, 2.0], [2, 2]));
+    let matmuls = |log: Vec<String>| log.iter().filter(|k| *k == "matmul").count();
+
+    let transform = Arc::new(());
+    let input = fork(&x, &transform);
+    let y = input.matmul(&w.get(Mode::TRAIN)).unwrap().tanh().unwrap();
+    assert!(depends_beyond(&y, &input));
+    let (slope, log) = launches::during(|| pull("test", &y, &input, None, true).unwrap().unwrap());
+    // d(x), and not d(w).
+    assert_eq!(matmuls(log), 1);
+
+    // The input is no leaf of what is computed from the result. Its gradient
+    // would be a fourth product, on top of w by its two uses and of g.
+    let (grads, log) = launches::during(|| slope.backward().unwrap());
+    assert_eq!(grads.len(), 1);
+    assert_eq!(matmuls(log), 3);
+
+    // On its own, a fork leads to nothing an ordinary backward could report.
+    assert!(matches!(
+        input.exp().unwrap().backward(),
+        Err(Error::NotTraced { op: "backward" })
+    ));
+}
+
+#[test]
+fn a_deep_second_order_graph_is_walked_and_dropped_iteratively() {
+    on_a_small_stack(|| {
+        let x = t(&[0.5], [1]).traced().unwrap();
+        let mut y = x.clone();
+        for _ in 0..3_000 {
+            y = y.tanh().unwrap();
+        }
+        let grads = y.into_backward_with(&create_graph()).unwrap();
+        let slope = grads.wrt_input(&x).unwrap();
+        drop(grads);
+        assert_eq!(slope.into_backward().unwrap().len(), 1);
+    });
 }
 
 // ------------------------------------------------------------------
@@ -1013,7 +1290,7 @@ fn identity_chain(depth: usize) -> (Tensor, Weak<Node>) {
     let value = Tensor::full((), 1.0, DType::F32, &CPU).unwrap();
     let leaf = Arc::new(Node {
         op: "leaf",
-        key: Some(GradKey::fresh()),
+        leaf: Some(Leaf::Keyed(GradKey::fresh())),
         inputs: Vec::new(),
         backward: None,
     });
@@ -1022,7 +1299,7 @@ fn identity_chain(depth: usize) -> (Tensor, Weak<Node>) {
     for _ in 0..depth {
         head = Arc::new(Node {
             op: "identity",
-            key: None,
+            leaf: None,
             inputs: vec![Some(head)],
             backward: Some(Box::new(|_, g: &Tensor| Ok(vec![Some(g.clone())]))),
         });

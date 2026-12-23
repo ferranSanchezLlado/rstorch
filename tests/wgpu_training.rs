@@ -1,7 +1,7 @@
 #![cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 
-use rstorch::BackwardOptions;
 use rstorch::prelude::*;
+use rstorch::{BackwardOptions, func};
 
 #[path = "common/wgpu.rs"]
 mod gpu;
@@ -292,4 +292,47 @@ fn non_finite_gradients_are_detected_on_wgpu() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The ordinary gradient of `prod` runs on the device. The differentiable one
+/// has no kernel, and moving the operand is up to the caller.
+fn assert_prod_is_first_order_only() -> Result<()> {
+    let create_graph = BackwardOptions::new().with_create_graph(true);
+    let values = vec![2.0f32, 0.0, -3.0, 0.5, 4.0, 1.5];
+    let on = |device: &Device| Tensor::from_vec(values.clone(), [2, 3], device)?.traced();
+    let (cpu, x) = (on(&Device::Cpu)?, on(&WGPU)?);
+    let slope = |x: &Tensor| x.prod(1)?.backward()?.wrt_input(x);
+    assert_eq!(slope(&x)?.device(), WGPU);
+    assert_eq!(slope(&x)?.to_vec::<f32>()?, slope(&cpu)?.to_vec::<f32>()?);
+
+    let refused = x.prod(1)?.backward_with(&create_graph);
+    match refused.err() {
+        Some(Error::Unsupported {
+            op, device, dtype, ..
+        }) => {
+            assert_eq!(op, "differentiable gradient of prod");
+            assert_eq!((device, dtype), (WGPU, DType::F32));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        func::hessian(|x| x.prod_all(), &x.detach()),
+        Err(Error::Unsupported { .. })
+    ));
+
+    // Moved by the caller, it works, and the result is back on the device.
+    let moved = |x: &Tensor| x.to_device(&Device::Cpu)?.prod(1)?.sum_all();
+    let hessian = func::hessian(moved, &x.detach())?;
+    assert_eq!(hessian.device(), WGPU);
+    let expected = func::hessian(moved, &cpu.detach())?;
+    assert_eq!(hessian.to_vec::<f32>()?, expected.to_vec::<f32>()?);
+    Ok(())
+}
+
+#[test]
+fn a_differentiable_prod_gradient_is_refused_instead_of_read_back() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    assert_prod_is_first_order_only()
 }

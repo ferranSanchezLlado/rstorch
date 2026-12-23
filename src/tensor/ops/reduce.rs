@@ -59,14 +59,15 @@
 //! | `softmax` | the fused last-axis `F32`/`F64` path records one node with `y · (g − Σ(g · y))`; other variants retain the composed path |
 //! | `argmax`/`argmin` | not differentiable ([`I64`](crate::DType::I64) output); they never reach the record seam |
 //!
-//! The `max`/`min` backward captures the **detached** input and output, while
-//! fused softmax captures its **detached** output `y` (the detached-output
-//! capture rule). Each is built before the traced output is
-//! assembled. The extrema `NaN` rule is stated in full on `route_to_extrema`.
+//! The `max`/`min` backward only compares its input and output, and captures
+//! them detached. `prod`, the outer root and fused softmax compute with theirs,
+//! and capture them as `Saved`. The extrema `NaN` rule is stated in full on
+//! `route_to_extrema`.
 
-use crate::autograd::{BackwardFn, record};
+use crate::autograd::{BackwardFn, Saved, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
 use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
@@ -307,9 +308,25 @@ fn axis_reduce(
             // product of the others), or two or more (every position gets zero,
             // since every leave-one-out product still contains a zero).
             ReduceOp::Prod => {
-                let xd = x.detach();
-                Box::new(move |_, g| {
+                let saved = Saved::input(0, x);
+                Box::new(move |ctx, g| {
                     let g_kd = with_axis(g, axis, keepdim)?;
+                    let xd = saved.get(ctx);
+                    if ctx.creates_graph() {
+                        // No accelerator has a kernel for this, and a tensor is
+                        // never read back to the host behind the caller's back.
+                        if xd.device() != Device::Cpu {
+                            return Err(Error::unsupported(
+                                "differentiable gradient of prod",
+                                xd.device(),
+                                xd.dtype(),
+                            ));
+                        }
+                        let wide = xd.dtype().accumulation_dtype();
+                        let others = prod_derivative(&xd.to_dtype(wide)?, axis, &[])?;
+                        let dx = g_kd.to_dtype(wide)?.mul(&others)?;
+                        return Ok(vec![Some(dx.to_dtype(xd.dtype())?)]);
+                    }
                     let ones = xd.ones_like()?;
                     let zeros = xd.zeros_like()?;
                     let is_zero = xd.eq(&zeros)?;
@@ -334,6 +351,181 @@ fn axis_reduce(
             }
         }
     }))
+}
+
+/// The derivatives of `prod` along `axis`, of every order: for each element `j`
+/// of a line of `x`, the sum over all ways to pick one *other* element per
+/// slot, no two the same, of the picked elements' entries in the slots times
+/// the product of the elements that are left.
+///
+/// Without slots that is the leave-one-out product `∏_{i≠j} xᵢ`, the first
+/// derivative. Pulling a cotangent `c` back through the function adds `c` as a
+/// slot, so it is its own backward rule, and nothing is ever divided by an
+/// element that may be zero.
+///
+/// The products of part of a line can leave the dtype's range where the answer
+/// does not, whatever order they are taken in, and so can the first derivative
+/// where the second does not. So a line is evaluated in one step, in numbers
+/// whose exponent cannot overflow.
+///
+/// CPU tensors only, in their accumulation dtype.
+fn prod_derivative(x: &Tensor, axis: usize, slots: &[Tensor]) -> Result<Tensor> {
+    debug_assert_eq!(x.device(), Device::Cpu);
+    let host = |t: &Tensor| -> Result<Vec<f64>> {
+        match t.dtype() {
+            DType::F64 => t.to_vec::<f64>(),
+            _ => Ok(t.to_vec::<f32>()?.into_iter().map(f64::from).collect()),
+        }
+    };
+    let elements = host(x)?;
+    let entries = slots.iter().map(host).collect::<Result<Vec<_>>>()?;
+    let n = x.dims()[axis];
+    let stride: usize = x.dims()[axis + 1..].iter().product();
+    let mut values = vec![0.0; elements.len()];
+    for first in (0..elements.len()).filter(|i| (i / stride).is_multiple_of(n)) {
+        let line: Vec<usize> = (first..).step_by(stride).take(n).collect();
+        // One element: left in the product, or picked for one slot.
+        let choices = |i: usize| -> Vec<Scaled> {
+            let mut choices = vec![Scaled::ZERO; 1 << entries.len()];
+            choices[0] = Scaled::new(elements[i]);
+            for (slot, entries) in entries.iter().enumerate() {
+                choices[1 << slot] = Scaled::new(entries[i]);
+            }
+            choices
+        };
+        // `sums[filled]` is the total over a run of elements that fill exactly
+        // the slots in the bit set `filled`.
+        let mut empty = vec![Scaled::ZERO; 1 << entries.len()];
+        empty[0] = Scaled::new(1.0);
+        let mut before = Vec::with_capacity(n);
+        let mut sums = empty.clone();
+        for &i in &line {
+            before.push(sums.clone());
+            sums = combine(&sums, &choices(i));
+        }
+        sums = empty;
+        for (&i, before) in line.iter().zip(&before).rev() {
+            values[i] = combine(before, &sums)[(1 << entries.len()) - 1].value();
+            sums = combine(&choices(i), &sums);
+        }
+    }
+    let out = match x.dtype() {
+        DType::F64 => Tensor::from_vec(values, x.dims(), &x.device()),
+        _ => {
+            let values = values.into_iter().map(|v| v as f32).collect();
+            Tensor::from_vec(values, x.dims(), &x.device())
+        }
+    }?;
+    let inputs: Vec<&Tensor> = std::iter::once(x).chain(slots).collect();
+    Ok(record("prod", out, &inputs, |_| {
+        let saved: Vec<Saved> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| Saved::input(i, input))
+            .collect();
+        move |ctx, c| {
+            let inputs: Vec<Tensor> = saved.iter().map(|saved| saved.get(ctx)).collect();
+            let (x, slots) = inputs.split_first().expect("x is always an input");
+            // The function is symmetric in the slots and `c`: for a slot, `c`
+            // takes its place, and for `x` it comes in addition.
+            (0..inputs.len())
+                .map(|input| {
+                    ctx.grad(input, || {
+                        let mut slots = slots.to_vec();
+                        match input {
+                            0 => slots.push(c.clone()),
+                            slot => slots[slot - 1] = c.clone(),
+                        }
+                        prod_derivative(x, axis, &slots)
+                    })
+                })
+                .collect()
+        }
+    }))
+}
+
+/// The sums over two adjacent runs, from those of each run (see
+/// [`prod_derivative`]): each filled slot was filled by one run or the other.
+fn combine(left: &[Scaled], right: &[Scaled]) -> Vec<Scaled> {
+    (0..left.len())
+        .map(|filled| {
+            (0..=filled)
+                .filter(|by_left| by_left & filled == *by_left)
+                .map(|by_left| left[by_left].times(right[filled ^ by_left]))
+                .fold(Scaled::ZERO, Scaled::plus)
+        })
+        .collect()
+}
+
+/// `fraction · 2^exponent`, with an exponent no product of elements exhausts.
+/// The fraction is in `±[1, 2)`, or it is zero or not finite.
+#[derive(Clone, Copy)]
+struct Scaled {
+    fraction: f64,
+    exponent: i64,
+}
+
+impl Scaled {
+    const ZERO: Scaled = Scaled {
+        fraction: 0.0,
+        exponent: 0,
+    };
+
+    fn new(value: f64) -> Scaled {
+        if value == 0.0 || !value.is_finite() {
+            return Scaled {
+                fraction: value,
+                exponent: 0,
+            };
+        }
+        // A subnormal has no exponent field to read until it is scaled up.
+        let (value, shift) = match value.is_normal() {
+            true => (value, 0),
+            false => (value * 2f64.powi(64), 64),
+        };
+        const EXPONENT: u64 = 0x7ff << 52;
+        let bits = value.to_bits();
+        Scaled {
+            fraction: f64::from_bits((bits & !EXPONENT) | 1f64.to_bits()),
+            exponent: ((bits & EXPONENT) >> 52) as i64 - 1023 - shift,
+        }
+    }
+
+    fn times(self, other: Scaled) -> Scaled {
+        let product = Scaled::new(self.fraction * other.fraction);
+        Scaled {
+            exponent: product.exponent + self.exponent + other.exponent,
+            ..product
+        }
+    }
+
+    fn plus(self, other: Scaled) -> Scaled {
+        // Zero has no exponent to align with.
+        if self.fraction == 0.0 {
+            return other;
+        }
+        if other.fraction == 0.0 {
+            return self;
+        }
+        let exponent = self.exponent.max(other.exponent);
+        let aligned = |term: Scaled| term.fraction * power_of_two(term.exponent - exponent);
+        let sum = Scaled::new(aligned(self) + aligned(other));
+        Scaled {
+            exponent: sum.exponent + exponent,
+            ..sum
+        }
+    }
+
+    fn value(self) -> f64 {
+        // In two factors, so that a subnormal result is rounded only once.
+        let half = self.exponent / 2;
+        self.fraction * power_of_two(half) * power_of_two(self.exponent - half)
+    }
+}
+
+/// `2ᵉ`, which is zero or infinite outside the range of an `f64`.
+fn power_of_two(exponent: i64) -> f64 {
+    2f64.powi(exponent.clamp(-1100, 1100) as i32)
 }
 
 /// Reduce every axis to a rank-0 scalar, one axis at a time from the last to
@@ -430,17 +622,26 @@ fn root(op: &'static str, total: &Tensor, p: f64) -> Result<Tensor> {
     } else {
         total_d.pow(1.0 / p)?
     };
-    let out_d = out.detach();
+    let out_d = out.clone();
     Ok(record(op, out, &[total], |_| {
-        move |_, g| {
+        let (total, out) = (Saved::input(0, &total_d), Saved::output(&out_d));
+        move |ctx, g| {
+            let total = total.get(ctx);
             // d(t^(1/p))/dt = 1 / (p · t^(1 − 1/p)), and that power is the
             // output itself for a square root.
             let divisor = if p == 2.0 {
-                out_d.clone()
+                out.get(ctx)
             } else {
-                total_d.pow(1.0 - 1.0 / p)?
+                total.pow(1.0 - 1.0 / p)?
             };
-            let singular = total_d.eq(&total_d.zeros_like()?)?;
+            let singular = total.eq(&total.zeros_like()?)?;
+            // The mask below discards the quotient at a zero, but not what
+            // differentiating a division by zero makes of it.
+            let divisor = if ctx.creates_graph() {
+                divisor.masked_fill(&singular, 1.0)?
+            } else {
+                divisor
+            };
             Ok(vec![Some(
                 g.div(&divisor)?
                     .div_scalar(p)?
@@ -716,6 +917,15 @@ impl Tensor {
     /// from the product over the non-zero elements rather than as `prod / xᵢ`,
     /// which would be `0/0` exactly where the interesting answer is.
     ///
+    /// Under [`with_create_graph`](crate::BackwardOptions::with_create_graph)
+    /// it is differentiable on the CPU only. On any other device that backward
+    /// pass is an [`Error::Unsupported`], and so is a transform in
+    /// [`func`](crate::func) that needs the gradient traced: one of second
+    /// order, [`func::jvp`](crate::func::jvp), or any whose function uses
+    /// trainable parameters. Move the operand
+    /// first, `x.to_device(&Device::Cpu)?.prod(axis)?`, which gradients of every
+    /// order flow back through.
+    ///
     /// ```
     /// use rstorch::{Device, Tensor};
     /// let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &Device::Cpu)?;
@@ -853,7 +1063,8 @@ impl Tensor {
         };
         let y = out.clone();
         Ok(record(OP, out, &[self], |_| {
-            move |_, g| Ok(vec![Some(softmax_backward(g, &y, ax)?)])
+            let y = Saved::output(&y);
+            move |ctx, g| Ok(vec![Some(softmax_backward(g, &y.get(ctx), ax)?)])
         }))
     }
 

@@ -71,3 +71,16 @@ pub(crate) fn require_dtype(op: &'static str, t: &Tensor, expected: DType) -> Re
     }
     Ok(())
 }
+
+/// Reject NaN as the value to fill an integer tensor with. An infinity is
+/// accepted, unlike in arithmetic: filling with the nearest limit is what a
+/// caller masking out a maximum or a minimum wants.
+pub(crate) fn require_fillable(op: &'static str, dtype: DType, value: f64) -> Result<()> {
+    if dtype == DType::I64 && value.is_nan() {
+        return Err(Error::InvalidArg {
+            op,
+            msg: "NaN has no i64 value to fill with".to_string(),
+        });
+    }
+    Ok(())
+}
