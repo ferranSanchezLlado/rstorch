@@ -340,21 +340,24 @@ impl Tensor {
     /// `backward` receives a [`BackwardCtx`] and the cotangent `g`, which has
     /// `value`'s shape, dtype and device. It returns one entry per input, in
     /// order: the gradient, with exactly that input's shape, dtype and device,
-    /// or `None` for an input that receives none. An input that carries no
-    /// graph needs no gradient: [`ctx.needs(i)`](BackwardCtx::needs) is false
-    /// for it, and whatever the rule returns in its place is ignored without
-    /// being looked at. When no input carries a graph, neither does the
-    /// result, and `backward` is dropped.
+    /// or `None` for an input that receives none. Not every input needs its
+    /// gradient, one that carries no graph for example:
+    /// [`ctx.needs(i)`](BackwardCtx::needs) is false for it, and whatever the
+    /// rule returns in its place is ignored without being looked at. When no
+    /// input carries a graph, neither does the result, and `backward` is
+    /// dropped.
     ///
     /// Prefer to capture [`detach`](Tensor::detach)ed copies of the tensors the
     /// rule reads. A traced capture works and yields the same gradients, but it
     /// keeps the graph behind that tensor alive for as long as this op is, and
     /// makes the rule's own arithmetic record a graph that is then discarded.
     ///
-    /// The gradient this defines is first-order. The engine cannot tell what the
-    /// rule depends on, so a backward pass that
-    /// [creates a graph](BackwardOptions::with_create_graph) refuses it, naming
-    /// `op`, instead of returning second derivatives that miss a term. Use
+    /// The gradient this defines is first-order. A backward pass that
+    /// [creates a graph](BackwardOptions::with_create_graph), and the transforms
+    /// in [`func`](crate::func), can compute and use it. But the engine cannot
+    /// tell what the rule depends on, so *differentiating* that gradient is an
+    /// [`Error::NotDifferentiable`](crate::Error::NotDifferentiable) naming
+    /// `op`, and not a second derivative that misses a term. Use
     /// [`with_differentiable_gradient`](Tensor::with_differentiable_gradient)
     /// where that matters.
     ///
@@ -420,10 +423,7 @@ impl Tensor {
         F: Fn(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
         autograd::with_custom_rule(op, value, inputs, |_| {
-            move |ctx, g| {
-                ctx.first_order_only(op)?;
-                backward(ctx, g)
-            }
+            move |ctx, g| autograd::once_differentiable(op, ctx, g, &backward)
         })
     }
 

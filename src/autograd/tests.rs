@@ -606,14 +606,6 @@ fn anomaly_detection_names_the_earliest_of_several_anomalies() {
 }
 
 #[test]
-fn options_do_not_keep_the_graph_of_their_cotangent() {
-    let c = t(&[1.0], [1]).traced().unwrap();
-    let node = Arc::downgrade(c.node().unwrap());
-    let _options = BackwardOptions::new().with_cotangent(c);
-    assert!(node.upgrade().is_none());
-}
-
-#[test]
 fn accumulation_errors_name_the_method_that_was_called() {
     // The parameter changes dtype between two reads that share a gradient.
     let mut p = Param::new(t(&[1.0], [1]));
@@ -673,18 +665,70 @@ fn gradients_are_traced_only_on_request_and_only_where_they_depend_on_a_leaf() {
 }
 
 #[test]
-fn a_first_order_custom_rule_refuses_to_create_a_graph() {
+fn a_first_order_custom_rule_yields_a_gradient_that_cannot_be_differentiated() {
     let x = t(&[2.0], [1]).traced().unwrap();
-    let y = Tensor::with_gradient("opaque", &x, &[&x], |_, g| Ok(vec![Some(g.clone())]));
-    let y = y.unwrap().mul(&x).unwrap();
-    assert_eq!(y.backward().unwrap().len(), 1);
-    match y.backward_with(&create_graph()) {
-        Err(Error::InvalidArg { op, msg }) => {
-            assert_eq!(op, "opaque");
-            assert!(msg.contains("create_graph"), "{msg}");
-        }
-        other => panic!("{:?}", other.err()),
+    let c = t(&[5.0], [1]).traced().unwrap();
+    // y = c·opaque(x)·x, with d(opaque)/dx = 3.
+    let y = Tensor::with_gradient("opaque", &x, &[&x], |_, g| {
+        assert!(g.node().is_none());
+        Ok(vec![Some(g.mul_scalar(3.0)?)])
+    });
+    let y = y.unwrap().mul(&x).unwrap().mul(&c).unwrap();
+    let grads = y.backward_with(&create_graph()).unwrap();
+    let dx = grads.wrt_input(&x).unwrap();
+    assert_eq!(v(&dx), vec![40.0]);
+    assert_eq!(v(&y.backward().unwrap().wrt_input(&x).unwrap()), vec![40.0]);
+
+    // d(dx) runs into the rule, whichever leaf it is taken for.
+    let blocked = |t: &Tensor| t.backward().err().map(|e| e.to_string());
+    assert!(
+        blocked(&dx)
+            .unwrap()
+            .starts_with("opaque: its gradient cannot be")
+    );
+    assert!(matches!(
+        dx.backward(),
+        Err(Error::NotDifferentiable { op: "opaque" })
+    ));
+    // d(dc) does not: dy/dc = opaque(x)·x never went through the rule.
+    let dc = grads.wrt_input(&c).unwrap();
+    assert_eq!(blocked(&dc), None);
+}
+
+#[test]
+fn a_traced_cotangent_is_differentiated_through_only_when_a_graph_is_created() {
+    // g = d(x³)/dx · c², at x = 2 and c = 3.
+    let x = t(&[2.0], [1]).traced().unwrap();
+    let c = t(&[3.0], [1]).traced().unwrap();
+    let y = x.pow(3.0).unwrap();
+    let cotangent = || c.mul(&c).unwrap();
+    for options in [
+        create_graph().with_cotangent(cotangent()),
+        BackwardOptions::new()
+            .with_cotangent(cotangent())
+            .with_create_graph(true),
+    ] {
+        let g = y.backward_with(&options).unwrap().wrt_input(&x).unwrap();
+        assert_eq!(v(&g), vec![108.0]);
+        let second = g.backward().unwrap();
+        assert_eq!(v(&second.wrt_input(&x).unwrap()), vec![108.0]);
+        assert_eq!(v(&second.wrt_input(&c).unwrap()), vec![72.0]);
     }
+
+    let options = BackwardOptions::new().with_cotangent(cotangent());
+    let grads = y.backward_with(&options).unwrap();
+    assert_eq!(grads.len(), 1);
+    assert!(grads.wrt_input(&x).unwrap().node().is_none());
+
+    // The options keep what they were given, and nothing else does.
+    let cotangent = cotangent();
+    let node = Arc::downgrade(cotangent.node().unwrap());
+    let options = create_graph().with_cotangent(cotangent);
+    let grads = y.backward_with(&options).unwrap();
+    drop(options);
+    assert!(node.upgrade().is_some(), "the gradient refers to it");
+    drop(grads);
+    assert!(node.upgrade().is_none());
 }
 
 #[test]

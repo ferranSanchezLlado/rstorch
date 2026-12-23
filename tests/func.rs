@@ -80,6 +80,42 @@ fn a_result_is_traced_only_through_what_the_closure_used() -> Result<()> {
 }
 
 #[test]
+fn a_straight_through_estimator_has_a_first_derivative_in_every_mode() -> Result<()> {
+    let round_ste = |x: &Tensor| {
+        Tensor::with_gradient("round_ste", &x.detach().round()?, &[x], |_, g| {
+            Ok(vec![Some(g.clone())])
+        })
+    };
+    let w = Param::new(t(&[3.0, -1.0], [2]));
+    let x = t(&[0.4, 1.6], [2]);
+    for mode in [Mode::EVAL, Mode::TRAIN] {
+        let f = |x: &Tensor| round_ste(x)?.mul(&w.get(mode))?.sum_all();
+        assert_eq!(v(&func::grad(f, &x)?), vec![3.0, -1.0]);
+        assert_eq!(v(&func::jacobian(f, &x)?), vec![3.0, -1.0]);
+        // How the slope depends on w went through the rule.
+        let hidden = func::grad(f, &x)?.sum_all()?.backward();
+        match mode.records() {
+            true => assert!(matches!(
+                hidden,
+                Err(Error::NotDifferentiable {
+                    op: "round_ste",
+                    ..
+                })
+            )),
+            false => assert!(matches!(hidden, Err(Error::NotTraced { .. }))),
+        }
+        assert!(matches!(
+            func::hvp(|x| round_ste(x)?.pow(2.0)?.sum_all(), &x, &x),
+            Err(Error::NotDifferentiable {
+                op: "round_ste",
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn what_does_not_depend_on_the_input_has_a_zero_derivative() -> Result<()> {
     let x = t(&[1.0, 2.0], [2]);
     let constant = t(&[3.0], [1]);

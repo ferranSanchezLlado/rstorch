@@ -71,9 +71,14 @@
 //! [`Error::ShapeMismatch`],
 //! [`Error::DTypeMismatch`] or
 //! [`Error::DeviceMismatch`], and passes on the
-//! errors of the closure and of the backward pass. Second derivatives, and any
-//! derivative of a result, need every op involved to be differentiable twice:
-//! see [`with_create_graph`](crate::BackwardOptions::with_create_graph).
+//! errors of the closure and of the backward pass.
+//!
+//! An operation defined with
+//! [`Tensor::with_gradient`](crate::Tensor::with_gradient), a straight-through
+//! estimator for example, has a first derivative only. [`grad`], [`vjp`] and
+//! [`jacobian`] work with it, whether or not their result is traced. The other
+//! functions, and differentiating a result, are an
+//! [`Error::NotDifferentiable`] if they involve its second derivative.
 
 use crate::autograd::{depends_beyond, fork, pull, require_like};
 use crate::dtype::DType;
@@ -149,7 +154,7 @@ where
 /// `v` has the shape of `x` and the product that of the output. The product is
 /// computed by differentiating a [`vjp`] with respect to its vector, which it is
 /// linear in, so it costs two backward passes and needs every op in `f` to be
-/// differentiable twice.
+/// differentiable twice, though the result is a first derivative.
 ///
 /// # Errors
 ///

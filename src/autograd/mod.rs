@@ -56,8 +56,10 @@
 //!   and operands that are only compared.
 //! - A closure that calls a kernel directly wraps the result in [`record`] like
 //!   any other op (`sum_to`, the convolution gradients, `index_add`).
-//! - A rule the engine cannot see into refuses the walk, through
-//!   [`BackwardCtx::first_order_only`]. It never contributes a constant.
+//! - A rule the engine cannot see into is run on detached values, and
+//!   [`once_differentiable`] ties its answer to everything it may depend on
+//!   with a node that fails when it is differentiated. The gradient can be
+//!   used, but never passes for a constant.
 //!
 //! The new nodes point at the old graph, never the other way round, so a traced
 //! gradient keeps the graph it came from alive and forms no cycle with it.
@@ -101,7 +103,8 @@ impl GradKey {
 
 /// What a backward rule may ask about the op it differentiates.
 ///
-/// Handed to the closure of [`Tensor::with_gradient`] alongside the cotangent.
+/// Handed to the closures of [`Tensor::with_gradient`] and
+/// [`Tensor::with_differentiable_gradient`] alongside the cotangent.
 pub struct BackwardCtx<'a> {
     /// The node's parent slots: `None` marks an untraced input.
     parents: &'a [Option<Arc<Node>>],
@@ -112,9 +115,16 @@ pub struct BackwardCtx<'a> {
 }
 
 impl BackwardCtx<'_> {
-    /// Whether input number `input` takes part in the graph, so that its
-    /// gradient will be used. A gradient returned for any other input is
-    /// discarded, and a rule can skip computing it.
+    /// Whether the gradient of input number `input` will be used. A gradient
+    /// returned for any other input is discarded, and a rule can skip computing
+    /// it.
+    ///
+    /// It is not used when the input carries no graph. Nor is it when the
+    /// input does carry one, but not one that leads to what this backward pass
+    /// differentiates with respect to: the transforms in
+    /// [`func`](crate::func) want the gradient of their argument alone. The
+    /// answer can therefore differ from one backward pass to the next, so ask
+    /// inside the rule rather than remembering it.
     ///
     /// # Panics
     ///
@@ -140,19 +150,6 @@ impl BackwardCtx<'_> {
     /// zero and masks the result, or calls a fused kernel) switches on this.
     pub(crate) fn creates_graph(&self) -> bool {
         self.recording.is_some()
-    }
-
-    /// Refuse a walk that creates a graph, on behalf of the rule of `op`.
-    pub(crate) fn first_order_only(&self, op: &'static str) -> Result<()> {
-        if self.creates_graph() {
-            return Err(Error::InvalidArg {
-                op,
-                msg: "its backward rule is first-order only, so its gradient cannot be \
-                      differentiated (backward ran with create_graph)"
-                    .to_string(),
-            });
-        }
-        Ok(())
     }
 
     /// A captured `value` that the op derived from its inputs number `inputs`,
@@ -446,6 +443,40 @@ where
     }))
 }
 
+/// The answer of `rule`, which the engine knows nothing about, to the cotangent
+/// `g` of the op named `op`.
+///
+/// In a walk that creates a graph the rule still sees detached values, and each
+/// gradient becomes the output of a node over all that it may depend on, the
+/// inputs of the op and `g`. A later walk that reaches the node fails with
+/// [`Error::NotDifferentiable`].
+pub(crate) fn once_differentiable(
+    op: &'static str,
+    ctx: &BackwardCtx<'_>,
+    g: &Tensor,
+    rule: impl FnOnce(&BackwardCtx<'_>, &Tensor) -> Result<Vec<Option<Tensor>>>,
+) -> Result<Vec<Option<Tensor>>> {
+    if !ctx.creates_graph() {
+        return rule(ctx, g);
+    }
+    let sources: Vec<_> = ctx
+        .parents
+        .iter()
+        .cloned()
+        .chain([g.node().cloned()])
+        .collect();
+    let opaque = |gradient: Tensor| {
+        record_on(op, gradient.detach(), sources.clone(), |_| {
+            move |_, _| Err(Error::NotDifferentiable { op })
+        })
+    };
+    let gradients = rule(ctx, &g.untraced())?;
+    Ok(gradients
+        .into_iter()
+        .map(|gradient| gradient.map(opaque))
+        .collect())
+}
+
 /// Check that a caller-supplied cotangent has exactly the metadata of the
 /// value it belongs to.
 pub(crate) fn require_like(
@@ -566,9 +597,17 @@ impl BackwardOptions {
     /// the gradient of `sum(output · cotangent)`.
     ///
     /// It must have the shape, dtype and device of the tensor `backward_with`
-    /// is called on. Only its value is kept, not a graph it carries.
+    /// is called on.
+    ///
+    /// If it is traced, then under
+    /// [`with_create_graph`](Self::with_create_graph) the gradients are
+    /// differentiable with respect to what it was computed from as well.
+    /// Otherwise it counts as a constant. The options hold on to the tensor as
+    /// it was given, and so to its graph; [`detach`](crate::Tensor::detach) it
+    /// before storing options that outlive a step.
     pub fn with_cotangent(mut self, cotangent: Tensor) -> BackwardOptions {
-        self.cotangent = Some(cotangent.detach());
+        // Detaching here would depend on the order of the setters.
+        self.cotangent = Some(cotangent);
         self
     }
 
@@ -622,15 +661,36 @@ impl BackwardOptions {
     /// does not depend on anything traced, such as that of a linear function,
     /// comes back untraced here too.
     ///
-    /// Every operation of this crate supports it. An operation defined with
-    /// [`Tensor::with_gradient`] does not, and stops the backward pass with an
-    /// [`Error::InvalidArg`](crate::Error::InvalidArg) that names it; define it
-    /// with
+    /// To differentiate a function rather than a loss at hand, see
+    /// [`func`](crate::func).
+    ///
+    /// # What supports it
+    ///
+    /// Every operation of this crate can be differentiated again, to any order.
+    /// The gradient of one defined with [`Tensor::with_gradient`] can be used
+    /// but not differentiated: the backward pass that tries to is an
+    /// [`Error::NotDifferentiable`](crate::Error::NotDifferentiable) naming the
+    /// operation. Define it with
     /// [`Tensor::with_differentiable_gradient`](crate::Tensor::with_differentiable_gradient)
     /// instead.
     ///
-    /// To differentiate a function rather than a loss at hand, see
-    /// [`func`](crate::func).
+    /// # Cost and accuracy
+    ///
+    /// Every gradient computation saves what differentiating it takes, like a
+    /// second forward pass. Two operations need noticeably more than their
+    /// ordinary gradient: [`prod`](crate::Tensor::prod), already in this
+    /// backward pass, and [`max_pool2d`](crate::Tensor::max_pool2d), in the
+    /// next one.
+    ///
+    /// The gradients agree with the ordinary ones up to rounding, not always
+    /// bit for bit: [`gelu`](crate::Tensor::gelu),
+    /// [`prod`](crate::Tensor::prod) and [`LayerNorm`](crate::nn::LayerNorm)
+    /// take a formula that can be differentiated. In `F32` the difference stays
+    /// within about 1e-5 of the largest entry of the gradient. An entry that is
+    /// tiny next to it can differ by a few percent of itself, such as the slope
+    /// of `gelu` far below zero.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use rstorch::BackwardOptions;
@@ -643,6 +703,26 @@ impl BackwardOptions {
     /// let slope = grads.wrt_input(&x)?;
     /// let loss = cube.add(&slope.mul(&slope)?)?;
     /// assert_eq!(loss.backward()?.wrt_input(&x)?.to_vec::<f64>()?, vec![999.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    ///
+    /// A penalty on the gradient of a parameter. It is built from the traced
+    /// tensors [`Grads::wrt`] returns. [`Grads::norm`] would not do: it returns
+    /// an `f64`, which is a constant to the loss.
+    ///
+    /// ```
+    /// use rstorch::BackwardOptions;
+    /// use rstorch::prelude::*;
+    ///
+    /// let w = Param::new(Tensor::from_vec(vec![1.0f64, 2.0], [2], &Device::Cpu)?);
+    /// let traced = w.get(Mode::TRAIN);
+    /// let loss = traced.pow(3.0)?.sum_all()?;
+    /// let grads = loss.backward_with(&BackwardOptions::new().with_create_graph(true))?;
+    ///
+    /// // Σ w³ + Σ (3w²)², with the gradient 3w² + 36w³
+    /// let penalty = grads.wrt(&w)?.pow(2.0)?.sum_all()?;
+    /// let grads = loss.add(&penalty)?.into_backward()?;
+    /// assert_eq!(grads.wrt(&w)?.to_vec::<f64>()?, vec![39.0, 300.0]);
     /// # Ok::<(), rstorch::Error>(())
     /// ```
     pub fn with_create_graph(mut self, enabled: bool) -> BackwardOptions {
@@ -789,7 +869,11 @@ fn walk(
                     "the cotangent the walk starts from".to_string(),
                 ));
             }
-            cotangent.clone()
+            if create_graph {
+                cotangent.clone()
+            } else {
+                cotangent.untraced()
+            }
         }
         None => Tensor::ones(t.dims(), t.dtype(), &t.device())?,
     };
@@ -1267,6 +1351,11 @@ impl Grads {
     /// assert!((grads.norm()? - 1.0).abs() < 1e-6);
     /// # Ok::<(), rstorch::Error>(())
     /// ```
+    ///
+    /// The norm is a number, and so a constant to any loss it is added to, even
+    /// when the gradients are traced. To penalize a gradient norm, compute it
+    /// from the tensors [`wrt`](Self::wrt) returns (see
+    /// [`BackwardOptions::with_create_graph`]).
     ///
     /// An empty `Grads` has norm `0.0`. Unlike `clip_norm`, a non-finite norm
     /// is returned rather than rejected: a diverged step is precisely what a

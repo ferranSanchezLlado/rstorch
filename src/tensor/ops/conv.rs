@@ -127,6 +127,13 @@ impl Tensor {
     /// gradient of a tie goes to the first winning position — the same
     /// first-wins rule `argmax` uses.
     ///
+    /// Differentiating that gradient (see
+    /// [`with_create_graph`](crate::BackwardOptions::with_create_graph)) lays
+    /// all windows out side by side to find the winners again, which takes
+    /// `kernel.0 · kernel.1` times the memory of the output. In a window that
+    /// holds both a real `-inf` and the lowest finite value of the dtype, and
+    /// nothing larger, it may settle on a different one of the two.
+    ///
     /// # Errors
     ///
     /// As [`conv2d`](Tensor::conv2d) (minus the weight-specific cases), plus
