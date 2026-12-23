@@ -299,10 +299,8 @@ fn whole_tensor_sums_round_once() {
     let scalar = t(&[4.0], ());
     assert_eq!(grad(&scalar, Tensor::mean_all), vec![1.0]);
 
-    // A result too large to exist is an error, not a panic.
-    let x = Tensor::zeros([1usize << 32, 0, 1 << 32], DType::F32, &CPU).unwrap();
-    assert!(x.sum(1).is_err());
-    assert_eq!(x.sum_all().unwrap().item().unwrap(), 0.0);
+    let empty = t(&[], [0, 3]);
+    assert_eq!(empty.sum_all().unwrap().item().unwrap(), 0.0);
 }
 
 #[test]

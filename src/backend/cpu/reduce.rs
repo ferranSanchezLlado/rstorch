@@ -132,8 +132,7 @@ fn cumsum_generic<E: SumElement>(
     let dense = Layout::contiguous(layout.shape().clone())?;
     let mut out = vec![E::from_total(<E::Total as NumAcc>::ZERO); dense.num_elements()];
     if out.is_empty() {
-        // The shape without `axis` can still count lines by the billion, or
-        // more than fit in a `usize`.
+        // The shape without `axis` can still count empty lines by the billion.
         return Ok(out);
     }
     let (from, to) = (layout.strides()[axis], dense.strides()[axis]);

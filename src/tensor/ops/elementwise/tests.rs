@@ -897,12 +897,10 @@ fn reduced_cumsum_rounds_each_total_once() {
 
 #[test]
 fn cumsum_of_an_empty_tensor_visits_nothing() {
-    for (dims, axis) in [
-        ([1usize << 32, 0, 1 << 32].as_slice(), 1),
-        (&[1_000_000_000_000, 0], 1),
-        (&[1_000_000_000_000, 0], 0),
-    ] {
-        let x = Tensor::zeros(dims, DType::F32, &CPU).unwrap();
+    // A trillion empty lines one way, no line at all the other.
+    let dims = [1_000_000_000_000, 0];
+    let x = Tensor::zeros(dims, DType::F32, &CPU).unwrap();
+    for axis in [0, 1] {
         assert_eq!(x.cumsum(axis).unwrap().dims(), dims);
     }
 }

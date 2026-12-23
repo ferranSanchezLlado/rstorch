@@ -160,11 +160,10 @@ fn reduce_values(
     axis: usize,
     keepdim: bool,
 ) -> Result<Tensor> {
-    // First, because it is what rejects a result too large to exist.
-    let layout = Layout::contiguous(out_dims(x.dims(), axis, keepdim))?;
     let storage = dispatch::backend(x.device())
         .reduce(kind, x.ready_view()?, axis)
         .map_err(|e| e.with_op(op))?;
+    let layout = Layout::contiguous(out_dims(x.dims(), axis, keepdim))?;
     Ok(Tensor::from_parts(storage, layout))
 }
 
