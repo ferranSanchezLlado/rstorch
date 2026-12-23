@@ -2259,6 +2259,16 @@ mod tests {
     }
 
     #[test]
+    fn row_kernels_match_cpu_however_they_are_scheduled_if_device_exists() {
+        let _lane = HARDWARE_LANE.lock().unwrap();
+        if !hardware_available() {
+            return;
+        }
+        let failures = generated::run_wide_rows(Device::Cuda(0), 64, 20);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn invalid_indices_are_reported_at_the_next_host_read_if_device_exists() {
         let _lane = HARDWARE_LANE.lock().unwrap();
         if !hardware_available() {

@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::{
-    BINARY_OPS, CMP_OPS, Call, Case, Operand, REDUCE_OPS, UNARY_OPS, Verdict, coverage,
+    BINARY_OPS, CMP_OPS, Call, Case, Operand, REDUCE_OPS, UNARY_OPS, Verdict, coverage, evaluate,
     evaluate_with, float_host, judge, known_bug,
 };
 use crate::backend::conv_geometry::Conv2dGeometry;
@@ -250,6 +250,34 @@ fn minimize(seed: u64, failure: impl Fn(&Case) -> Option<String>) -> String {
     format!("{}\n    {why}", smallest.name)
 }
 
+/// Run the kernels that share scratch memory between the threads of a group on
+/// `rows` rows of each parallel width, `repeats` times with different data.
+///
+/// A missing barrier there hardly ever shows by itself: a thread has to be late
+/// for a read right after the previous barrier. Where shaders are compiled at
+/// run time, the backend's test therefore holds some threads up on purpose.
+pub(crate) fn run_wide_rows(device: Device, rows: usize, repeats: u64) -> Vec<String> {
+    let row_kernels: [Recipe; 4] = [reduce, softmax, layer_norm, layer_norm_backward];
+    let backend = dispatch::backend(device);
+    let mut failures = Vec::new();
+    for recipe in row_kernels {
+        for dtype in [DType::F16, DType::F32] {
+            for width in [64, 129, 257] {
+                failures.extend((0..repeats).find_map(|seed| {
+                    let mut g = Gen::new(seed, Shrink::default());
+                    g.fixed = Some([rows, width]);
+                    g.strided = false;
+                    let (call, operands) = recipe(&mut g, dtype);
+                    let case = case(call, operands);
+                    let why = divergence(device, &case, evaluate(backend, &case))?;
+                    Some(format!("{}: run {seed}: {why}", case.name))
+                }));
+            }
+        }
+    }
+    failures
+}
+
 /// What the elements of an operand may be. Results are compared to within a
 /// relative tolerance, so the values an op *accumulates* come from grids whose
 /// sums and products are exact in F32: the order a kernel adds them in, which
@@ -287,6 +315,8 @@ struct Gen {
     lengths: usize,
     /// Whether operands may be anything but dense.
     strided: bool,
+    /// Replaces the shape of [`Gen::shape`], with the second axis chosen.
+    fixed: Option<[usize; 2]>,
 }
 
 impl Gen {
@@ -301,6 +331,7 @@ impl Gen {
             shrink,
             lengths: 0,
             strided,
+            fixed: None,
         }
     }
 
@@ -327,6 +358,9 @@ impl Gen {
     /// A shape, and the axis with a length from [`LENGTHS`]. The others are
     /// short, and now and then empty.
     fn shape(&mut self) -> (Vec<usize>, usize) {
+        if let Some(dims) = self.fixed {
+            return (dims.to_vec(), 1);
+        }
         let rank = 1 + self.below(4);
         let axis = self.below(rank);
         let mut dims = Vec::with_capacity(rank);
@@ -822,6 +856,7 @@ mod tests {
     #[test]
     fn generated_cases_run_on_the_reference() {
         check(Device::Cpu, &BTreeSet::new(), &[], |_| vec![]);
+        assert_eq!(run_wide_rows(Device::Cpu, 2, 1), Vec::<String>::new());
     }
 
     #[test]

@@ -336,6 +336,54 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
     }
 }
 
+/// The row kernels again, compiled so that some invocations of a group stall
+/// after every barrier. A kernel with all the barriers it needs cannot tell; one
+/// that reads a slot another invocation may already be reusing always loses.
+#[test]
+fn row_kernels_match_cpu_however_they_are_scheduled() {
+    const BARRIER: &str = "workgroupBarrier();";
+    if !adapter_available() {
+        return;
+    }
+    let context = context(0).unwrap();
+    let mut modules = vec![(SOURCE, ["reduce", "softmax", "layer_norm"])];
+    if context.f16_shaders.is_some() {
+        let kernels = ["f16_reduce", "f16_softmax", "f16_layer_norm"];
+        modules.push((F16_SOURCE, kernels));
+    }
+    for stalled in ["id < 32u", "id >= 32u"] {
+        // `status[3]` is unused, and the write to it keeps the loop alive.
+        let stall = format!(
+            "fn stall(id: u32) {{ var x = id; if ({stalled}) {{ \
+             for (var i = 0u; i < 500u; i += 1u) {{ x = x * x + 7u; }} }} \
+             if (x == 1u << 31u) {{ atomicStore(&status[3], x); }} }}"
+        );
+        for (source, kernels) in &modules {
+            let source = source.replace(BARRIER, &format!("{BARRIER} stall(local.x);"));
+            let source = [&source, MATH_SOURCE, &stall].concat();
+            let module = shader_module(&context.device, "stalling kernels", &source);
+            for &kernel in kernels {
+                let descriptor = ::wgpu::ComputePipelineDescriptor {
+                    label: Some(kernel),
+                    layout: Some(&context.pipeline_layout),
+                    module: &module,
+                    entry_point: Some(kernel),
+                    compilation_options: Default::default(),
+                    cache: None,
+                };
+                let pipeline = context.device.create_compute_pipeline(&descriptor);
+                lock_cache(&context.pipelines).insert(kernel, pipeline);
+            }
+        }
+        let failures = generated::run_wide_rows(Device::Wgpu(0), 8, 3);
+        // The next use compiles the real ones again.
+        for kernel in modules.iter().flat_map(|(_, kernels)| kernels) {
+            lock_cache(&context.pipelines).remove(kernel);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
 /// Two selected elements, the second through index `bad`.
 fn selected(bad: i64) -> crate::Tensor {
     let device = Device::Wgpu(0);

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{Mutex, MutexGuard, atomic::Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering};
 
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
 use crate::backend::conformance::{self, Call, generated};
@@ -117,6 +117,27 @@ pub(super) fn kernel_name(context: &super::Context, pipeline: &super::MetalPipel
     key.shader_name()
 }
 
+/// Compile other shaders than the backend's own.
+fn compile(source: &str, version: Option<super::MTLLanguageVersion>) -> super::MetalLibrary {
+    let options = super::MTLCompileOptions::new();
+    if let Some(version) = version {
+        options.setLanguageVersion(version);
+    }
+    let source = super::NSString::from_str(source);
+    let device = &super::context(0).unwrap().raw;
+    let library = device.newLibraryWithSource_options_error(&source, Some(&options));
+    library.unwrap_or_else(|error| panic!("{error}")).into()
+}
+
+fn pipeline_from(library: &super::MetalLibrary, kernel: &str) -> Arc<super::MetalPipeline> {
+    let function = library
+        .newFunctionWithName(&super::NSString::from_str(kernel))
+        .unwrap();
+    let device = &super::context(0).unwrap().raw;
+    let pipeline = device.newComputePipelineStateWithFunction_error(&function);
+    Arc::new(pipeline.unwrap().into())
+}
+
 /// Every kernel in the compiled shader library.
 fn declared_kernels() -> BTreeSet<String> {
     let names = super::context(0).unwrap().library.functionNames();
@@ -163,6 +184,50 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
             Ok(vec![product])
         })
     });
+}
+
+/// The row kernels again, compiled so that some threads of a group stall after
+/// every barrier. A kernel with all the barriers it needs cannot tell; one that
+/// reads scratch memory another thread may already be reusing always loses.
+#[test]
+fn row_kernels_match_cpu_however_they_are_scheduled() {
+    const BARRIER: &str = "threadgroup_barrier(mem_flags::mem_threadgroup);";
+    const ROW_KERNELS: &str = "#define PARALLEL_WIDTH 256";
+    let Some(_lane) = hardware_lane() else { return };
+    let context = super::context(0).unwrap();
+    let (before, row_kernels) = super::SOURCE.split_once(ROW_KERNELS).unwrap();
+    let row_kernels = row_kernels.replace(BARRIER, &format!("{BARRIER}stall(tid);"));
+    let keys = || {
+        let bases = [
+            "reduce_parallel",
+            "softmax_parallel",
+            "layer_norm_parallel",
+            "layer_norm_backward_parallel",
+        ];
+        bases.into_iter().flat_map(|base| {
+            [DType::F16, DType::F32].map(|dtype| super::PipelineKey::Typed(base, dtype))
+        })
+    };
+    for stalled in ["tid < 32", "tid >= 32"] {
+        let stall = format!(
+            "static void stall(uint tid) {{ volatile uint x = tid; \
+             if ({stalled}) for (uint i = 0; i < 500; ++i) x = x * 5 + 1; }}"
+        );
+        let library = compile(
+            &format!("{before}{stall}\n{ROW_KERNELS}{row_kernels}"),
+            None,
+        );
+        for key in keys() {
+            let pipeline = pipeline_from(&library, &key.shader_name());
+            context.pipelines.lock().unwrap().insert(key, pipeline);
+        }
+        let failures = generated::run_wide_rows(METAL, 8, 3);
+        // The next use compiles the real ones again.
+        for key in keys() {
+            context.pipelines.lock().unwrap().remove(&key);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
 
 /// A dtype this backend cannot honor must be an `Unsupported`, never any
@@ -978,27 +1043,13 @@ fn i64_scatter_carries_between_words() {
 fn shaders_compile_and_accumulate_as_msl_2_3() {
     let Some(_lane) = hardware_lane() else { return };
     let context = super::context(0).unwrap();
-    let options = super::MTLCompileOptions::new();
-    options.setLanguageVersion(super::MTLLanguageVersion::Version2_3);
-    let library = context
-        .raw
-        .newLibraryWithSource_options_error(
-            &super::NSString::from_str(super::SOURCE),
-            Some(&options),
-        )
-        .unwrap_or_else(|error| panic!("{error}"));
-    let function = library
-        .newFunctionWithName(&super::NSString::from_str("scatter_add_f32"))
-        .unwrap();
-    let fallback = context
-        .raw
-        .newComputePipelineStateWithFunction_error(&function)
-        .unwrap();
+    let library = compile(super::SOURCE, Some(super::MTLLanguageVersion::Version2_3));
+    let fallback = pipeline_from(&library, "scatter_add_f32");
 
     // Stand in for the native pipeline while 4096 threads contend for one slot.
     let key = super::PipelineKey::Typed("scatter_add", DType::F32);
     let swap = |pipeline| context.pipelines.lock().unwrap().insert(key, pipeline);
-    let native = swap(std::sync::Arc::new(super::MetalPipeline::from(fallback)));
+    let native = swap(fallback);
     let x = Tensor::ones([2], DType::F32, &METAL).unwrap();
     let ids = Tensor::zeros([4096], DType::I64, &METAL).unwrap();
     let src = Tensor::ones([4096], DType::F32, &METAL).unwrap();
