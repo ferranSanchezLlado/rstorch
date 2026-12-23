@@ -93,9 +93,17 @@ impl std::fmt::Debug for Probability {
 ///
 /// A model whose options all have their defaults is saved as a version 1
 /// config, which rstorch 1.0.0 can load. Any other is saved as version 2, which
-/// lists the options that differ. 1.0.0 refuses that version, and this release
-/// refuses an option it does not know, so a checkpoint never loads as a
-/// different architecture than it was saved from.
+/// lists the options that differ. In 1.0.0,
+/// [`load_checkpoint`](DecoderTransformer::load_checkpoint) refuses that version,
+/// and in this release it refuses an option it does not know, so it never gives
+/// a different architecture than the checkpoint was saved from.
+///
+/// That is a property of this one loader. The generic
+/// [`persist::load_checkpoint`](crate::persist::load_checkpoint) and
+/// [`persist::load_model_state`](crate::persist::load_model_state) load weights
+/// into whatever model they are given and do not look at the config. They notice
+/// an option that changes which tensors there are, but not another activation or
+/// dropout probability.
 ///
 /// # Examples
 ///
