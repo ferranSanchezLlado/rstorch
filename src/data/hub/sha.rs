@@ -1,4 +1,5 @@
-//! A dependency-free SHA-256 implementation used for cache-integrity checks.
+//! Dependency-free SHA-256 and SHA-1, used for cache-integrity checks. SHA-1 is
+//! here only because git, and so the Hugging Face Hub, names its objects by it.
 //!
 //! This lives in the hub because checksum verification of downloaded dataset
 //! files must work regardless of whether the network / decompression `hub`
@@ -16,25 +17,44 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// An incremental SHA-256: feed it chunks of any size with
+/// An incremental SHA-2 or SHA-1: feed it chunks of any size with
 /// [`update`](Self::update), so a large file never has to be in memory whole.
-pub(crate) struct Sha256 {
+///
+/// The two differ only in their state and in how a block is folded into it.
+pub(crate) struct Sha {
+    /// SHA-1 uses the first five words.
     state: [u32; 8],
+    words: usize,
+    compress: fn(&mut [u32; 8], &[u8; 64]),
     /// The bytes of the current, not yet complete, 64-byte block.
     block: [u8; 64],
     /// How many bytes have been fed in total.
     len: u64,
 }
 
-impl Sha256 {
-    pub(crate) fn new() -> Self {
+impl Sha {
+    pub(crate) fn sha256() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
                 0x5be0cd19,
             ],
+            words: 8,
+            compress: compress_sha256,
             block: [0; 64],
             len: 0,
+        }
+    }
+
+    #[cfg(any(feature = "hub", test))]
+    pub(crate) fn sha1() -> Self {
+        Self {
+            state: [
+                0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0, 0, 0, 0,
+            ],
+            words: 5,
+            compress: compress_sha1,
+            ..Self::sha256()
         }
     }
 
@@ -48,11 +68,11 @@ impl Sha256 {
             if filled + take < 64 {
                 return;
             }
-            compress(&mut self.state, &self.block);
+            (self.compress)(&mut self.state, &self.block);
         }
         let (blocks, rest) = data.as_chunks::<64>();
         for block in blocks {
-            compress(&mut self.state, block);
+            (self.compress)(&mut self.state, block);
         }
         self.block[..rest.len()].copy_from_slice(rest);
     }
@@ -70,7 +90,7 @@ impl Sha256 {
         padding[1 + zeros..9 + zeros].copy_from_slice(&bit_len.to_be_bytes());
         self.update(&padding[..9 + zeros]);
 
-        self.state
+        self.state[..self.words]
             .iter()
             .fold(String::with_capacity(64), |mut hex, word| {
                 let _ = write!(hex, "{word:08x}");
@@ -79,8 +99,8 @@ impl Sha256 {
     }
 }
 
-/// Folds one 64-byte block into the hash state.
-fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+/// Folds one 64-byte block into a SHA-256 state.
+fn compress_sha256(h: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_be_bytes(chunk);
@@ -125,9 +145,41 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
+/// Folds one 64-byte block into a SHA-1 state.
+#[cfg(any(feature = "hub", test))]
+fn compress_sha1(h: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(chunk);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, ..] = *h;
+    for (i, &word) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..20 => ((b & c) | (!b & d), 0x5a827999),
+            20..40 => (b ^ c ^ d, 0x6ed9eba1),
+            40..60 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+            _ => (b ^ c ^ d, 0xca62c1d6u32),
+        };
+        let next = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(word);
+        (e, d, c, b, a) = (d, c, b.rotate_left(30), a, next);
+    }
+    for (state, value) in h.iter_mut().zip([a, b, c, d, e]) {
+        *state = state.wrapping_add(value);
+    }
+}
+
 /// Computes the lowercase hex-encoded SHA-256 digest of `data`.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha::sha256();
     hasher.update(data);
     hasher.finish_hex()
 }
@@ -169,7 +221,7 @@ mod tests {
         for len in 0..200usize {
             let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
             for chunk in [1, 7, 63, 64, 65] {
-                let mut hasher = Sha256::new();
+                let mut hasher = Sha::sha256();
                 data.chunks(chunk).for_each(|part| hasher.update(part));
                 assert_eq!(hasher.finish_hex(), sha256_hex(&data), "{len} by {chunk}");
             }
@@ -181,6 +233,25 @@ mod tests {
         assert_eq!(
             sha256_hex(&[b'a'; 64]),
             "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
+
+    /// The last digest is git's own: `printf '{}' | git hash-object --stdin`.
+    #[test]
+    fn sha1_known_digests() {
+        let sha1 = |data: &[u8]| {
+            let mut hasher = Sha::sha1();
+            hasher.update(data);
+            hasher.finish_hex()
+        };
+        assert_eq!(sha1(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            sha1(&[b'a'; 200]),
+            "e61cfffe0d9195a525fc6cf06ca2d77119c24a40"
+        );
+        assert_eq!(
+            sha1(b"blob 2\0{}"),
+            "9e26dfeeb6e641a33dae4961196235bdb965b21b"
         );
     }
 }

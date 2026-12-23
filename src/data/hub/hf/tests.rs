@@ -1,8 +1,8 @@
 use super::*;
-use crate::data::hub::sha256::sha256_hex;
+use crate::data::hub::sha::sha256_hex;
 use std::io::{BufRead as _, BufReader};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// One request as the server saw it: the start line and lower-cased headers.
 #[derive(Debug, Clone)]
@@ -28,26 +28,38 @@ impl Request {
     }
 }
 
-/// An HTTP server on a free local port that answers every request with the
-/// raw bytes `respond` returns and then closes the connection.
+/// An HTTP server on a free local port, with a thread for each connection,
+/// which it closes after one answer.
 struct Server {
     url: String,
     requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl Server {
-    fn start(respond: impl Fn(&Request) -> Vec<u8> + Send + 'static) -> Server {
+    /// Answers with the raw bytes `respond` returns.
+    fn start(respond: impl Fn(&Request) -> Vec<u8> + Send + Sync + 'static) -> Server {
+        Server::streaming(move |request, stream| {
+            let _ = stream.write_all(&respond(request));
+        })
+    }
+
+    /// Lets `answer` write to the connection at its own pace.
+    fn streaming(answer: impl Fn(&Request, &mut TcpStream) + Send + Sync + 'static) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
+        let answer = Arc::new(answer);
         // Runs until the test process exits; `accept` has no other end.
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let request = read_request(&stream);
-                log.lock().unwrap().push(request.clone());
-                let _ = stream.write_all(&respond(&request));
+                let (log, answer) = (Arc::clone(&log), Arc::clone(&answer));
+                std::thread::spawn(move || {
+                    let mut stream = stream.unwrap();
+                    let request = read_request(&stream);
+                    log.lock().unwrap().push(request.clone());
+                    answer(&request, &mut stream);
+                });
             }
         });
         Server { url, requests }
@@ -216,13 +228,17 @@ fn a_dataset_repository_has_its_own_url_and_directory() {
     let server = Server::start(|request| reply_to(request, &[], b"a,b"));
     let path = HfRepo::dataset("owner/name")
         .endpoint(format!("{}/", server.url))
+        .token("")
         .cache(DatasetHub::new(&scratch.0))
         .get("train.csv")
         .unwrap();
     assert!(path.ends_with("huggingface/datasets--owner--name/main/train.csv"));
+    let request = &server.requests()[0];
+    assert_eq!(request.path, "/datasets/owner/name/resolve/main/train.csv");
     assert_eq!(
-        server.requests()[0].path,
-        "/datasets/owner/name/resolve/main/train.csv"
+        request.header("authorization"),
+        None,
+        "an empty token is none"
     );
 }
 
@@ -281,6 +297,215 @@ fn an_interrupted_download_resumes_where_it_stopped() {
     );
 }
 
+/// Writes `bytes` where a download of `file` would have left them: parked, or
+/// under the temporary name of a process that was killed.
+fn leave_behind(repo: &HfRepo, file: &str, digest: &str, killed: bool, bytes: &[u8]) -> PathBuf {
+    let suffix = if killed { "tmp-0123" } else { "partial" };
+    let path = repo.path(file).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let left = path.with_file_name(format!(".{file}.{digest}.{suffix}"));
+    fs::write(&left, bytes).unwrap();
+    left
+}
+
+#[test]
+fn a_killed_download_is_resumed_from_its_temporary_file() {
+    let scratch = Scratch::new("killed");
+    let digest = sha256_hex(weights());
+    let (hub, storage) = lfs_server(weights(), &digest, &[10, usize::MAX]);
+    let repo = scratch.repo(&hub);
+    let left = leave_behind(&repo, "m.bin", &digest, true, &weights()[..5000]);
+
+    // Its writer may still be alive, so the file is copied and left alone
+    // until it has been idle for long enough.
+    repo.get("m.bin").unwrap_err();
+    assert_eq!(fs::read(&left).unwrap(), &weights()[..5000]);
+    let long_ago = SystemTime::now() - 2 * ABANDONED_AFTER;
+    let file = fs::File::options().write(true).open(&left).unwrap();
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+
+    assert_eq!(fs::read(repo.get("m.bin").unwrap()).unwrap(), weights());
+    let offsets: Vec<usize> = storage.requests().iter().map(Request::offset).collect();
+    assert_eq!(offsets, [5000, 5010]);
+    assert_eq!(scratch.siblings(&repo, "m.bin"), ["m.bin"]);
+}
+
+/// Damage in what an earlier download left must not fail every later one.
+#[test]
+fn a_damaged_partial_file_costs_a_restart_and_nothing_else() {
+    let scratch = Scratch::new("damaged");
+    let digest = sha256_hex(weights());
+    let (hub, storage) = lfs_server(weights(), &digest, &[]);
+    let repo = scratch.repo(&hub);
+    leave_behind(&repo, "m.bin", &digest, false, &[0xEE; 5000]);
+    assert_eq!(fs::read(repo.get("m.bin").unwrap()).unwrap(), weights());
+    let offsets: Vec<usize> = storage.requests().iter().map(Request::offset).collect();
+    assert_eq!(offsets, [5000, 0]);
+}
+
+/// A latch the server waits on in the middle of a transfer.
+#[derive(Default)]
+struct Gate(Mutex<bool>, Condvar);
+
+impl Gate {
+    fn open(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_all();
+    }
+
+    fn wait(&self) {
+        drop(self.1.wait_while(self.0.lock().unwrap(), |open| !*open));
+    }
+}
+
+/// A server of one LFS file whose `n`th transfer sends `bodies[n]`, stops after
+/// 1000 bytes until gate `n` opens, and then sends the rest, or for a body
+/// shorter than announced nothing more. The third `HEAD` waits for `late`.
+struct Gated {
+    server: Server,
+    transfers: Arc<Vec<Gate>>,
+    late: Arc<Gate>,
+}
+
+impl Gated {
+    fn start(bodies: Vec<Vec<u8>>) -> Gated {
+        let transfers: Arc<Vec<Gate>> = Arc::new(bodies.iter().map(|_| Gate::default()).collect());
+        let late = Arc::new(Gate::default());
+        let (gates, late_head) = (Arc::clone(&transfers), Arc::clone(&late));
+        let counts = Mutex::new((0, 0));
+        let etag = format!("\"{}\"", sha256_hex(weights()));
+        let server = Server::streaming(move |request, stream| {
+            let total = weights().len();
+            let size = total.to_string();
+            let range = format!("bytes {}-{}/{total}", request.offset(), total - 1);
+            let headers = [
+                ("X-Linked-Etag", etag.as_str()),
+                ("X-Linked-Size", &size),
+                ("Content-Range", &range),
+            ];
+            let number = {
+                let mut counts = counts.lock().unwrap();
+                let count = if request.method == "HEAD" {
+                    &mut counts.0
+                } else {
+                    &mut counts.1
+                };
+                *count += 1;
+                *count - 1
+            };
+            if request.method == "HEAD" {
+                if number == 2 {
+                    late_head.wait();
+                }
+                let _ = stream.write_all(&reply("200 OK", &headers, total, b""));
+                return;
+            }
+            let status = if request.offset() > 0 {
+                "206 Partial Content"
+            } else {
+                "200 OK"
+            };
+            let rest = &bodies[number][request.offset().min(bodies[number].len())..];
+            let (first, last) = rest.split_at(rest.len().min(1000));
+            let announced = total - request.offset();
+            let _ = stream.write_all(&reply(status, &headers, announced, first));
+            gates[number].wait();
+            let _ = stream.write_all(last);
+        });
+        Gated {
+            server,
+            transfers,
+            late,
+        }
+    }
+
+    /// Waits until `count` requests with `method` have come in, and then until
+    /// the download has probably written what they were answered with.
+    fn until(&self, method: &str, count: usize) {
+        let seen = |request: &&Request| request.method == method;
+        while self.server.requests().iter().filter(seen).count() < count {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn get_in_background(repo: &HfRepo) -> std::thread::JoinHandle<Result<PathBuf>> {
+    let repo = repo.clone();
+    std::thread::spawn(move || repo.get("m.bin"))
+}
+
+/// `first` and `second` download together. `third` found nothing cached before
+/// `first` finished, and starts its own transfer after. When `second` then
+/// finishes, it must install the file it verified and not `third`'s beginnings.
+#[test]
+fn a_finishing_download_never_installs_the_file_of_another() {
+    let scratch = Scratch::new("race-rename");
+    let gated = Gated::start(vec![
+        weights().to_vec(),
+        weights().to_vec(),
+        weights()[..1000].to_vec(),
+    ]);
+    let repo = scratch.repo(&gated.server);
+    let first = get_in_background(&repo);
+    gated.until("GET", 1);
+    let second = get_in_background(&repo);
+    gated.until("GET", 2);
+    let third = get_in_background(&repo);
+    gated.until("HEAD", 3);
+
+    gated.transfers[0].open();
+    let path = first.join().unwrap().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), weights());
+    gated.late.open();
+    gated.until("GET", 3);
+    gated.transfers[1].open();
+    assert_eq!(second.join().unwrap().unwrap(), path);
+    assert_eq!(fs::read(&path).unwrap(), weights());
+    gated.transfers[2].open();
+    third.join().unwrap().unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), weights());
+}
+
+/// Two transfers of one digest, one of which carries other bytes.
+#[test]
+fn a_download_that_goes_wrong_does_not_damage_an_installed_file() {
+    let scratch = Scratch::new("race-corrupt");
+    let wrong = vec![0xEE; weights().len()];
+    let gated = Gated::start(vec![weights().to_vec(), wrong.clone(), wrong]);
+    let repo = scratch.repo(&gated.server);
+    let good = get_in_background(&repo);
+    gated.until("GET", 1);
+    let bad = get_in_background(&repo);
+    gated.until("GET", 2);
+
+    gated.transfers[0].open();
+    let path = good.join().unwrap().unwrap();
+    gated.transfers[1].open();
+    gated.transfers[2].open();
+    let error = bad.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("SHA-256"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), weights());
+    assert_eq!(scratch.siblings(&repo, "m.bin"), ["m.bin"]);
+}
+
+#[test]
+fn many_downloads_of_one_file_all_succeed() {
+    let scratch = Scratch::new("many");
+    let (hub, _storage) = lfs_server(weights(), &sha256_hex(weights()), &[]);
+    let repo = scratch.repo(&hub);
+    for _ in 0..5 {
+        let downloads: Vec<_> = (0..8).map(|_| get_in_background(&repo)).collect();
+        for download in downloads {
+            let path = download.join().unwrap().unwrap();
+            assert_eq!(fs::read(path).unwrap(), weights());
+        }
+        fs::remove_file(repo.path("m.bin").unwrap()).unwrap();
+        assert!(scratch.siblings(&repo, "m.bin").is_empty());
+    }
+}
+
 /// A process that died between the last byte and the rename leaves a complete
 /// partial file, which needs no further transfer.
 #[test]
@@ -289,9 +514,7 @@ fn a_complete_partial_file_is_verified_and_installed_without_a_transfer() {
     let digest = sha256_hex(weights());
     let (hub, storage) = lfs_server(weights(), &digest, &[]);
     let repo = scratch.repo(&hub);
-    let path = repo.path("m.bin").unwrap();
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(staging_path(&path, Some(&digest)), weights()).unwrap();
+    leave_behind(&repo, "m.bin", &digest, false, weights());
 
     assert_eq!(fs::read(repo.get("m.bin").unwrap()).unwrap(), weights());
     assert!(storage.requests().is_empty());
@@ -306,9 +529,7 @@ fn a_server_without_range_support_restarts_the_file() {
         reply_to(request, &[("X-Linked-Etag", etag.as_str())], weights())
     });
     let repo = scratch.repo(&server);
-    let path = repo.path("m.bin").unwrap();
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(staging_path(&path, Some(&digest)), &weights()[..1000]).unwrap();
+    leave_behind(&repo, "m.bin", &digest, false, &weights()[..1000]);
 
     assert_eq!(fs::read(repo.get("m.bin").unwrap()).unwrap(), weights());
     assert_eq!(server.requests()[1].offset(), 1000);
@@ -337,6 +558,54 @@ fn a_body_of_the_wrong_size_is_rejected_and_leaves_nothing_behind() {
         let repo = scratch.repo(&server);
         assert!(matches!(repo.get("c.json"), Err(Error::Data { .. })));
         assert!(scratch.siblings(&repo, "c.json").is_empty());
+    }
+}
+
+/// The size cannot catch these: one is as long as announced, and the other is
+/// announced as empty by a server that miscounts its `HEAD` answers.
+#[test]
+fn a_file_outside_lfs_is_checked_by_its_git_object_id_and_always_requested() {
+    let scratch = Scratch::new("git-id");
+    // `printf '{}' | git hash-object --stdin`
+    let etag = ("ETag", "\"9e26dfeeb6e641a33dae4961196235bdb965b21b\"");
+    let server = Server::start(move |request| match request.path.as_str() {
+        path if path.ends_with("good") => reply_to(request, &[etag], b"{}"),
+        path if path.ends_with("bad") => reply_to(request, &[etag], b"[]"),
+        _ if request.method == "HEAD" => reply("200 OK", &[], 0, b""),
+        _ => reply_to(request, &[], b"{}"),
+    });
+    let repo = scratch.repo(&server);
+    assert_eq!(fs::read(repo.get("good").unwrap()).unwrap(), b"{}");
+    let error = repo.get("bad").unwrap_err().to_string();
+    assert!(error.contains("git object id"), "{error}");
+    let error = repo.get("empty").unwrap_err().to_string();
+    assert!(error.contains("longer than the announced 0"), "{error}");
+    assert_eq!(scratch.siblings(&repo, "good"), ["good"]);
+}
+
+/// An alias, or `http://` for a Hub that insists on HTTPS.
+#[test]
+fn an_endpoint_that_redirects_elsewhere_is_named_in_the_error() {
+    let scratch = Scratch::new("alias");
+    let server = Server::start(|request| {
+        let location = format!("http://user:pw@hub.example:81{}", request.path);
+        reply("301 Moved Permanently", &[("Location", &location)], 0, b"")
+    });
+    let error = scratch.repo(&server).get("f").unwrap_err().to_string();
+    assert!(error.contains("to http://hub.example:81 "), "{error}");
+    assert!(!error.contains("pw"), "{error}");
+}
+
+#[test]
+fn debug_output_hides_credentials_in_the_endpoint() {
+    let repo = HfRepo::new("a/b").token("");
+    for endpoint in [
+        "https://user:pw@mirror.example/hf",
+        "user:pw@mirror.example",
+    ] {
+        let text = format!("{:?}", repo.clone().endpoint(endpoint));
+        assert!(text.contains("mirror.example"), "{text}");
+        assert!(!text.contains("pw"), "{text}");
     }
 }
 
@@ -441,7 +710,7 @@ fn names_that_leave_the_cache_are_rejected_before_any_request() {
     for id in [
         "", "..", "../x", "a/..", "a/b/c", "a/", "a--b", "a b", "a?b",
     ] {
-        let repo = HfRepo::new(id).cache(DatasetHub::new(&scratch.0));
+        let repo = HfRepo::new(id).token("").cache(DatasetHub::new(&scratch.0));
         assert!(matches!(repo.get("f"), Err(Error::Data { .. })), "{id:?}");
     }
     for revision in ["", ".", ".."] {
@@ -461,8 +730,9 @@ fn names_that_leave_the_cache_are_rejected_before_any_request() {
 fn a_real_file_downloads_from_hugging_face() {
     let scratch = Scratch::new("network");
     // The first file is stored in git and the second, 1 MB, in LFS.
-    let repo =
-        HfRepo::new("hf-internal-testing/tiny-random-gpt2").cache(DatasetHub::new(&scratch.0));
+    let repo = HfRepo::new("hf-internal-testing/tiny-random-gpt2")
+        .token("")
+        .cache(DatasetHub::new(&scratch.0));
     let config = fs::read_to_string(repo.get("config.json").unwrap()).unwrap();
     assert!(config.contains("\"gpt2\""), "{config}");
     let weights = repo.get("pytorch_model.bin").unwrap();

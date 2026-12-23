@@ -21,22 +21,33 @@
 //! otherwise. A `/` or any other unusual character in the revision is
 //! percent-encoded, so a revision is always one directory.
 //!
-//! # Interrupted downloads
+//! # Freshness
 //!
-//! A large file (one the Hub stores in LFS, which is where it publishes a
-//! SHA-256) is staged next to its destination as `.<name>.<sha256>.partial`.
-//! If the download is interrupted, by an error or by the process dying, the
-//! next [`get`](HfRepo::get) continues from there. Small files are staged
-//! under a unique name and start over.
+//! A cached file is never looked up again, so it stays what the revision was on
+//! the day of the download. `main`, the default, can move: files fetched months
+//! apart may come from different commits. Pin a commit hash with
+//! [`revision`](HfRepo::revision) for reproducible results, and delete
+//! [`path`](HfRepo::path) to refresh one file.
+//!
+//! # Interrupted and concurrent downloads
+//!
+//! Every download writes to a temporary file of its own next to the
+//! destination, checks it, and renames it into place, so a file at the final
+//! path is always complete however many processes fetch it at once.
+//!
+//! For a large file (one the Hub stores in LFS, which is where it publishes a
+//! SHA-256) the temporary names carry that digest, and the next
+//! [`get`](HfRepo::get) continues from what an interrupted one left, even one
+//! that was killed. Small files start over.
 
 use super::DatasetHub;
-use super::sha256::Sha256;
+use super::sha::Sha;
 use crate::error::{Error, Result};
 use std::fs;
+use std::hash::{BuildHasher as _, RandomState};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
 /// The Hub answers with one redirect; a mirror may add a few of its own.
@@ -44,6 +55,11 @@ const MAX_REDIRECTS: usize = 5;
 /// Limits one connect and one read, not the whole transfer, so a slow download
 /// can take as long as it needs but a dead connection cannot hang forever.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a temporary file must have gone unwritten before another download
+/// deletes it as abandoned. A live one is normally written at least every
+/// [`TIMEOUT`], and losing it to a wrong guess costs that download a retry,
+/// nothing worse.
+const ABANDONED_AFTER: Duration = Duration::from_secs(120);
 
 /// A Hugging Face Hub repository at one revision, whose files download into
 /// the local cache on first use.
@@ -60,6 +76,13 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// # Ok::<(), rstorch::Error>(())
 /// ```
 ///
+/// # Freshness
+///
+/// The default revision, `main`, is a branch and can move, but a cached file is
+/// never compared with the Hub again. Two files fetched at different times can
+/// therefore come from different commits. Pin a commit hash, as above, for
+/// reproducible results, and delete [`path`](Self::path) to refresh a file.
+///
 /// # Environment
 ///
 /// [`new`](Self::new) and [`dataset`](Self::dataset) read two variables, both
@@ -67,7 +90,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// `https://huggingface.co` (for a mirror), and `HF_TOKEN` is the access token
 /// that private and gated repositories need. The token is sent to the endpoint
 /// only, never to the storage host it redirects to, and appears in neither
-/// error messages nor the `Debug` output.
+/// error messages nor the `Debug` output. An empty [`token`](Self::token) opts
+/// out of an inherited `HF_TOKEN`.
 #[derive(Clone)]
 pub struct HfRepo {
     kind: RepoKind,
@@ -128,10 +152,11 @@ impl HfRepo {
         self
     }
 
-    /// Authenticate with `token` instead of `HF_TOKEN`.
+    /// Authenticate with `token` instead of `HF_TOKEN`, or, if it is empty,
+    /// not at all.
     #[must_use]
     pub fn token(mut self, token: impl Into<String>) -> HfRepo {
-        self.token = Some(token.into());
+        self.token = Some(token.into()).filter(|token| !token.is_empty());
         self
     }
 
@@ -195,11 +220,17 @@ impl HfRepo {
     ///
     /// The body is streamed to disk, checked, and only then moved to its final
     /// name, so a file at that path is always complete. Its size must match
-    /// what the server announced, and its SHA-256 must match when the Hub
-    /// publishes one, which it does for LFS files (weights, in practice).
+    /// what the server announced, and its content must match the hash the Hub
+    /// publishes: a SHA-256 for LFS files (weights, in practice) and the git
+    /// object id for the rest. Only a mirror that passes on neither leaves the
+    /// size as the sole check.
     ///
-    /// A cached file is returned as it is, without network access and without
-    /// hashing it again.
+    /// A cached file is returned as it is, without network access. It is not
+    /// compared with the Hub, where a branch such as the default `main` may
+    /// have moved on, and unlike the files of
+    /// [`DatasetHub::ensure_resource`] it is not hashed again. Pin a commit
+    /// hash with [`revision`](Self::revision) for reproducibility, and delete
+    /// [`path`](Self::path) to refresh the file.
     ///
     /// # Errors
     ///
@@ -234,21 +265,14 @@ impl HfRepo {
             fs::create_dir_all(dir)?;
         }
 
-        let staged = staging_path(&path, remote.sha256.as_deref());
-        if let Err(error) = self.stage(&remote, &staged, &mut progress) {
-            // Without a digest in its name a partial file cannot be matched to
-            // a later version of the remote one, so it is never resumed.
-            if remote.sha256.is_none() {
-                let _ = fs::remove_file(&staged);
-            }
+        let staging = Staging::new(&path, &remote);
+        staging.resume(remote.size);
+        if let Err(error) = self.stage(&remote, &staging.own, &mut progress) {
+            staging.abandon();
             return Err(error);
         }
-        match fs::rename(&staged, &path) {
-            // Another process finished the same download first.
-            Err(_) if path.is_file() => Ok(path),
-            Err(error) => Err(error.into()),
-            Ok(()) => Ok(path),
-        }
+        staging.install(&path)?;
+        Ok(path)
     }
 
     /// Asks the endpoint for the size and digest of `file`.
@@ -266,46 +290,83 @@ impl HfRepo {
             segments.join("/"),
         );
         let label = format!("{}/{file}", self.id);
-        let (_, size, sha256) = self.send("HEAD", &url, &label, 0)?;
-        let size = size.ok_or_else(|| {
-            Error::data(format!(
-                "the server did not say how large `{label}` is, so a download could not be checked"
-            ))
+        let answer = self.send("HEAD", &url, &label, 0)?;
+        let size = answer.size.ok_or_else(|| {
+            Error::data(match answer.left_for {
+                Some(elsewhere) => format!(
+                    "the endpoint {} redirects `{label}` to {elsewhere} without describing it; \
+                     if that is where the Hub is served, use it as the endpoint",
+                    public_origin(&url)
+                ),
+                None => format!(
+                    "the server did not say how large `{label}` is, so a download could not be \
+                     checked"
+                ),
+            })
         })?;
         Ok(Remote {
             url,
             label,
             size,
-            sha256,
+            digest: answer.digest,
         })
     }
 
-    /// Brings `staged` to the complete, verified contents of `remote`.
-    ///
-    /// Two processes may do this to one digest-named file at the same time.
-    /// That is safe because neither ever truncates it below a valid prefix:
-    /// both write the same bytes at the same offsets.
+    /// Brings `staged`, which nobody else writes, to the complete and verified
+    /// contents of `remote`. On an error it is left holding what can be resumed
+    /// from, which is nothing if its bytes turned out to be wrong.
     fn stage(
         &self,
         remote: &Remote,
         staged: &Path,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<()> {
-        let Remote { label, size, .. } = remote;
-        let size = *size;
         let mut out = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(staged)?;
-        if out.metadata()?.len() > size {
+        if out.metadata()?.len() > remote.size {
             out.set_len(0)?;
         }
+        let resumed = out.metadata()?.len() > 0;
+        let mut problem = self.fill(&mut out, remote, progress)?;
+        if problem.is_some() && resumed {
+            // The fault may lie in the part that was already there.
+            out.set_len(0)?;
+            problem = self.fill(&mut out, remote, progress)?;
+        }
+        if let Some(problem) = problem {
+            out.set_len(0)?;
+            return Err(Error::data(format!(
+                "downloaded `{}` {problem}",
+                remote.label
+            )));
+        }
+        out.sync_all()?;
+        Ok(())
+    }
 
+    /// Appends to `out` whatever it lacks of `remote`, and says what is wrong
+    /// with the result, if anything. An interruption is an error instead.
+    fn fill(
+        &self,
+        out: &mut fs::File,
+        remote: &Remote,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Option<String>> {
+        let Remote {
+            label,
+            size,
+            digest,
+            ..
+        } = remote;
+        let size = *size;
         let mut buffer = vec![0u8; 64 * 1024];
-        let mut hasher = Sha256::new();
+        let mut hasher = Digest::hasher(digest.as_ref(), size);
         let mut done = 0u64;
+        out.seek(SeekFrom::Start(0))?;
         loop {
             let n = out.read(&mut buffer)?;
             if n == 0 {
@@ -315,8 +376,10 @@ impl HfRepo {
             done += n as u64;
         }
 
-        if done < size {
-            let (response, ..) = self.send("GET", &remote.url, label, done)?;
+        // Nothing to ask for if a SHA-256 is about to vouch for what is there.
+        // Otherwise even an empty file is requested, not taken on trust.
+        if done < size || !matches!(digest, Some(Digest::Sha256(_))) {
+            let response = self.send("GET", &remote.url, label, done)?.response;
             if response.status() == 206 {
                 let expected = format!("bytes {done}-");
                 if !response
@@ -330,12 +393,13 @@ impl HfRepo {
             } else {
                 // The whole file: either all of it was asked for, or the
                 // server does not support ranges.
+                out.set_len(0)?;
                 out.seek(SeekFrom::Start(0))?;
-                hasher = Sha256::new();
+                hasher = Digest::hasher(digest.as_ref(), size);
                 done = 0;
             }
             let mut body = response.into_reader();
-            while done <= size {
+            loop {
                 let n = match body.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => n,
@@ -347,12 +411,12 @@ impl HfRepo {
                         ));
                     }
                 };
-                done += n as u64;
-                if done > size {
-                    break;
+                if n as u64 > size - done {
+                    return Ok(Some(format!("is longer than the announced {size} bytes")));
                 }
                 out.write_all(&buffer[..n])?;
                 hasher.update(&buffer[..n]);
+                done += n as u64;
                 progress(done, size);
             }
         }
@@ -362,41 +426,30 @@ impl HfRepo {
                 "download of `{label}` ended at {done} of {size} bytes"
             )));
         }
-        let problem = if done > size {
-            Some(format!("is longer than the announced {size} bytes"))
-        } else {
-            let found = hasher.finish_hex();
-            remote
-                .sha256
-                .as_ref()
-                .filter(|expected| **expected != found)
-                .map(|expected| format!("has SHA-256 {found}, expected {expected}"))
-        };
-        if let Some(problem) = problem {
-            // These bytes are wrong, so resuming from them could never succeed.
-            drop(out);
-            let _ = fs::remove_file(staged);
-            return Err(Error::data(format!("downloaded `{label}` {problem}")));
-        }
-        out.sync_all()?;
-        Ok(())
+        let found = hasher.finish_hex();
+        Ok(digest.as_ref().and_then(|digest| {
+            let (kind, expected) = match digest {
+                Digest::Sha256(hex) => ("SHA-256", hex),
+                Digest::GitBlob(hex) => ("git object id", hex),
+            };
+            (*expected != found).then(|| {
+                format!(
+                    "has {kind} {found}, expected {expected}; if the revision is a branch, it may \
+                     have moved during the download"
+                )
+            })
+        }))
     }
 
     /// Sends one request, following redirects by hand, and returns the final
-    /// response with the size and SHA-256 the *endpoint* gave for the file.
+    /// response with the size and digest the *endpoint* gave for the file.
     ///
     /// By hand for two reasons. The Hub puts that metadata on the redirect
     /// itself, while the storage host behind it reports an `ETag` that looks
     /// like a SHA-256 of the file and is not one. And the token must go to the
     /// endpoint alone. A `HEAD` therefore stops at the redirect that leaves
     /// the endpoint.
-    fn send(
-        &self,
-        method: &str,
-        url: &str,
-        label: &str,
-        offset: u64,
-    ) -> Result<(ureq::Response, Option<u64>, Option<String>)> {
+    fn send(&self, method: &str, url: &str, label: &str, offset: u64) -> Result<Answer> {
         // Checked here because the HTTP client quotes a header it rejects.
         if let Some(token) = &self.token
             && !token.bytes().all(|byte| byte.is_ascii_graphic())
@@ -414,7 +467,7 @@ impl HfRepo {
 
         let home = origin(url).to_string();
         let mut url = url.to_string();
-        let (mut size, mut sha256) = (None, None);
+        let (mut size, mut digest) = (None, None);
         for _ in 0..=MAX_REDIRECTS {
             let at_home = origin(&url) == home;
             // `identity`: a compressed body has neither the announced size nor
@@ -453,14 +506,19 @@ impl HfRepo {
                 if !redirected && response.status() == 200 {
                     size = size.or_else(|| header("Content-Length")?.parse().ok());
                 }
-                sha256 = sha256.or_else(|| {
+                digest = digest.or_else(|| {
                     header("X-Linked-Etag")
                         .or_else(|| header("ETag"))
-                        .and_then(sha256_from_etag)
+                        .and_then(Digest::from_etag)
                 });
             }
             if !redirected {
-                return Ok((response, size, sha256));
+                return Ok(Answer {
+                    response,
+                    size,
+                    digest,
+                    left_for: None,
+                });
             }
             let next = response
                 .header("Location")
@@ -471,7 +529,12 @@ impl HfRepo {
                     ))
                 })?;
             if method == "HEAD" && origin(&next) != home {
-                return Ok((response, size, sha256));
+                return Ok(Answer {
+                    response,
+                    size,
+                    digest,
+                    left_for: Some(public_origin(&next)),
+                });
             }
             url = next;
         }
@@ -482,13 +545,14 @@ impl HfRepo {
 }
 
 impl std::fmt::Debug for HfRepo {
-    /// Reports only whether a token is set.
+    /// Reports whether a token is set, and only the origin of the endpoint: a
+    /// URL can carry credentials too.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HfRepo")
             .field("kind", &self.kind)
             .field("id", &self.id)
             .field("revision", &self.revision)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &public_origin(&self.endpoint))
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("cache", &self.cache)
             .finish()
@@ -501,7 +565,166 @@ struct Remote {
     /// `owner/name/file`, for messages.
     label: String,
     size: u64,
-    sha256: Option<String>,
+    digest: Option<Digest>,
+}
+
+/// What [`HfRepo::send`] came back with.
+struct Answer {
+    response: ureq::Response,
+    size: Option<u64>,
+    digest: Option<Digest>,
+    /// The other origin a `HEAD` was redirected to, where it stopped.
+    left_for: Option<String>,
+}
+
+/// The lowercase hex hash the Hub publishes for a file's contents.
+enum Digest {
+    /// Of an LFS file.
+    Sha256(String),
+    /// Of a file in the git repository itself: the SHA-1 of a short header and
+    /// the contents.
+    GitBlob(String),
+}
+
+impl Digest {
+    /// The digest in an `ETag` that is one, told apart by its length.
+    fn from_etag(etag: &str) -> Option<Digest> {
+        let hex = etag.trim().trim_matches('"').to_ascii_lowercase();
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        match hex.len() {
+            64 => Some(Digest::Sha256(hex)),
+            40 => Some(Digest::GitBlob(hex)),
+            _ => None,
+        }
+    }
+
+    /// A hasher to feed the `size` bytes that should match `digest`.
+    fn hasher(digest: Option<&Digest>, size: u64) -> Sha {
+        match digest {
+            Some(Digest::GitBlob(_)) => {
+                let mut hasher = Sha::sha1();
+                hasher.update(format!("blob {size}\0").as_bytes());
+                hasher
+            }
+            _ => Sha::sha256(),
+        }
+    }
+}
+
+/// The temporary files of one download, all siblings of its destination.
+///
+/// No two downloads ever write to the same file. Each works on a randomly named
+/// one of its [`own`](Self::own), and takes over what others left behind either
+/// by renaming a [`parked`](Self::parked) file, which its writer has closed and
+/// only one claimant can win, or by *copying* a file whose writer may still be
+/// alive.
+struct Staging {
+    dir: PathBuf,
+    /// What the names of all temporary files for these contents start with.
+    prefix: String,
+    own: PathBuf,
+    /// Where an interrupted download leaves its file for the next one. `None`
+    /// without a SHA-256: what a later remote file has in common with this one
+    /// is then unknown, so it cannot be resumed.
+    parked: Option<PathBuf>,
+}
+
+impl Staging {
+    fn new(path: &Path, remote: &Remote) -> Staging {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (stem, parked) = match &remote.digest {
+            Some(Digest::Sha256(hex)) => {
+                let stem = format!(".{name}.{hex}");
+                let parked = path.with_file_name(format!("{stem}.partial"));
+                (stem, Some(parked))
+            }
+            _ => (format!(".{name}"), None),
+        };
+        let prefix = format!("{stem}.tmp-");
+        // Random and not the process id, which containers that share a cache
+        // volume have in common.
+        let unique = RandomState::new().hash_one(SystemTime::now());
+        Staging {
+            dir: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            own: path.with_file_name(format!("{prefix}{unique:016x}")),
+            prefix,
+            parked,
+        }
+    }
+
+    /// Other downloads' files, dead or alive.
+    fn others(&self) -> Vec<(PathBuf, fs::Metadata)> {
+        fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&self.prefix))
+            })
+            .filter(|entry| entry.path() != self.own)
+            .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?)))
+            .collect()
+    }
+
+    /// Starts [`own`](Self::own) off with as much of the file as an earlier
+    /// download got, and clears abandoned files away. Best effort: whatever
+    /// fails here only means downloading more.
+    fn resume(&self, size: u64) {
+        let others = self.others();
+        if let Some(parked) = &self.parked
+            && fs::rename(parked, &self.own).is_err()
+            && let Some((furthest, _)) = others
+                .iter()
+                .filter(|(_, metadata)| (1..=size).contains(&metadata.len()))
+                .max_by_key(|(_, metadata)| metadata.len())
+        {
+            let _ = fs::copy(furthest, &self.own);
+        }
+        for (path, metadata) in others {
+            let idle = metadata.modified().ok().and_then(|at| at.elapsed().ok());
+            if idle.is_some_and(|idle| idle > ABANDONED_AFTER) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Moves the verified [`own`](Self::own) file to `path` and removes the
+    /// others, which are now pointless. A download that is still writing to one
+    /// of them ends up here too, finds it gone, and settles for `path`.
+    fn install(&self, path: &Path) -> Result<()> {
+        if let Err(error) = fs::rename(&self.own, path) {
+            let _ = fs::remove_file(&self.own);
+            if !path.is_file() {
+                return Err(error.into());
+            }
+        }
+        for (other, _) in self.others() {
+            let _ = fs::remove_file(other);
+        }
+        if let Some(parked) = &self.parked {
+            let _ = fs::remove_file(parked);
+        }
+        Ok(())
+    }
+
+    /// Parks the unfinished file for the next download, unless there is nothing
+    /// to resume or another one got further.
+    fn abandon(&self) {
+        let len = |path: &Path| fs::metadata(path).map_or(0, |metadata| metadata.len());
+        match &self.parked {
+            Some(parked) if len(&self.own) > len(parked) => {
+                let _ = fs::rename(&self.own, parked);
+            }
+            _ => {
+                let _ = fs::remove_file(&self.own);
+            }
+        }
+    }
 }
 
 fn status_error(label: &str, revision: &str, status: u16, response: &ureq::Response) -> Error {
@@ -517,28 +740,6 @@ fn status_error(label: &str, revision: &str, status: u16, response: &ureq::Respo
     Error::data(format!(
         "failed to fetch `{label}` at revision `{revision}`: HTTP {status}{code}{hint}"
     ))
-}
-
-/// The file a download of `path` is written to before it is complete.
-fn staging_path(path: &Path, sha256: Option<&str>) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    path.with_file_name(match sha256 {
-        Some(sha256) => format!(".{name}.{sha256}.partial"),
-        None => format!(
-            ".{name}.tmp-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ),
-    })
-}
-
-/// The digest in an `ETag` that is a quoted SHA-256. For a file outside LFS it
-/// is a git object id instead, which this does not mistake for one.
-fn sha256_from_etag(etag: &str) -> Option<String> {
-    let digest = etag.trim().trim_matches('"');
-    (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| digest.to_ascii_lowercase())
 }
 
 /// Whether `name` is one ordinary path component on every platform.
@@ -570,6 +771,16 @@ fn origin(url: &str) -> &str {
         .find(['/', '?', '#'])
         .map_or(url.len(), |path| host + path);
     &url[..end]
+}
+
+/// [`origin`] without the credentials a URL can carry, fit to be printed.
+fn public_origin(url: &str) -> String {
+    let origin = origin(url);
+    match (origin.split_once("://"), origin.rsplit_once('@')) {
+        (Some((scheme, _)), Some((_, host))) => format!("{scheme}://{host}"),
+        (None, Some((_, host))) => host.to_string(),
+        (_, None) => origin.to_string(),
+    }
 }
 
 /// Resolves a `Location` header against the URL that sent it. `None` for

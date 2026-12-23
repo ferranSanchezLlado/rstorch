@@ -35,7 +35,7 @@ pub mod cifar10;
 pub mod hf;
 pub mod mnist;
 pub mod mnist_dataset;
-mod sha256;
+mod sha;
 pub mod tiny_shakespeare;
 pub mod tiny_shakespeare_dataset;
 
@@ -348,7 +348,7 @@ impl DatasetResource {
     fn verify(&self, bytes: &[u8]) -> Result<()> {
         self.check_size(bytes.len() as u64)?;
         if let Some(expected) = self.sha256 {
-            let found = sha256::sha256_hex(bytes);
+            let found = sha::sha256_hex(bytes);
             if found != expected {
                 return Err(Error::data(format!(
                     "checksum mismatch for `{}`: expected {expected}, found {found}",
