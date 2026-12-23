@@ -1,7 +1,7 @@
 //! Portable native WebGPU backend.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 
 use ::wgpu::util::DeviceExt;
 
@@ -25,6 +25,8 @@ const F16_INPUT_SOURCE: &str = include_str!("f16_input.wgsl");
 const MAX_RANK: usize = 8;
 const WORKGROUP: u32 = 256;
 const STATUS_BYTES: usize = 16;
+/// Most memory kept in idle staging buffers.
+const STAGING_POOL_BYTES: u64 = 64 << 20;
 const PARAM_WORDS: usize = 64;
 /// Dispatches recorded before a batch is submitted without being waited for.
 const BATCH_DISPATCHES: usize = 64;
@@ -122,7 +124,7 @@ struct Context {
     pipeline_layout: ::wgpu::PipelineLayout,
     pipelines: Mutex<HashMap<&'static str, ::wgpu::ComputePipeline>>,
     buffers: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
-    readbacks: Mutex<HashMap<u64, Vec<Arc<::wgpu::Buffer>>>>,
+    readbacks: Mutex<Vec<::wgpu::Buffer>>,
     batch: Mutex<Option<Batch>>,
     batch_work: u64,
     #[cfg(test)]
@@ -366,7 +368,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         pipeline_layout,
         pipelines: Mutex::new(HashMap::new()),
         buffers: Mutex::new(HashMap::new()),
-        readbacks: Mutex::new(HashMap::new()),
+        readbacks: Mutex::new(Vec::new()),
         batch: Mutex::new(None),
         batch_work: BATCH_WORK,
         #[cfg(test)]
@@ -519,9 +521,15 @@ fn storage<'a>(view: View<'a>, op: &'static str, ordinal: usize) -> Result<&'a W
     }
 }
 
+/// Locks a cache even if a panic poisoned it: entries are added only once
+/// complete, so what it holds is always usable.
+fn lock_cache<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Context {
     fn pipeline(&self, entry: &'static str) -> ::wgpu::ComputePipeline {
-        let mut pipelines = self.pipelines.lock().expect("wgpu pipeline cache poisoned");
+        let mut pipelines = lock_cache(&self.pipelines);
         pipelines
             .entry(entry)
             .or_insert_with(|| {
@@ -590,7 +598,7 @@ impl Context {
         // would let two callers race past the reuse check and each allocate
         // a fresh buffer instead of one reusing the other's.
         #[allow(clippy::significant_drop_tightening)]
-        let mut buffers = self.buffers.lock().expect("wgpu buffer pool poisoned");
+        let mut buffers = lock_cache(&self.buffers);
         let entries = buffers.entry(size).or_default();
         if let Some(buffer) = entries.iter().find(|buffer| Arc::strong_count(buffer) == 1) {
             return Ok(Arc::clone(buffer));
@@ -685,16 +693,16 @@ impl Context {
         let indexed = validate_indices && params[1] != 0;
         if indexed && dispatch_len == 0 {
             let groups = params[1].div_ceil(WORKGROUP);
-            self.record("validate_indices", &bind_group, params, groups);
+            self.record("validate_indices", &bind_group, params, groups)?;
         } else if dispatch_len != 0 {
             let groups = match workgroups {
                 Some(groups) => groups,
                 None => u32_checked(dispatch_len, entry)?.div_ceil(WORKGROUP),
             };
-            self.record(entry, &bind_group, params, groups);
+            self.record(entry, &bind_group, params, groups)?;
         }
         if indexed {
-            self.record("first_bad_index", &bind_group, params, 1);
+            self.record("first_bad_index", &bind_group, params, 1)?;
         }
         let mut sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
         let own = validation.map(|buffer| {
@@ -740,13 +748,13 @@ impl Context {
         bind_group: &::wgpu::BindGroup,
         params: &[u32; PARAM_WORDS],
         groups: u32,
-    ) {
+    ) -> Result<()> {
         let pipeline = self.pipeline(entry);
         let [x, y] = grid(groups);
         // Held through the submission: a batch's parameters and commands must
         // reach the queue together.
         #[allow(clippy::significant_drop_tightening)]
-        let mut open = self.batch.lock().expect("wgpu batch poisoned");
+        let mut open = self.open_batch(entry)?;
         let work = estimated_work(entry, params);
         if let Some(batch) = &*open
             && batch.work.saturating_add(work) > self.batch_work
@@ -772,6 +780,17 @@ impl Context {
         if batch.work >= self.batch_work || batch.params.len() == BATCH_DISPATCHES * PARAM_WORDS {
             self.submit(&mut open, |_| {});
         }
+        Ok(())
+    }
+
+    /// wgpu panics on a driver error, and one raised while recording or
+    /// submitting loses the open batch. Tensors computed in it can never be
+    /// read, so every later use of the device reports that instead.
+    fn open_batch(&self, op: &'static str) -> Result<MutexGuard<'_, Option<Batch>>> {
+        self.batch.lock().map_err(|_| Error::Backend {
+            op,
+            msg: "an earlier submission to this wgpu device failed".to_owned(),
+        })
     }
 
     /// Submits the open batch, if any, followed by what `finish` encodes.
@@ -809,35 +828,18 @@ impl Context {
         let data_at = unread.len() * STATUS_BYTES;
         let requested = (data_at + bytes).next_multiple_of(4) as u64;
         if requested == 0 {
+            // Still a host boundary, with nothing to copy.
+            self.wait("transfer_out")?;
             return Ok(Vec::new());
         }
-        let largest = self.device.limits().max_buffer_size;
-        if requested > largest && bytes != 0 && !unread.is_empty() {
+        if requested > self.device.limits().max_buffer_size && !unread.is_empty() && bytes != 0 {
             self.read(validations, source, 0)?;
             return self.read(validations, source, bytes);
         }
-        let size = requested.next_multiple_of(256).min(largest);
-        let staging = {
-            // Held across the allocation below on purpose: releasing it early
-            // would let two callers race past the reuse check and each
-            // allocate a fresh buffer instead of one reusing the other's.
-            #[allow(clippy::significant_drop_tightening)]
-            let mut readbacks = self.readbacks.lock().expect("wgpu readback pool poisoned");
-            let entries = readbacks.entry(size).or_default();
-            if let Some(buffer) = entries.iter().find(|buffer| Arc::strong_count(buffer) == 1) {
-                Arc::clone(buffer)
-            } else {
-                let buffer = Arc::new(self.device.create_buffer(&::wgpu::BufferDescriptor {
-                    label: Some("rstorch readback"),
-                    size,
-                    usage: ::wgpu::BufferUsages::MAP_READ | ::wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                entries.push(Arc::clone(&buffer));
-                buffer
-            }
-        };
-        let mut open = self.batch.lock().expect("wgpu batch poisoned");
+        // Out of the pool for the whole read and back only once unmapped: after
+        // a failure it may still be mapped, so then it is dropped.
+        let staging = self.take_staging(requested);
+        let mut open = self.open_batch("transfer_out")?;
         self.submit(&mut open, |encoder| {
             for (slot, validation) in unread.iter().enumerate() {
                 let at = (slot * STATUS_BYTES) as u64;
@@ -852,16 +854,11 @@ impl Context {
         drop(open);
         let (send, recv) = mpsc::sync_channel(1);
         staging
-            .slice(..)
+            .slice(..requested)
             .map_async(::wgpu::MapMode::Read, move |result| {
                 let _ = send.send(result);
             });
-        self.device
-            .poll(::wgpu::PollType::Wait)
-            .map_err(|error| Error::Backend {
-                op: "transfer_out",
-                msg: format!("{error:?}"),
-            })?;
+        self.poll("transfer_out")?;
         recv.recv()
             .map_err(|error| Error::Backend {
                 op: "transfer_out",
@@ -872,7 +869,7 @@ impl Context {
                 msg: error.to_string(),
             })?;
         let result = {
-            let mapped = staging.slice(..).get_mapped_range();
+            let mapped = staging.slice(..requested).get_mapped_range();
             for (validation, status) in unread.iter().zip(mapped.chunks_exact(STATUS_BYTES)) {
                 let word = |at: usize| u32::from_ne_bytes(status[at..at + 4].try_into().unwrap());
                 let index = (u64::from(word(4)) | (u64::from(word(8)) << 32)) as i64;
@@ -882,7 +879,59 @@ impl Context {
             mapped[data_at..data_at + bytes].to_vec()
         };
         staging.unmap();
+        self.return_staging(staging);
         Ok(result)
+    }
+
+    /// The smallest idle staging buffer that holds `bytes`, or a new one.
+    fn take_staging(&self, bytes: u64) -> ::wgpu::Buffer {
+        let mut idle = lock_cache(&self.readbacks);
+        let fitting = (0..idle.len())
+            .filter(|&at| idle[at].size() >= bytes)
+            .min_by_key(|&at| idle[at].size());
+        if let Some(at) = fitting {
+            return idle.remove(at);
+        }
+        drop(idle);
+        // Sizes that will be pooled are rounded up generously, so that results
+        // of similar size, or with a few more verdicts, share a buffer.
+        let size = if bytes <= STAGING_POOL_BYTES {
+            bytes.next_power_of_two().max(4096)
+        } else {
+            bytes
+        };
+        self.device.create_buffer(&::wgpu::BufferDescriptor {
+            label: Some("rstorch readback"),
+            size,
+            usage: ::wgpu::BufferUsages::MAP_READ | ::wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Keeps an unmapped staging buffer for reuse, dropping the least recently
+    /// used ones beyond [`STAGING_POOL_BYTES`].
+    fn return_staging(&self, staging: ::wgpu::Buffer) {
+        let mut idle = lock_cache(&self.readbacks);
+        idle.push(staging);
+        while idle.iter().map(::wgpu::Buffer::size).sum::<u64>() > STAGING_POOL_BYTES {
+            idle.remove(0);
+        }
+    }
+
+    /// Submits the open batch and blocks until the queue is empty.
+    fn wait(&self, op: &'static str) -> Result<()> {
+        self.submit(&mut *self.open_batch(op)?, |_| {});
+        self.poll(op)
+    }
+
+    fn poll(&self, op: &'static str) -> Result<()> {
+        self.device
+            .poll(::wgpu::PollType::Wait)
+            .map(drop)
+            .map_err(|error| Error::Backend {
+                op,
+                msg: format!("{error:?}"),
+            })
     }
 }
 
@@ -1142,19 +1191,7 @@ impl BackendOps for WgpuBackend {
     /// device, so there is no device-wide set to read. They still surface from
     /// [`transfer_out`](BackendOps::transfer_out) on the tensor that owns them.
     fn synchronize(&self) -> Result<()> {
-        let context = context(self.ordinal)?;
-        context.submit(
-            &mut context.batch.lock().expect("wgpu batch poisoned"),
-            |_| {},
-        );
-        context
-            .device
-            .poll(::wgpu::PollType::Wait)
-            .map_err(|error| Error::Backend {
-                op: "synchronize",
-                msg: format!("{error:?}"),
-            })?;
-        Ok(())
+        context(self.ordinal)?.wait("synchronize")
     }
 
     fn copy_strided(&self, x: View<'_>) -> Result<Storage> {

@@ -32,6 +32,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   indexed result no longer multiplies readbacks.
 - WGPU reports the first out-of-range index of an index tensor, as the CPU
   does, instead of whichever one the adapter reached first.
+- After a driver error on WGPU, later operations return `Error::Backend`
+  instead of panicking as well.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, gradients of `cross_entropy` report an out-of-range label, as the

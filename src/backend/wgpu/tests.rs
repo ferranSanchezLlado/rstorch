@@ -715,3 +715,68 @@ fn work_estimates_count_the_inner_loop() {
         u64::from(u32::MAX).pow(2)
     );
 }
+
+#[test]
+fn staging_buffers_are_shared_and_bounded() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let context = private_context(|_| {});
+    let idle = || -> Vec<u64> {
+        let pool = context.readbacks.lock().unwrap();
+        pool.iter().map(::wgpu::Buffer::size).collect()
+    };
+    // Outputs just over a mebibyte, as if with a growing number of verdicts.
+    for extra in 1..=16 {
+        let staging = context.take_staging((1 << 20) + extra * 256);
+        context.return_staging(staging);
+    }
+    assert_eq!(idle(), [2 << 20]);
+    for mebibytes in [8, 16, 32, 65] {
+        let staging = context.take_staging(mebibytes << 20);
+        context.return_staging(staging);
+        assert!(idle().iter().sum::<u64>() <= STAGING_POOL_BYTES);
+    }
+    Ok(())
+}
+
+#[test]
+fn reading_an_empty_tensor_flushes_the_batch() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let context = private_context(|_| {});
+    let mut params = [0; PARAM_WORDS];
+    params[0] = 4;
+    params[2] = 1;
+    let output = context.allocate("full", 4, DType::F32)?;
+    let filled = context.dispatch("full", &[], output, 4, 4, DType::F32, &params, false, None)?;
+    assert!(context.batch.lock().unwrap().is_some());
+    assert!(context.read(&[], &filled.buffer, 0)?.is_empty());
+    assert!(context.batch.lock().unwrap().is_none());
+    Ok(())
+}
+
+#[test]
+fn a_lost_batch_is_reported_as_an_error() {
+    if !adapter_available() {
+        return;
+    }
+    let context = private_context(|_| {});
+    let output = context.allocate("full", 4, DType::F32).unwrap();
+    std::thread::scope(|scope| {
+        let recording = scope.spawn(|| {
+            let _open = context.batch.lock().unwrap();
+            panic!("standing in for a driver error");
+        });
+        recording.join().unwrap_err();
+    });
+    let read = context.read(&[], &output, 16);
+    assert!(matches!(
+        read,
+        Err(Error::Backend {
+            op: "transfer_out",
+            ..
+        })
+    ));
+}
