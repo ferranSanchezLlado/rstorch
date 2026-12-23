@@ -10,6 +10,7 @@
 //! to and from `HostTensor`s and drives the transactional swaps; this module
 //! owns the fallible, on-disk half. Keeping the two apart lets the
 //! file format and the tensor core evolve independently.
+//! [`HostTensor::from_tensor`] and [`HostTensor::to_tensor`] are that bridge.
 //!
 //! # What lives here
 //!
@@ -23,6 +24,9 @@
 //!   validate a loaded map against an [`Expected`] schema under
 //!   [`LoadOptions`], then hand the caller a value whose mere existence proves
 //!   every swap it is about to make will succeed.
+//! - [`WeightImporter`]: loads safetensors files written by other libraries
+//!   (one file or a sharded set) into a model, renaming and reshaping tensors
+//!   on the way.
 //! - [`Limits`] / [`LoadOptions`] / [`MissingPolicy`] / [`UnexpectedPolicy`]:
 //!   the safe-default reader limits and load policies for untrusted files.
 //!
@@ -36,6 +40,7 @@
 pub(crate) mod atomic;
 mod envelope;
 mod host_tensor;
+mod import;
 mod options;
 mod restore;
 mod safetensors_io;
@@ -44,10 +49,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::nn::{Module, ModuleExt};
+use crate::nn::{Module, ModuleExt, StateDict, load_partial_state_dict};
 
 pub use envelope::{Envelope, FORMAT_MAJOR, FORMAT_MINOR};
 pub use host_tensor::HostTensor;
+pub use import::{ImportReport, WeightImporter};
 pub use options::{Limits, LoadOptions, MissingPolicy, UnexpectedPolicy};
 pub use restore::{Expected, StagedTensors, stage};
 
@@ -116,7 +122,8 @@ pub fn load_safetensors(
     safetensors_io::load_tensors(path.as_ref(), limits)
 }
 
-fn reserved_optimizer_path(path: &str) -> bool {
+/// Whether `path` belongs to the optimizer rather than to the model.
+pub(crate) fn reserved_optimizer_path(path: &str) -> bool {
     path == "optim" || path.starts_with("optim.")
 }
 
@@ -188,21 +195,29 @@ pub fn load_model_state<M: Module + ?Sized>(
 
     let current = model.state_dict()?;
     reject_reserved_model_paths(current.paths(), "persist::load_model_state")?;
+    replace_model_state(model, &current, model_tensors, options)
+}
+
+/// Stage `tensors` against `current` — the state dict just taken from `model`
+/// — and commit them all or not at all.
+fn replace_model_state<M: Module + ?Sized>(
+    model: &mut M,
+    current: &StateDict,
+    tensors: BTreeMap<String, HostTensor>,
+    options: &LoadOptions,
+) -> Result<()> {
     let schema = current
         .iter()
         .map(|(path, tensor)| Expected::new(path, tensor.dtype(), tensor.dims().to_vec()))
         .collect::<Vec<_>>();
-    let staged = stage(&schema, &model_tensors, options)?;
+    let staged = restore::stage_owned(&schema, tensors, options)?;
 
-    let mut replacements = current;
+    let mut replacements = StateDict::new();
     for (path, host) in staged.into_entries() {
-        let device = replacements
-            .get(&path)
-            .expect("staged path came from the target schema")
-            .device();
+        let device = current[path.as_str()].device();
         replacements.insert(path, crate::checkpoint::from_host_tensor(&host, &device)?)?;
     }
-    model.load_state_dict(&replacements)
+    load_partial_state_dict(model, &replacements)
 }
 
 /// Save a model-only dynamic checkpoint to `path`.
@@ -299,6 +314,21 @@ mod tests {
         assert_eq!(state["weight"].to_vec::<f32>().unwrap(), vec![3.0; 2]);
         assert_eq!(state["running"].to_vec::<f32>().unwrap(), vec![7.0; 2]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_partial_load_leaves_the_other_leaves_alone() {
+        let mut envelope = Envelope::new();
+        let loaded = crate::Tensor::from_vec(vec![3.0f32; 2], [2], &crate::Device::Cpu).unwrap();
+        envelope.insert_tensor("weight", HostTensor::from_tensor(&loaded).unwrap());
+
+        let mut target = model(0.0, 7.0);
+        target.running = target.running.traced().unwrap();
+        let options = LoadOptions::strict().allow_missing();
+        load_model_state(&mut target, &envelope, &options).unwrap();
+        assert_eq!(target.weight.value().to_vec::<f32>().unwrap(), vec![3.0; 2]);
+        assert_eq!(target.running.to_vec::<f32>().unwrap(), vec![7.0; 2]);
+        assert!(target.running.sum_all().unwrap().backward().is_ok());
     }
 
     #[test]

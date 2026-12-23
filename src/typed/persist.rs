@@ -177,15 +177,12 @@ fn load_model_state_impl<M: Module + ?Sized>(
         .collect::<BTreeMap<_, _>>();
     let staged = crate::persist::stage(&schema, &model_tensors, options)?;
 
-    let mut replacements = current;
+    let mut replacements = crate::nn::StateDict::new();
     for (path, host) in staged.into_entries() {
-        let device = replacements
-            .get(&path)
-            .expect("staged path came from the target schema")
-            .device();
+        let device = current[path.as_str()].device();
         replacements.insert(path, crate::checkpoint::from_host_tensor(&host, &device)?)?;
     }
-    RuntimeModuleAdapter::new(model).load_state_dict(&replacements)
+    crate::nn::load_partial_state_dict(&mut RuntimeModuleAdapter::new(model), &replacements)
 }
 
 /// Saves only typed model state through [`Envelope::save`].

@@ -48,7 +48,7 @@
 //! only the float input is listed as a graph input.
 
 use super::{require_dtype, same_device, same_dtype};
-use crate::autograd::{self, BackwardFn};
+use crate::autograd;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
@@ -234,8 +234,9 @@ fn cross_entropy_impl(
         divisor,
         classes,
     };
-    let backward: BackwardFn = Box::new(move |g| Ok(vec![Some(bwd.grad(g)?)]));
-    Ok(autograd::record(op, out, &[logits], backward))
+    Ok(autograd::record(op, out, &[logits], |_| {
+        move |_, g| Ok(vec![Some(bwd.grad(g)?)])
+    }))
 }
 
 impl Tensor {
@@ -382,12 +383,13 @@ impl Tensor {
 
         let scale = 2.0 / n as f64;
         // `d(pred)` and `d(target)` are exact negatives of one another.
-        let backward: BackwardFn = Box::new(move |g| {
-            let d = mse_grad(&diff, scale, g)?;
-            let neg = d.neg()?;
-            Ok(vec![Some(d), Some(neg)])
-        });
-        Ok(autograd::record(OP, out, &[self, target], backward))
+        Ok(autograd::record(OP, out, &[self, target], |_| {
+            move |ctx, g| {
+                let d = mse_grad(&diff, scale, g)?;
+                let neg = ctx.grad(1, || d.neg())?;
+                Ok(vec![ctx.needs(0).then_some(d), neg])
+            }
+        }))
     }
 }
 

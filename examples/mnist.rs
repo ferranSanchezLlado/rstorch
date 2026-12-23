@@ -129,7 +129,7 @@ fn main() -> Result<()> {
                 total_steps,
                 optimizer.steps(),
             ));
-            optimizer.step(&mut model, loss.backward()?)?;
+            optimizer.step(&mut model, loss.into_backward()?)?;
         }
         println!(
             "epoch {:>2}/{epochs}  train loss {:.4}  lr {:.2e}  test accuracy {:.2}%",

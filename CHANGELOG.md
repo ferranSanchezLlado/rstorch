@@ -7,6 +7,25 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Added
 
+- `persist::WeightImporter` loads safetensors weights written by PyTorch or
+  Hugging Face libraries, from one file or a sharded set, into any `Module`.
+  Ordered rules rename, ignore, duplicate, transpose, split, or map tensors,
+  and float casting is opt-in. A failed import leaves the model unchanged.
+- `HostTensor::from_tensor` and `HostTensor::to_tensor` convert between live
+  tensors and their persisted form.
+- `Tensor::into_backward` runs backward while consuming the loss, so each saved
+  activation is freed as soon as its op is differentiated instead of living
+  through the optimizer step.
+- `Tensor::with_gradient` attaches a hand-written backward rule to a value, for
+  straight-through estimators, gradient reversal and similar. The rule receives
+  a `BackwardCtx` that says which inputs need a gradient, and what it returns is
+  checked against those inputs.
+- `Tensor::backward_with` and `Tensor::into_backward_with` take
+  `BackwardOptions`: `with_cotangent` starts the backward pass from a given
+  tensor instead of ones, and `with_anomaly_detection` stops at the first NaN or
+  infinite gradient with an `Error::NonFiniteGrad` that names the op.
+- `Grads::all_finite` reports whether a step diverged, with one device read per
+  device and accumulation dtype the gradients span.
 - `CharTokenizer` and `BpeTokenizer` can be saved to and loaded from a versioned
   JSON file, or rebuilt with `CharTokenizer::from_chars` and
   `BpeTokenizer::from_merges`, so a trained text model can be restored without
@@ -19,6 +38,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Changed
 
+- Loading a model checkpoint makes one fewer copy of every tensor.
+- Backward computes only the gradients that are used. An op with an untraced
+  input (the data entering the first layer, a frozen weight) no longer runs the
+  kernel for that input's gradient, nor keeps alive an operand only that
+  gradient would read. Ops with no traced input build no backward state at all.
+- `Grads::norm` and `Grads::clip_norm` accept gradients spread over several
+  devices, which used to be a device-mismatch error.
 - `BpeTokenizer::train` updates its pair counts per merge instead of recounting
   the corpus: 1000 merges over 200 KB of prose take about 40 ms instead of
   several seconds. `encode` no longer scans the text once per merge when the
@@ -29,6 +55,41 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - The minimum `serde_json` is 1.0.157. Tokenizer files are parsed into
   `serde_json::Value`, which a crafted file could use to overflow the stack in
   earlier releases (RUSTSEC-2026-0650).
+
+### Fixed
+
+- A model load that allows missing paths no longer rewrites the leaves the
+  checkpoint omits, and a rolled-back load restores buffers with their autograd
+  history. Both used to detach traced buffers.
+- `DecoderTransformer::load_checkpoint` checks the stored configuration against
+  the tensors in the file before it builds the model. A corrupt or hostile
+  configuration is now an `Error::Persistence`; it used to panic or abort the
+  process on an oversized allocation. Tensors the configuration does not account
+  for are refused at the same point.
+- `DecoderTransformer::load_checkpoint` restores a model in the float dtype its
+  tensors were saved in instead of accepting only `f32`. A dtype the device
+  cannot store is an `Error::Persistence` naming both.
+- A shape such as `[usize::MAX, 2, 0]` is refused like `[0, usize::MAX, 2]`
+  instead of panicking. Empty shapes whose non-zero axes alone overflow
+  `usize`, such as `[usize::MAX, 0, 2]`, were accepted by constructors and are
+  now refused as well; reductions over them already panicked.
+- `Tensor::zeros`, `ones`, `full`, `arange`, `rand`, and `randn`, and
+  `nn::Linear::new`, return `Error::Backend` when the host cannot allocate the
+  requested size instead of aborting the process.
+- An optimizer step evaluates each group predicate and override once per
+  parameter and applies exactly the values it validated. A module whose
+  `visit_mut` reports a parameter under a different path than `visit` is
+  rejected before anything is updated, and one whose `visit_mut` changes while
+  the update runs is an error instead of a silent partial step.
+- An `Sgd` momentum too small for the accumulation dtype counts as zero
+  everywhere. It used to fail the step with an `Error::Backend` after earlier
+  parameters had already been updated.
+- The `testing` feature no longer installs a global allocator, so it can be
+  enabled in a binary that already has one. Binaries that want allocation
+  counts install `testing::CountingAllocator` themselves, and its live-byte
+  count is now exact under concurrent reallocation.
+- Dropping a deferred (`lazy`) chain releases the layout of every node. It used
+  to leak 16 bytes per rank-1 node.
 
 ## [1.0.0] - 2026-09-07
 
