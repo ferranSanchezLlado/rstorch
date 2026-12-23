@@ -225,6 +225,87 @@ fn an_import_holds_little_more_than_the_file() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Neither a map nor a chain of them makes an import hold every value a tensor
+/// went through.
+#[test]
+fn a_mapped_import_does_not_hold_what_the_maps_went_through() {
+    #[derive(Module)]
+    struct One {
+        weight: Param,
+    }
+
+    let _serial = serial();
+    const BYTES: usize = 4 << 20;
+    let weight = Tensor::zeros([1024, 1024], DType::F32, &Device::Cpu).unwrap();
+    let tensors = [(
+        "weight".to_string(),
+        HostTensor::from_tensor(&weight).unwrap(),
+    )];
+    let name = format!("rstorch-import-map-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    save_safetensors(&path, &tensors.into(), &Limits::default()).unwrap();
+    let mut model = One {
+        weight: Param::new(weight),
+    };
+    for maps in [1, 2, 5] {
+        let importer = (0..maps).fold(WeightImporter::new(&path), |importer, _| {
+            importer.map(|_, tensor| tensor.add_scalar(1.0))
+        });
+        let options = LoadOptions::strict();
+        let peak = peak_of(|| importer.load_into(&mut model, &options).unwrap());
+        // The value and two more copies of it, as for any other rule.
+        assert!(
+            peak < 3 * BYTES + HARNESS_NOISE,
+            "{maps} maps: {peak} bytes"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A step that the shape in the header rules out fails before the tensor is
+/// read.
+#[test]
+fn an_impossible_import_step_is_refused_from_the_header() {
+    #[derive(Module)]
+    struct One {
+        weight: Param,
+    }
+
+    let _serial = serial();
+    const ELEMENTS: usize = 1 << 20;
+    let weight = Tensor::zeros([ELEMENTS], DType::F32, &Device::Cpu).unwrap();
+    let tensors = [(
+        "weight".to_string(),
+        HostTensor::from_tensor(&weight).unwrap(),
+    )];
+    let name = format!("rstorch-import-step-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    save_safetensors(&path, &tensors.into(), &Limits::default()).unwrap();
+    let mut model = One {
+        weight: Param::new(weight),
+    };
+    let split = |first: usize, second: usize| {
+        WeightImporter::new(&path)
+            .split(0, move |_| {
+                Some(vec![
+                    ("weight".to_string(), first),
+                    ("rest".to_string(), second),
+                ])
+            })
+            .ignore(|name| name == "rest")
+    };
+    for importer in [
+        split(ELEMENTS, 1),
+        split(usize::MAX, 1),
+        WeightImporter::new(&path).transpose(|_| true),
+    ] {
+        let options = LoadOptions::strict();
+        let peak = peak_of(|| importer.load_into(&mut model, &options).unwrap_err());
+        assert!(peak < HARNESS_NOISE, "{peak} bytes");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 /// The sizes in a GPT-2 config are only believed once the file backs them, so
 /// a small file cannot make the loader allocate for a large model.
 #[test]

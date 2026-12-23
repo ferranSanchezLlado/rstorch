@@ -17,6 +17,7 @@ use crate::persist::replace_model_state;
 use crate::persist::safetensors_io::{TensorFile, read_capped, reject_duplicate_json_keys};
 use crate::shape::Shape;
 use crate::tensor::Tensor;
+use crate::tensor::ops::shape::split_axis;
 
 /// What [`WeightImporter::load_into`] did, by path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +81,21 @@ enum Rule<'a> {
 ///
 /// Until they are moved to the model's device all together, the loaded values
 /// are held in memory. The most that is needed on top is one more copy of the
-/// largest tensor, or two if a rule transposes, splits or maps it.
+/// largest tensor, or two if a rule transposes, splits or maps it. What a `map`
+/// closure allocates besides its result is not counted, and a tensor that
+/// [`duplicate`](WeightImporter::duplicate) sends through several different
+/// rules is held until the last of them.
+///
+/// # When closures run
+///
+/// Everything that decides on names is settled first: the closures of
+/// [`rename`](WeightImporter::rename), [`ignore`](WeightImporter::ignore),
+/// [`transpose`](WeightImporter::transpose) and
+/// [`split`](WeightImporter::split) run in the order of the rules, on the names
+/// in the file headers alone, before any tensor data is read. Closures of
+/// [`map`](WeightImporter::map) run afterwards, when the tensors they are for
+/// are read. So a name closure never sees an effect of a `map` closure, even of
+/// one that an earlier rule added.
 ///
 /// # Layouts
 ///
@@ -198,7 +213,9 @@ impl<'a> WeightImporter<'a> {
     /// model's device afterwards. The function runs once for each tensor that
     /// exists at this point in the rule order, however many model paths later
     /// rules make from it, and not at all for a tensor nothing in the model
-    /// needs. The order of the calls is unspecified.
+    /// needs. Of the maps of one tensor, that of an earlier rule runs first; the
+    /// order between tensors is unspecified. All closures that work on names
+    /// have run by then.
     pub fn map(self, map: impl Fn(&str, Tensor) -> Result<Tensor> + Send + Sync + 'a) -> Self {
         self.rule(Rule::Map(Box::new(map)))
     }
@@ -240,8 +257,9 @@ impl<'a> WeightImporter<'a> {
     ///
     /// Names are resolved for the whole file or shard set first, so a missing
     /// or unexpected tensor is reported before any tensor data is read, and so
-    /// is a shape or dtype that does not match the model. Tensors made by
-    /// [`map`](WeightImporter::map) are checked as each one is made.
+    /// is a shape or dtype that does not match the model, or a shape that a
+    /// transpose or a split does not fit. Only what comes out of a
+    /// [`map`](WeightImporter::map) is checked as each tensor is made.
     ///
     /// `options.limits` bounds each file, and its record and total-byte limits
     /// also bound a sharded set as a whole.
@@ -276,9 +294,8 @@ impl<'a> WeightImporter<'a> {
                 continue;
             }
             let source = &plan.sources[root(&plan.nodes, id)];
-            let dims = plan.dims(id);
             from_st_dtype(source.info.dtype)
-                .and_then(|dtype| match dims {
+                .and_then(|dtype| match plan.dims(id)? {
                     Some(dims) => loader.check_all(&node.outputs, dtype, &dims),
                     None => Ok(()),
                 })
@@ -310,7 +327,7 @@ impl<'a> WeightImporter<'a> {
     pub(crate) fn shapes(&self, limits: &Limits) -> Result<BTreeMap<String, Vec<usize>>> {
         let plan = self.resolve(limits)?;
         let shape = |(name, &id): (&String, &usize)| {
-            let dims = plan.dims(id).ok_or_else(|| {
+            let dims = plan.dims(id)?.ok_or_else(|| {
                 let source = &plan.sources[root(&plan.nodes, id)];
                 let shape = &source.info.shape;
                 source.blame(Error::persistence(format!(
@@ -493,33 +510,38 @@ struct Plan<'r> {
 }
 
 impl Plan<'_> {
-    /// The shape of node `id`, unless it takes a [`Step::Map`] to know it or
-    /// the shape it is made from does not allow the step, which running it then
-    /// reports.
-    fn dims(&self, id: usize) -> Option<Vec<usize>> {
+    /// The shape of node `id`, or `None` if only running a [`Step::Map`] tells.
+    /// A step that the shape before it does not allow is an error.
+    fn dims(&self, id: usize) -> Result<Option<Vec<usize>>> {
         let node = &self.nodes[id];
         let Some(parent) = node.parent else {
-            return Some(self.sources[id].info.shape.clone());
+            return Ok(Some(self.sources[id].info.shape.clone()));
         };
-        let mut dims = self.dims(parent)?;
+        let Some(mut dims) = self.dims(parent)? else {
+            return Ok(None);
+        };
         match &node.step {
             Step::Source => {}
-            Step::Map { .. } => return None,
-            Step::Transpose if dims.len() == 2 => dims.swap(0, 1),
-            Step::Transpose => return None,
+            Step::Map { .. } => return Ok(None),
+            Step::Transpose => {
+                check_transpose(&dims)?;
+                dims.swap(0, 1);
+            }
             Step::Piece { axis, sizes, index } => {
-                let axis = Shape::from(dims.clone())
-                    .resolve_axis(*axis, "split")
-                    .ok()?;
-                let total = sizes.iter().try_fold(0usize, |sum, &n| sum.checked_add(n));
-                if total != Some(dims[axis]) {
-                    return None;
-                }
+                let axis = split_axis("split", &Shape::from(&dims[..]), sizes, *axis)?;
                 dims[axis] = sizes[*index];
             }
         }
-        Some(dims)
+        Ok(Some(dims))
     }
+}
+
+fn check_transpose(dims: &[usize]) -> Result<()> {
+    if dims.len() != 2 {
+        let op = "WeightImporter::transpose";
+        return Err(Error::rank_mismatch(op, 2, dims.len()));
+    }
+    Ok(())
 }
 
 /// A tensor as a file's header describes it.
@@ -715,20 +737,23 @@ impl Loader<'_, '_> {
         }
         let tensor = host.to_tensor(&Device::Cpu)?;
         self.store(id, host)?;
-        self.derive_children(id, &tensor)
+        self.derive_children(id, tensor)
     }
 
-    fn derive_children(&mut self, id: usize, tensor: &Tensor) -> Result<()> {
+    /// Run the steps that start from node `id`, whose value is `tensor`. The
+    /// last of them takes it over, so that a chain of maps does not hold every
+    /// value it went through.
+    fn derive_children(&mut self, id: usize, tensor: Tensor) -> Result<()> {
         let nodes = self.nodes;
-        for &child in &nodes[id].children {
+        let children = &nodes[id].children;
+        for (&child, tensor) in children.iter().zip(repeat_n(tensor, children.len())) {
             let node = &nodes[child];
             let tensor = match &node.step {
-                Step::Source => tensor.clone(),
-                Step::Map { map, name } => map(name, tensor.clone())?,
-                Step::Transpose if tensor.rank() == 2 => tensor.transpose(0, 1)?,
+                Step::Source => tensor,
+                Step::Map { map, name } => map(name, tensor)?,
                 Step::Transpose => {
-                    let op = "WeightImporter::transpose";
-                    return Err(Error::rank_mismatch(op, 2, tensor.rank()));
+                    check_transpose(tensor.dims())?;
+                    tensor.transpose(0, 1)?
                 }
                 Step::Piece { axis, sizes, index } => {
                     tensor.split(sizes, *axis)?.swap_remove(*index)
@@ -737,7 +762,7 @@ impl Loader<'_, '_> {
             if !node.outputs.is_empty() {
                 self.store(child, HostTensor::from_tensor(&tensor)?)?;
             }
-            self.derive_children(child, &tensor)?;
+            self.derive_children(child, tensor)?;
         }
         Ok(())
     }
