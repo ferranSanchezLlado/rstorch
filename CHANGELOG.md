@@ -122,6 +122,21 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   with the batch folded into rows. Results differ from 1.0.0 in the last bits.
 - CPU `conv2d` and its gradients on F32 and F64 run as matrix products over
   unfolded image patches, on the same kernel.
+- CPU elementwise kernels walk broadcast, transposed and narrowed operands a run
+  at a time instead of dividing out an index per element: broadcasting a row, a
+  column or a mask costs about what a dense operand does (it was 9-50x slower),
+  and a transposed copy is 7x faster. A small convolutional network with
+  `BatchNorm2d` trains 3-4x faster on one thread. Results are unchanged.
+- `gelu` and `erf` on the CPU are about 15x and 25x faster on F32, F16 and BF16.
+  F32 results are the same bits, except where `gelu` is more accurate (see
+  Fixed).
+- `Sgd` and `Adam` steps on the CPU are 4-10x faster, most of all for `Linear`
+  weights, whose gradients arrive transposed. Moments are updated in place, so a
+  step's peak memory no longer includes a second copy of the largest
+  parameter's. Results are unchanged.
+- `sum`, `mean`, `max`, `min` and `prod` over an axis other than the last are
+  3-10x faster on the CPU, and reductions over an axis use the `rayon` pool.
+  Results are unchanged, whatever the thread count.
 - `DecoderTransformer::generate` runs the prompt in one pass instead of one
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy
@@ -158,6 +173,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `index_select` on the CPU no longer panics when an empty index is a view that
+  starts past the end of its storage.
+- With the `rayon` feature, a first CPU kernel call inside a one-thread pool no
+  longer keeps every later call in the process sequential.
+- CPU `gelu` keeps its digits below -3, at every float dtype. It computed
+  `1 + erf(x/√2)`, which cancels there, and returned zero from -8.5 down where
+  the F32 result is still representable to about -14 and the F64 one to -38.
 - Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
   `mul_scalar`, `div_scalar`) returns `Error::InvalidArg` for a NaN, infinite,
   or out-of-range scalar; the operator forms panic with the same message, as

@@ -5,9 +5,12 @@
 //! specified on [`BackendOps`](crate::backend::BackendOps) — these are the
 //! delegation targets of `CpuBackend`.
 
+use std::borrow::Cow;
+use std::ops::DerefMut;
 use std::sync::Arc;
 
 use super::cpu_storage;
+use super::runs::Runs;
 use crate::backend::View;
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_all};
 use crate::dtype::{DType, Element, bf16_from_f64, f16_from_f64};
@@ -18,13 +21,15 @@ use crate::storage::{CpuStorage, Storage};
 /// Incremental row-major walk over `dims`, carrying one storage index per lane.
 ///
 /// Each lane starts at its view offset and advances with stride additions and
-/// subtractions. The walk is shared by [`copy_view`] and the index kernels.
+/// subtractions. The walk is shared by [`Runs`] and the index kernels.
 /// A rank-0 walk has one position, and stepping past the end wraps to the
 /// start; callers drive exactly `dims.iter().product()` positions.
-pub(super) struct Walk<'a, const L: usize> {
+///
+/// The coordinates live in `C`: a `Vec` unless the caller lends a buffer.
+pub(super) struct Walk<'a, const L: usize, C = Vec<usize>> {
     dims: &'a [usize],
     strides: [&'a [usize]; L],
-    coords: Vec<usize>,
+    coords: C,
     index: [usize; L],
 }
 
@@ -32,12 +37,38 @@ impl<'a, const L: usize> Walk<'a, L> {
     /// Start a walk at the all-zero coordinate, with lane `l` addressing
     /// `strides[l]` from `start[l]`.
     pub(super) fn new(dims: &'a [usize], strides: [&'a [usize]; L], start: [usize; L]) -> Self {
+        Walk::with_coords(dims, strides, start, vec![0usize; dims.len()])
+    }
+}
+
+impl<'a, const L: usize, C: DerefMut<Target = [usize]>> Walk<'a, L, C> {
+    /// [`new`](Walk::new), keeping its coordinates in `coords`: one zero per
+    /// axis.
+    pub(super) fn with_coords(
+        dims: &'a [usize],
+        strides: [&'a [usize]; L],
+        start: [usize; L],
+        coords: C,
+    ) -> Self {
         debug_assert!(strides.iter().all(|s| s.len() >= dims.len()));
+        debug_assert_eq!(coords.len(), dims.len());
         Walk {
             dims,
             strides,
-            coords: vec![0usize; dims.len()],
+            coords,
             index: start,
+        }
+    }
+
+    /// Move a walk still at its start to row-major position `position`.
+    pub(super) fn seek(&mut self, mut position: usize) {
+        for axis in (0..self.dims.len()).rev() {
+            let coord = position % self.dims[axis];
+            position /= self.dims[axis];
+            self.coords[axis] = coord;
+            for l in 0..L {
+                self.index[l] += coord * self.strides[l][axis];
+            }
         }
     }
 
@@ -90,9 +121,15 @@ impl<'a, const L: usize> Walk<'a, L> {
 /// non-canonical stride). Broadcast axes (stride 0 with size > 1) never
 /// qualify: they repeat elements and so cannot be a straight run.
 ///
+/// A view of no elements is the empty run at 0: its own offset may lie past the
+/// end of the storage, where not even an empty slice can start.
+///
 /// Shared with the `super::index` kernels, which use it to seed an
 /// accumulator from a dense base tensor without a coordinate walk.
 pub(super) fn dense_offset(layout: &Layout) -> Option<usize> {
+    if layout.num_elements() == 0 {
+        return Some(0);
+    }
     let mut expected = 1usize;
     for (&dim, &stride) in layout.dims().iter().zip(layout.strides()).rev() {
         if dim == 1 {
@@ -109,22 +146,15 @@ pub(super) fn dense_offset(layout: &Layout) -> Option<usize> {
 /// Copy the logical elements a view addresses out of its full backing buffer
 /// `src` into a fresh row-major `Vec`.
 ///
-/// Three tiers, in cost order, all producing exactly the same elements in
-/// exactly the same order (the difference is only how many at a time):
+/// The tiers, in cost order, all produce the same elements in the same order:
 ///
 /// 1. **Whole-view run** ([`dense_offset`]): one `[T]::to_vec`, i.e. one
 ///    `memcpy`. This is the overwhelmingly common case — every freshly
 ///    allocated tensor and every `narrow` of the outermost axis.
-/// 2. **Row runs**: the longest *trailing* group of axes that is contiguous in
-///    storage is copied with one `extend_from_slice` per run, and only the
-///    remaining outer axes are walked. A transposed matrix of rows, a
-///    broadcast over leading axes, and an inner-axis `narrow` all land here.
-/// 3. **Element by element**: when even the innermost axis is strided the run
-///    length is 1 and this degenerates to the odometer walk, still without the
-///    O(numel) index buffer the first implementation allocated.
-///
-/// The outer walk is a [`Walk`], so no division is executed per output element
-/// in any tier.
+/// 2. **Runs** ([`Runs`]): one `extend` per run, a `memcpy` where the run is
+///    contiguous and a fill where it repeats one element.
+/// 3. **Blocks** ([`copy_transposed`]): the runs jump through storage while
+///    another axis is contiguous in it, as in any transpose.
 fn copy_view<T: Copy>(src: &[T], layout: &Layout) -> Vec<T> {
     let total = layout.num_elements();
     if total == 0 {
@@ -134,30 +164,75 @@ fn copy_view<T: Copy>(src: &[T], layout: &Layout) -> Vec<T> {
         return src[start..start + total].to_vec();
     }
 
-    let dims = layout.dims();
-    let strides = layout.strides();
-    // Longest trailing group of axes that is contiguous in storage: `run`
-    // elements per copy, `dims[..outer]` left for the odometer.
-    let mut run = 1usize;
-    let mut outer = dims.len();
-    for a in (0..dims.len()).rev() {
-        if dims[a] != 1 {
-            if strides[a] != run {
-                break;
-            }
-            run *= dims[a];
-        }
-        outer = a;
+    let runs = Runs::new([layout]);
+    let [step] = runs.steps();
+    if step > 1
+        && let Some(axis) = runs.strides(0).iter().position(|&stride| stride == 1)
+    {
+        let mut out = vec![src[layout.offset()]; total];
+        copy_transposed(src, &runs, axis, &mut out);
+        return out;
     }
-
     let mut out = Vec::with_capacity(total);
-    let mut walk = Walk::new(&dims[..outer], [strides], [layout.offset()]);
-    for _ in 0..total / run {
-        let at = walk.index(0);
-        out.extend_from_slice(&src[at..at + run]);
+    runs.for_each(0, total, |at, [from]| match step {
+        1 => out.extend_from_slice(&src[from..from + at.len()]),
+        0 => out.extend(std::iter::repeat_n(src[from], at.len())),
+        _ => out.extend((0..at.len()).map(|i| src[from + i * step])),
+    });
+    out
+}
+
+/// The row-major elements of a view, copied only if the storage does not already
+/// hold them in that order.
+pub(super) fn dense_elements<'a, T: Copy>(src: &'a [T], layout: &Layout) -> Cow<'a, [T]> {
+    match dense_offset(layout) {
+        Some(start) => Cow::Borrowed(&src[start..start + layout.num_elements()]),
+        None => Cow::Owned(copy_view(src, layout)),
+    }
+}
+
+/// Side of the square blocks [`copy_transposed`] works in: small enough that the
+/// cache lines of a block's sources and destinations all stay resident.
+const TRANSPOSE_BLOCK: usize = 16;
+
+/// Fill `out` with the row-major elements of a view that is contiguous in
+/// storage along `axis` rather than along its last one.
+///
+/// Going through the two axes in square blocks reads every source cache line in
+/// full while it is resident, where row by row each line is loaded once per
+/// element.
+fn copy_transposed<T: Copy>(src: &[T], runs: &Runs<1>, axis: usize, out: &mut [T]) {
+    let (dims, strides) = (runs.dims(), runs.strides(0));
+    let last = dims.len() - 1;
+    let (rows, cols, step) = (dims[axis], dims[last], strides[last]);
+    let mut scratch = vec![0; 3 * last];
+    let (places, rest) = scratch.split_at_mut(last);
+    let (outer, coords) = rest.split_at_mut(last);
+    let mut place = 1;
+    for a in (0..last).rev() {
+        place *= dims[a + 1];
+        places[a] = place;
+    }
+    // `axis` belongs to the blocks, so the walk stays at its origin.
+    outer.copy_from_slice(&dims[..last]);
+    outer[axis] = 1;
+    let mut walk = Walk::with_coords(outer, [strides, places], [runs.start(0), 0], coords);
+    for _ in 0..out.len() / (rows * cols) {
+        let (from, to) = (walk.index(0), walk.index(1));
+        for top in (0..rows).step_by(TRANSPOSE_BLOCK) {
+            for left in (0..cols).step_by(TRANSPOSE_BLOCK) {
+                let width = TRANSPOSE_BLOCK.min(cols - left);
+                for row in top..rows.min(top + TRANSPOSE_BLOCK) {
+                    let from = from + row + left * step;
+                    let to = to + row * places[axis] + left;
+                    for (i, slot) in out[to..to + width].iter_mut().enumerate() {
+                        *slot = src[from + i * step];
+                    }
+                }
+            }
+        }
         walk.step();
     }
-    out
 }
 
 /// Whether `layout` addresses **the whole of** a buffer of `len` elements, in
@@ -180,9 +255,9 @@ trait Materialize {
 /// *host-interchange* path.
 ///
 /// When the view is the whole buffer in order the buffer is **shared** (an
-/// `Arc` bump, no copy at all). That is sound because storage buffers are
-/// immutable once constructed — nothing in the crate takes a mutable borrow of
-/// a `CpuStorage` payload, and every host reader clones for itself
+/// `Arc` bump, no copy at all). That is sound because a shared storage buffer is
+/// immutable — whatever writes to a `CpuStorage` payload goes through
+/// `Arc::make_mut`, and every host reader clones for itself
 /// (`HostConv::try_from_cpu_storage`) — so sharing is indistinguishable from
 /// copying apart from the cost. `transfer_out`'s contract is "download as a
 /// contiguous `CpuStorage`", which this satisfies; it promises no fresh
@@ -815,6 +890,10 @@ mod tests {
         assert_eq!(dense_offset(&base), Some(0));
         // Narrowing the outermost axis keeps a single run, at an offset.
         assert_eq!(dense_offset(&base.narrow(0, 2, 2).unwrap()), Some(10));
+        // An empty view reads nothing, wherever it starts.
+        let past_the_end = base.narrow(0, 4, 0).unwrap().narrow(1, 1, 1).unwrap();
+        assert!(past_the_end.offset() > base.num_elements());
+        assert_eq!(dense_offset(&past_the_end), Some(0));
         // Narrowing an inner axis leaves gaps.
         assert_eq!(dense_offset(&base.narrow(1, 1, 2).unwrap()), None);
         // Transposing reorders; broadcasting repeats.
