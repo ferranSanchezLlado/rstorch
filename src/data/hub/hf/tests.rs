@@ -164,12 +164,20 @@ impl Scratch {
 
     /// The temporary files, of any download.
     fn staged(&self) -> Vec<PathBuf> {
-        fs::read_dir(self.0.join("huggingface/.staging"))
-            .into_iter()
-            .flatten()
-            .map(|entry| entry.unwrap().path())
-            .collect()
+        list(&self.0.join("huggingface/.staging"))
     }
+}
+
+/// What is in `dir`, if it exists, but for the `._` files in which macOS keeps
+/// attributes on a file system that has none.
+fn list(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with("._"))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 impl Drop for Scratch {
@@ -318,15 +326,139 @@ fn a_killed_download_is_resumed_from_its_temporary_file() {
     // until it has been idle for long enough.
     repo.get("m.bin").unwrap_err();
     assert_eq!(fs::read(&left).unwrap(), &weights()[..5000]);
-    let long_ago = SystemTime::now() - 2 * ABANDONED_AFTER;
-    let file = fs::File::options().write(true).open(&left).unwrap();
-    file.set_modified(long_ago).unwrap();
-    drop(file);
+    set_age(&left, 2 * ABANDONED_AFTER);
 
     assert_eq!(fs::read(repo.get("m.bin").unwrap()).unwrap(), weights());
     let offsets: Vec<usize> = storage.requests().iter().map(Request::offset).collect();
     assert_eq!(offsets, [5000, 5010]);
     assert!(scratch.staged().is_empty());
+}
+
+fn set_age(path: &Path, age: Duration) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
+}
+
+/// Restarting several processes a day after they were stopped: whichever takes
+/// the old file over must not look abandoned to the others.
+#[test]
+fn simultaneous_downloads_resume_an_old_leftover() {
+    let scratch = Scratch::new("aged");
+    let digest = sha256_hex(weights());
+    let (hub, _storage) = lfs_server(weights(), &digest, &[]);
+    let repo = scratch.repo(&hub);
+    for round in 0..40 {
+        let left = leave_behind(
+            &repo,
+            "m.bin",
+            &digest,
+            round % 2 == 0,
+            &weights()[..150_000],
+        );
+        set_age(&left, 2 * ABANDONED_AFTER);
+        let downloads: Vec<_> = (0..2 + round % 3)
+            .map(|_| get_in_background(&repo))
+            .collect();
+        for download in downloads {
+            let path = download.join().unwrap().unwrap();
+            assert_eq!(fs::read(path).unwrap(), weights());
+        }
+        assert!(scratch.staged().is_empty());
+        fs::remove_file(repo.path("m.bin").unwrap()).unwrap();
+    }
+}
+
+/// The same with the second download starting while the first, which took the
+/// old file over, still waits for the network.
+#[test]
+fn a_resumed_old_leftover_is_not_abandoned() {
+    for killed in [false, true] {
+        let scratch = Scratch::new(&format!("aged-{killed}"));
+        let gated = Gated::start(0, vec![weights().to_vec(), weights().to_vec()]);
+        let repo = scratch.repo(&gated.server);
+        let digest = sha256_hex(weights());
+        let left = leave_behind(&repo, "m.bin", &digest, killed, &weights()[..5000]);
+        set_age(&left, 2 * ABANDONED_AFTER);
+        let first = get_in_background(&repo);
+        gated.until("GET", 1);
+        let second = get_in_background(&repo);
+        gated.until("GET", 2);
+        gated.transfers[0].open();
+        let path = first.join().unwrap().unwrap();
+        gated.transfers[1].open();
+        assert_eq!(second.join().unwrap().unwrap(), path);
+        assert_eq!(fs::read(&path).unwrap(), weights());
+    }
+}
+
+/// What a branch pointed to before it moved is never asked for again.
+#[test]
+fn leftovers_of_other_contents_expire() {
+    let scratch = Scratch::new("expire");
+    let server = Server::start(|request| reply_to(request, &[], b"{}"));
+    let repo = scratch.repo(&server);
+    let old = "0".repeat(64);
+    let expired = leave_behind(&repo, "m.bin", &old, false, b"old");
+    set_age(&expired, 2 * EXPIRED_AFTER);
+    let recent = leave_behind(&repo, "n.bin", &old, true, b"recent");
+    set_age(&recent, 2 * ABANDONED_AFTER);
+    repo.get("config.json").unwrap();
+    assert_eq!(scratch.staged(), [recent]);
+}
+
+#[test]
+fn a_download_whose_temporary_file_vanishes_says_so() {
+    let scratch = Scratch::new("vanish");
+    let gated = Gated::start(1000, vec![weights().to_vec()]);
+    let repo = scratch.repo(&gated.server);
+    let download = get_in_background(&repo);
+    gated.until("GET", 1);
+    for file in scratch.staged() {
+        fs::remove_file(file).unwrap();
+    }
+    gated.transfers[0].open();
+    let error = download.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("removed during the download"), "{error}");
+}
+
+/// The first of two downloads that finish together keeps its place.
+#[test]
+fn placing_a_file_never_replaces_one() {
+    let scratch = Scratch::new("place");
+    fs::create_dir_all(&scratch.0).unwrap();
+    let [from, to] = ["from", "to"].map(|name| scratch.0.join(name));
+    fs::write(&from, "new").unwrap();
+    place(&from, &to, &|| Ok(())).unwrap();
+    assert_eq!(fs::read(&to).unwrap(), b"new");
+    fs::write(scratch.0.join("late"), "late").unwrap();
+    place(&scratch.0.join("late"), &to, &|| Ok(())).unwrap();
+    assert_eq!(fs::read(&to).unwrap(), b"new");
+}
+
+/// Runs where a second file system is at hand: `/dev/shm` on Linux, elsewhere
+/// the directory in `RSTORCH_OTHER_FILE_SYSTEM`.
+#[cfg(unix)]
+#[test]
+fn a_repository_directory_can_be_on_another_file_system() {
+    use std::os::unix::fs::MetadataExt as _;
+    let elsewhere = std::env::var_os("RSTORCH_OTHER_FILE_SYSTEM")
+        .map_or_else(|| PathBuf::from("/dev/shm"), PathBuf::from);
+    let scratch = Scratch::new("cross-device");
+    fs::create_dir_all(scratch.0.join("huggingface")).unwrap();
+    let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev()).ok();
+    if !elsewhere.is_dir() || device(&elsewhere) == device(&scratch.0) {
+        return;
+    }
+    let target = Scratch(elsewhere.join(format!("rstorch-hf-{}", std::process::id())));
+    fs::create_dir_all(&target.0).unwrap();
+    let link = scratch.0.join("huggingface/models--owner--name");
+    std::os::unix::fs::symlink(&target.0, link).unwrap();
+
+    let (hub, _storage) = lfs_server(weights(), &sha256_hex(weights()), &[]);
+    let path = scratch.repo(&hub).get("m.bin").unwrap();
+    assert_eq!(fs::read(path).unwrap(), weights());
+    assert!(scratch.staged().is_empty());
+    assert_eq!(list(&target.0.join("main")), [target.0.join("main/m.bin")]);
 }
 
 /// Damage in what an earlier download left must not fail every later one.
@@ -358,7 +490,7 @@ impl Gate {
 }
 
 /// A server of one LFS file whose `n`th transfer sends `bodies[n]`, stops after
-/// 1000 bytes until gate `n` opens, and then sends the rest, or for a body
+/// `upfront` bytes until gate `n` opens, and then sends the rest, or for a body
 /// shorter than announced nothing more. The third `HEAD` waits for `late`.
 struct Gated {
     server: Server,
@@ -367,7 +499,7 @@ struct Gated {
 }
 
 impl Gated {
-    fn start(bodies: Vec<Vec<u8>>) -> Gated {
+    fn start(upfront: usize, bodies: Vec<Vec<u8>>) -> Gated {
         let transfers: Arc<Vec<Gate>> = Arc::new(bodies.iter().map(|_| Gate::default()).collect());
         let late = Arc::new(Gate::default());
         let (gates, late_head) = (Arc::clone(&transfers), Arc::clone(&late));
@@ -405,7 +537,7 @@ impl Gated {
                 "200 OK"
             };
             let rest = &bodies[number][request.offset().min(bodies[number].len())..];
-            let (first, last) = rest.split_at(rest.len().min(1000));
+            let (first, last) = rest.split_at(rest.len().min(upfront));
             let announced = total - request.offset();
             let _ = stream.write_all(&reply(status, &headers, announced, first));
             gates[number].wait();
@@ -440,11 +572,14 @@ fn get_in_background(repo: &HfRepo) -> std::thread::JoinHandle<Result<PathBuf>> 
 #[test]
 fn a_finishing_download_never_installs_the_file_of_another() {
     let scratch = Scratch::new("race-rename");
-    let gated = Gated::start(vec![
-        weights().to_vec(),
-        weights().to_vec(),
-        weights()[..1000].to_vec(),
-    ]);
+    let gated = Gated::start(
+        1000,
+        vec![
+            weights().to_vec(),
+            weights().to_vec(),
+            weights()[..1000].to_vec(),
+        ],
+    );
     let repo = scratch.repo(&gated.server);
     let first = get_in_background(&repo);
     gated.until("GET", 1);
@@ -487,11 +622,8 @@ fn cached_files_are_never_mistaken_for_temporary_ones() {
         ".config.json.tmp-0123456789abcdef".to_string(),
         ".staging/0123.partial".to_string(),
     ];
-    let long_ago = SystemTime::now() - 2 * ABANDONED_AFTER;
     for name in &lookalikes {
-        let path = repo.get(name).unwrap();
-        let file = fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(long_ago).unwrap();
+        set_age(&repo.get(name).unwrap(), 2 * EXPIRED_AFTER);
     }
     repo.get("m.bin").unwrap();
     repo.get("config.json").unwrap();
@@ -595,12 +727,47 @@ fn names_that_differ_only_in_case_are_never_confused() {
     }
 }
 
+/// As above, but with nothing in place yet when either of them looks.
+#[test]
+fn names_that_differ_only_in_case_are_never_confused_when_downloaded_together() {
+    let scratch = Scratch::new("case-together");
+    let server = Server::start(|request| reply_to(request, &[], request.path.as_bytes()));
+    for round in 0..100 {
+        let repo = scratch.repo(&server).revision(format!("r{round}"));
+        let names = ["VEC1", "vec1"];
+        let own = |name| format!("/owner/name/resolve/r{round}/{name}");
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            names
+                .map(|name| {
+                    let (repo, start) = (&repo, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        repo.get(name).map(read)
+                    })
+                })
+                .map(|download| download.join().unwrap())
+        });
+        assert!(results.iter().any(Result::is_ok), "{results:?}");
+        for (name, result) in names.into_iter().zip(results) {
+            // Whoever got a file got the right one, and still does.
+            if let Ok(contents) = result {
+                assert_eq!(contents, own(name));
+                assert_eq!(read(repo.get(name).unwrap()), own(name));
+            } else {
+                repo.get(name).unwrap_err();
+            }
+        }
+    }
+}
+
 /// Two transfers of one digest, one of which carries other bytes.
 #[test]
 fn a_download_that_goes_wrong_does_not_damage_an_installed_file() {
     let scratch = Scratch::new("race-corrupt");
     let wrong = vec![0xEE; weights().len()];
-    let gated = Gated::start(vec![weights().to_vec(), wrong.clone(), wrong]);
+    let gated = Gated::start(1000, vec![weights().to_vec(), wrong.clone(), wrong]);
     let repo = scratch.repo(&gated.server);
     let good = get_in_background(&repo);
     gated.until("GET", 1);
@@ -707,11 +874,18 @@ fn a_file_outside_lfs_is_checked_by_its_git_object_id_and_always_requested() {
     let server = Server::start(move |request| match request.path.as_str() {
         path if path.ends_with("good") => reply_to(request, &[etag], b"{}"),
         path if path.ends_with("bad") => reply_to(request, &[etag], b"[]"),
+        // The SHA-1 of `{}` without git's header.
+        path if path.ends_with("plain") => reply_to(
+            request,
+            &[("ETag", "\"bf21a9e8fbc5a3846fb05b4fa0859e0917b2202f\"")],
+            b"{}",
+        ),
         _ if request.method == "HEAD" => reply("200 OK", &[], 0, b""),
         _ => reply_to(request, &[], b"{}"),
     });
     let repo = scratch.repo(&server);
     assert_eq!(fs::read(repo.get("good").unwrap()).unwrap(), b"{}");
+    assert_eq!(fs::read(repo.get("plain").unwrap()).unwrap(), b"{}");
     let error = repo.get("bad").unwrap_err().to_string();
     assert!(error.contains("git object id"), "{error}");
     let error = repo.get("empty").unwrap_err().to_string();

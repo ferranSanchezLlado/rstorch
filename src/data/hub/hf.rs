@@ -32,7 +32,7 @@
 //! # Interrupted and concurrent downloads
 //!
 //! Every download writes to a temporary file of its own in
-//! `<root>/huggingface/.staging`, checks it, and renames it into place, so a
+//! `<root>/huggingface/.staging`, checks it, and only then puts it in place, so a
 //! file at the final path is always complete however many processes fetch it at
 //! once. No cached file is ever in that directory, whatever its name.
 //!
@@ -56,10 +56,14 @@ const MAX_REDIRECTS: usize = 5;
 /// can take as long as it needs but a dead connection cannot hang forever.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a temporary file must have gone unwritten before another download
-/// deletes it as abandoned. A live one is normally written at least every
-/// [`TIMEOUT`], and losing it to a wrong guess costs that download a retry,
-/// nothing worse.
-const ABANDONED_AFTER: Duration = Duration::from_secs(120);
+/// of the same contents, which has taken over what it could use, deletes it.
+/// Long, because a live file can go unwritten for a while: when resuming, all
+/// that is already there is hashed first, and a network drive's clock may be
+/// off. A wrong guess costs the other download a retry, nothing worse.
+const ABANDONED_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+/// The same for the temporary files of any other download, which may still be
+/// worth resuming some days later.
+const EXPIRED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// A Hugging Face Hub repository at one revision, whose files download into
 /// the local cache on first use.
@@ -222,7 +226,7 @@ impl HfRepo {
     /// name, so a file at that path is always complete. Its size must match
     /// what the server announced, and its content must match the hash the Hub
     /// publishes: a SHA-256 for LFS files (weights, in practice) and the git
-    /// object id for the rest. Only a mirror that passes on neither leaves the
+    /// object id for the rest (or, from a mirror, a plain SHA-1). Only a mirror that passes on neither leaves the
     /// size as the sole check.
     ///
     /// A cached file is returned as it is, without network access. It is not
@@ -235,11 +239,17 @@ impl HfRepo {
     /// # Errors
     ///
     /// [`Error::Data`] for a malformed name (see [`path`](Self::path)), an
-    /// HTTP or connection failure, or a body with the wrong size or hash. Also
-    /// if the cache's file system ignores case, as is usual on macOS and
-    /// Windows, and already holds a file or revision whose name differs only
-    /// in that: the two would share one path. [`Error::Io`] if the cache cannot be written. After an interrupted
-    /// download, calling `get` again resumes it.
+    /// HTTP or connection failure, or a body with the wrong size or hash. After
+    /// an interrupted download, calling `get` again resumes it.
+    ///
+    /// Also [`Error::Data`] if the cache's file system ignores case, as is
+    /// usual on macOS and Windows, and already holds a file or revision whose
+    /// name differs only in that: the two would share one path. Names that a
+    /// file system equates for another reason, such as a composed and a
+    /// decomposed `é`, `ς` and `σ`, or `ß` and `ss`, are *not* detected, and one
+    /// is served as the other.
+    ///
+    /// [`Error::Io`] if the cache cannot be written.
     pub fn get(&self, file: &str) -> Result<PathBuf> {
         self.get_with_progress(file, |_, _| {})
     }
@@ -271,17 +281,13 @@ impl HfRepo {
         let staging = Staging::new(self.cache.root(), &path, remote.digest.as_ref());
         fs::create_dir_all(&staging.dir)?;
         staging.resume(remote.size);
-        if let Err(error) = self.stage(&remote, &staging.own, &mut progress) {
+        let result = self
+            .stage(&remote, &staging.own, &mut progress)
+            .and_then(|()| staging.install(&path, &|| self.check_case(file)));
+        if result.is_err() {
             staging.abandon();
-            return Err(error);
         }
-        // Again, for what other downloads have installed in the meantime.
-        if let Err(error) = self.check_case(file) {
-            staging.abandon();
-            return Err(error);
-        }
-        staging.install(&path)?;
-        Ok(path)
+        result.map(|()| path)
     }
 
     /// Rejects a `file` whose path is taken by one that differs only in case,
@@ -412,7 +418,7 @@ impl HfRepo {
         let size = *size;
         let mut digest = remote.digest.clone();
         let mut buffer = vec![0u8; 64 * 1024];
-        let mut hasher = Digest::hasher(digest.as_ref(), size);
+        let mut check = Check::new(digest.as_ref(), size);
         let mut done = 0u64;
         out.seek(SeekFrom::Start(0))?;
         loop {
@@ -420,7 +426,7 @@ impl HfRepo {
             if n == 0 {
                 break;
             }
-            hasher.update(&buffer[..n]);
+            check.update(&buffer[..n]);
             done += n as u64;
         }
 
@@ -446,7 +452,7 @@ impl HfRepo {
                 // server does not support ranges.
                 out.set_len(0)?;
                 out.seek(SeekFrom::Start(0))?;
-                hasher = Digest::hasher(digest.as_ref(), size);
+                check = Check::new(digest.as_ref(), size);
                 done = 0;
             }
             let mut body = response.into_reader();
@@ -466,7 +472,7 @@ impl HfRepo {
                     return Ok(Some(format!("is longer than the announced {size} bytes")));
                 }
                 out.write_all(&buffer[..n])?;
-                hasher.update(&buffer[..n]);
+                check.update(&buffer[..n]);
                 done += n as u64;
                 progress(done, size);
             }
@@ -477,19 +483,7 @@ impl HfRepo {
                 "download of `{label}` ended at {done} of {size} bytes"
             )));
         }
-        let found = hasher.finish_hex();
-        Ok(digest.as_ref().and_then(|digest| {
-            let (kind, expected) = match digest {
-                Digest::Sha256(hex) => ("SHA-256", hex),
-                Digest::GitBlob(hex) => ("git object id", hex),
-            };
-            (*expected != found).then(|| {
-                format!(
-                    "has {kind} {found}, expected {expected}; if the revision is a branch, it may \
-                     have moved during the download"
-                )
-            })
-        }))
+        Ok(check.problem())
     }
 
     /// Sends one request, following redirects by hand, and returns the final
@@ -633,9 +627,10 @@ struct Answer {
 enum Digest {
     /// Of an LFS file.
     Sha256(String),
-    /// Of a file in the git repository itself: the SHA-1 of a short header and
-    /// the contents.
-    GitBlob(String),
+    /// Of a file in the git repository itself: its object id, the SHA-1 of a
+    /// short header and the contents. A mirror that is not a git server may mean
+    /// the contents alone, and nothing in the digest tells which.
+    Sha1(String),
 }
 
 impl Digest {
@@ -651,21 +646,57 @@ impl Digest {
         }
         match hex.len() {
             64 => Some(Digest::Sha256(hex)),
-            40 => Some(Digest::GitBlob(hex)),
+            40 => Some(Digest::Sha1(hex)),
             _ => None,
         }
     }
+}
 
-    /// A hasher to feed the `size` bytes that should match `digest`.
-    fn hasher(digest: Option<&Digest>, size: u64) -> Sha {
-        match digest {
-            Some(Digest::GitBlob(_)) => {
-                let mut hasher = Sha::sha1();
-                hasher.update(format!("blob {size}\0").as_bytes());
-                hasher
+/// Compares contents, fed in chunks, with a [`Digest`].
+struct Check {
+    expected: Option<Digest>,
+    /// One for each thing the digest can be of; one of them has to match.
+    hashers: Vec<Sha>,
+}
+
+impl Check {
+    /// For contents that are `size` bytes in all.
+    fn new(expected: Option<&Digest>, size: u64) -> Check {
+        let hashers = match expected {
+            Some(Digest::Sha256(_)) => vec![Sha::sha256()],
+            Some(Digest::Sha1(_)) => {
+                let mut git = Sha::sha1();
+                git.update(format!("blob {size}\0").as_bytes());
+                vec![git, Sha::sha1()]
             }
-            _ => Sha::sha256(),
+            None => Vec::new(),
+        };
+        Check {
+            expected: expected.cloned(),
+            hashers,
         }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for hasher in &mut self.hashers {
+            hasher.update(bytes);
+        }
+    }
+
+    /// What is wrong with the contents, if anything.
+    fn problem(self) -> Option<String> {
+        let (kind, expected) = match self.expected? {
+            Digest::Sha256(hex) => ("SHA-256", hex),
+            Digest::Sha1(hex) => ("git object id", hex),
+        };
+        let found: Vec<String> = self.hashers.into_iter().map(Sha::finish_hex).collect();
+        (!found.contains(&expected)).then(|| {
+            format!(
+                "has {kind} {}, expected {expected}; if the revision is a branch, it may have \
+                 moved during the download",
+                found[0]
+            )
+        })
     }
 }
 
@@ -676,9 +707,12 @@ impl Digest {
 /// by renaming a [`parked`](Self::parked) file, which its writer has closed and
 /// only one claimant can win, or by *copying* a file whose writer may still be
 /// alive.
+///
+/// A file that is in use always has a recent modification time, from before
+/// another download can see it as its own, or it would be taken for abandoned.
 struct Staging {
     /// Apart from the cached files, which can have any name, but in the same
-    /// cache, so that moving a file there is a rename.
+    /// cache, so that a finished file can be linked or renamed into place.
     dir: PathBuf,
     /// What the names of all temporary files for this destination and these
     /// contents start with.
@@ -700,31 +734,26 @@ impl Staging {
         };
         let key = sha256_hex(format!("{destination}\n{}", sha256.unwrap_or("")).as_bytes());
         let prefix = format!("{key}.tmp-");
-        // Random and not the process id, which containers that share a cache
-        // volume have in common.
-        let unique = RandomState::new().hash_one(SystemTime::now());
         Staging {
-            own: dir.join(format!("{prefix}{unique:016x}")),
+            own: dir.join(format!("{prefix}{}", unique())),
             parked: sha256.map(|_| dir.join(format!("{key}.partial"))),
             prefix,
             dir,
         }
     }
 
-    /// Other downloads' files, dead or alive.
-    fn others(&self) -> Vec<(PathBuf, fs::Metadata)> {
+    /// Everybody else's files, dead or alive, and whether they are for the same
+    /// destination and contents.
+    fn others(&self) -> Vec<(PathBuf, fs::Metadata, bool)> {
         fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(&self.prefix))
-            })
             .filter(|entry| entry.path() != self.own)
-            .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?)))
+            .filter_map(|entry| {
+                let related = entry.file_name().to_str()?.starts_with(&self.prefix);
+                Some((entry.path(), entry.metadata().ok()?, related))
+            })
             .collect()
     }
 
@@ -733,35 +762,73 @@ impl Staging {
     /// fails here only means downloading more.
     fn resume(&self, size: u64) {
         let others = self.others();
-        if let Some(parked) = &self.parked
-            && fs::rename(parked, &self.own).is_err()
-            && let Some((furthest, _)) = others
-                .iter()
-                .filter(|(_, metadata)| (1..=size).contains(&metadata.len()))
-                .max_by_key(|(_, metadata)| metadata.len())
-        {
-            let _ = fs::copy(furthest, &self.own);
+        if let Some(parked) = &self.parked {
+            // A rename keeps the modification time, so refresh it beforehand.
+            if let Ok(file) = fs::File::options().write(true).open(parked) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+            if fs::rename(parked, &self.own).is_err()
+                && let Some((furthest, ..)) = others
+                    .iter()
+                    .filter(|(_, metadata, related)| {
+                        *related && (1..=size).contains(&metadata.len())
+                    })
+                    .max_by_key(|(_, metadata, _)| metadata.len())
+            {
+                let _ = copy_new(furthest, &self.own);
+            }
         }
-        for (path, metadata) in others {
+        for (path, metadata, related) in others {
             let idle = metadata.modified().ok().and_then(|at| at.elapsed().ok());
-            if idle.is_some_and(|idle| idle > ABANDONED_AFTER) {
+            let limit = if related {
+                ABANDONED_AFTER
+            } else {
+                EXPIRED_AFTER
+            };
+            if idle.is_some_and(|idle| idle > limit) {
                 let _ = fs::remove_file(path);
             }
         }
     }
 
-    /// Moves the verified [`own`](Self::own) file to `path` and removes the
-    /// others, which are now pointless. A download that is still writing to one
-    /// of them ends up here too, finds it gone, and settles for `path`.
-    fn install(&self, path: &Path) -> Result<()> {
-        if let Err(error) = fs::rename(&self.own, path) {
-            let _ = fs::remove_file(&self.own);
-            if !path.is_file() {
-                return Err(error.into());
+    /// Puts the verified [`own`](Self::own) file at `path`, unless another
+    /// download was faster, and removes what is left for the same contents. A
+    /// download that is still writing to one of those files ends up here too,
+    /// finds it gone, and settles for `path`.
+    ///
+    /// `check` tells whether `path` goes by its own name. On an error the
+    /// verified file is still there.
+    fn install(&self, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        // Finds a directory of another spelling, which is there by now.
+        check()?;
+        match place(&self.own, path, check) {
+            Err(Error::Io(error)) if error.kind() == ErrorKind::CrossesDevices => {
+                // The destination is a mount or a link to one, so the last step
+                // has to start from beside it.
+                let near = path.with_file_name(format!(".{}.tmp", unique()));
+                let result = copy_new(&self.own, &near)
+                    .and_then(|file| file.sync_all())
+                    .map_err(Error::from)
+                    .and_then(|()| place(&near, path, check));
+                let _ = fs::remove_file(near);
+                result?;
             }
+            Err(Error::Io(_)) if !self.own.exists() => {
+                if !path.is_file() {
+                    return Err(Error::data(format!(
+                        "the temporary file for {} was removed during the download; try again",
+                        path.display()
+                    )));
+                }
+                check()?;
+            }
+            result => result?,
         }
-        for (other, _) in self.others() {
-            let _ = fs::remove_file(other);
+        let _ = fs::remove_file(&self.own);
+        for (other, _, related) in self.others() {
+            if related {
+                let _ = fs::remove_file(other);
+            }
         }
         if let Some(parked) = &self.parked {
             let _ = fs::remove_file(parked);
@@ -782,6 +849,43 @@ impl Staging {
             }
         }
     }
+}
+
+/// Makes `from` available at `path`, on the same file system, if nothing is
+/// there yet. `from` itself may or may not remain.
+fn place(from: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    // Unlike a rename a link never replaces a file. That matters if two
+    // downloads finish together whose names the file system does not tell apart:
+    // the second would replace the contents under the first one's name.
+    match fs::hard_link(from, path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && path.is_file() => {
+            return check();
+        }
+        // Not every file system has links. Without them two such names can
+        // still clash for a moment, until the second download withdraws the
+        // file for both.
+        Err(_) => {}
+    }
+    fs::rename(from, path)?;
+    check().inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
+}
+
+/// Copies `from` to the new file `to`, which gets a modification time of now;
+/// `fs::copy` can preserve the old one.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<fs::File> {
+    let mut source = fs::File::open(from)?;
+    let mut copy = fs::File::options().write(true).create_new(true).open(to)?;
+    std::io::copy(&mut source, &mut copy)?;
+    Ok(copy)
+}
+
+/// A part for a file name that no other process comes up with. Random and not
+/// the process id, which containers that share a cache volume have in common.
+fn unique() -> String {
+    format!("{:016x}", RandomState::new().hash_one(SystemTime::now()))
 }
 
 fn status_error(label: &str, revision: &str, status: u16, response: &ureq::Response) -> Error {
