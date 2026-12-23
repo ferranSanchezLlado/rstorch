@@ -14,12 +14,14 @@
 //! once. A step in between that is rounded, or that leaves the narrow range,
 //! must not cost a result that is representable. A single kernel does that by
 //! itself. What takes more than one goes through [`widened`], forward and
-//! backward alike, and a backward rule reads its operands with
-//! [`Saved::wide`](crate::autograd::Saved::wide) and its output with
+//! backward alike, or through [`widened_rows`] where it can be cut into pieces,
+//! so that the wide values in between take next to no memory. A backward rule
+//! gets the output it is stated in from
 //! [`Saved::wide_output`](crate::autograd::Saved::wide_output). All of it is
 //! recorded like any other op, and none of it does anything for `F32` or `F64`.
 
-use crate::dtype::DType;
+use crate::device::Device;
+use crate::dtype::{DType, Element};
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
 
@@ -42,6 +44,92 @@ pub(crate) fn widened(x: &Tensor, f: impl FnOnce(&Tensor) -> Result<Tensor>) -> 
         return f(x);
     }
     f(&x.to_dtype(wide)?)?.to_dtype(dtype)
+}
+
+/// [`widened`] for an `f` of several operands of one shape that treats every row
+/// of `width` elements along the last axis by itself; an elementwise one has a
+/// width of 1. It gets the operands as they are or as a matrix of some of their
+/// rows: see [`in_runs`].
+pub(crate) fn widened_rows<const N: usize>(
+    width: usize,
+    operands: [&Tensor; N],
+    f: impl Fn([Tensor; N]) -> Result<Tensor>,
+) -> Result<Tensor> {
+    fn each<const N: usize>(
+        mut tensors: [Tensor; N],
+        f: impl Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<[Tensor; N]> {
+        for tensor in &mut tensors {
+            *tensor = f(tensor)?;
+        }
+        Ok(tensors)
+    }
+    let like = operands[0];
+    let owned = operands.map(Tensor::clone);
+    let (dtype, wide) = (like.dtype(), like.dtype().accumulation_dtype());
+    if wide == dtype {
+        return f(owned);
+    }
+    let narrowed = |operands| f(each(operands, |x| x.to_dtype(wide))?)?.to_dtype(dtype);
+    let rows = like.num_elements() / width.max(1);
+    // A pass that creates a graph has to record `f` in one piece.
+    let traced = operands.iter().any(|operand| operand.node().is_some());
+    if traced || rows_at_once(like, rows, width) >= rows {
+        return narrowed(owned);
+    }
+    let matrices = each(owned, |x| x.reshape([rows, width]))?;
+    let run = |start, len| narrowed(each(matrices.clone(), |x| x.narrow(0, start, len))?);
+    in_runs(&matrices[0], width, run)?.reshape(like.dims())
+}
+
+/// How many of the `rows` of `x` to compute at once: on the CPU enough to keep a
+/// kernel busy, and so few that a dozen wide copies of them are small beside a
+/// narrow copy of all. An accelerator would pay for every piece.
+fn rows_at_once(x: &Tensor, rows: usize, width: usize) -> usize {
+    if x.device() != Device::Cpu {
+        return rows;
+    }
+    let busy = 2048usize.div_ceil(width.max(1));
+    rows.div_ceil(64).max(busy).min(rows)
+}
+
+/// The rows that `f` computes for those of `x`, which are `width` elements each,
+/// given the first row and how many to compute. It is called for a few rows at a
+/// time, which keeps its intermediate values small, or once for all of them on an
+/// accelerator and for a traced `x`.
+pub(crate) fn in_runs(
+    x: &Tensor,
+    width: usize,
+    f: impl Fn(usize, usize) -> Result<Tensor>,
+) -> Result<Tensor> {
+    fn joined<E: Element>(
+        rows: usize,
+        first: &Tensor,
+        rest: impl Iterator<Item = Result<Tensor>>,
+    ) -> Result<Tensor> {
+        let mut dims = first.dims().to_vec();
+        dims[0] = rows;
+        let mut values: Vec<E> = Vec::with_capacity(dims.iter().product());
+        values.extend(first.to_vec::<E>()?);
+        for run in rest {
+            values.extend(run?.to_vec::<E>()?);
+        }
+        Tensor::from_vec(values, dims, &Device::Cpu)
+    }
+    let rows = x.dims()[0];
+    let step = rows_at_once(x, rows, width);
+    if step >= rows || x.node().is_some() {
+        return f(0, rows);
+    }
+    let first = f(0, step)?;
+    let starts = (step..rows).step_by(step);
+    let rest = starts.map(|start| f(start, step.min(rows - start)));
+    match first.dtype() {
+        DType::F16 => joined::<half::f16>(rows, &first, rest),
+        DType::BF16 => joined::<half::bf16>(rows, &first, rest),
+        DType::F32 => joined::<f32>(rows, &first, rest),
+        dtype => unreachable!("{dtype} is neither reduced nor what a reduced dtype widens to"),
+    }
 }
 
 /// The gradient that `f`, a single kernel call, makes of the cotangent `g` and the

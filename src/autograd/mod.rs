@@ -221,15 +221,15 @@ impl Saved {
 
     /// The output in the accumulation dtype, without the rounding to a narrow
     /// one: `tanh(5)` is 1 in `F16`, and the derivative `1 - tanh²` is not 0.
-    /// `f` recomputes it from the input where that is what was captured.
+    /// Where the input is what was captured, `recompute` has to give it.
     pub(crate) fn wide_output(
         &self,
         ctx: &BackwardCtx<'_>,
-        f: impl FnOnce(&Tensor) -> Result<Tensor>,
+        recompute: impl FnOnce() -> Result<Tensor>,
     ) -> Result<Tensor> {
         match self.input {
             None => Ok(self.get(ctx)),
-            Some(_) => f(&self.wide(ctx)?),
+            Some(_) => recompute(),
         }
     }
 
@@ -976,7 +976,8 @@ fn walk(
     let seed = seed.inheriting_checks(&t)?;
 
     let mut cotangents: HashMap<usize, Accumulated> = HashMap::new();
-    accumulate(op, &mut cotangents, node_id(&root), Accumulated::new(seed)?)?;
+    let seed = Accumulated::from_tensor(seed);
+    accumulate(op, &mut cotangents, node_id(&root), seed)?;
     drop(t);
     let order = topological_order(Arc::clone(&root), target);
     let wanted = wanted_nodes(&order, target);
@@ -1064,7 +1065,7 @@ fn walk(
             // Nor may it lose the checks on the cotangent it answers, which a
             // rule returning a constant would.
             let contribution = contribution.inheriting_checks(&cotangent)?;
-            let contribution = Accumulated::new(contribution)?;
+            let contribution = Accumulated::from_tensor(contribution);
             let summed = accumulate(op, &mut cotangents, node_id(parent), contribution)?;
             if let Some(sum) = summed
                 && detect_anomaly
@@ -1151,7 +1152,8 @@ fn topological_order(root: Arc<Node>, end: Option<&Arc<Node>>) -> Vec<Arc<Node>>
     post_order
 }
 
-/// One node's fan-in cotangent. Reduced values are held in F32 until every
+/// One node's fan-in cotangent. The first contribution is kept as it came; a
+/// second one makes a sum, which for a reduced dtype is held in F32 until every
 /// incoming edge has contributed. Interior-node values narrow once before the
 /// backward closure runs; leaf values remain wide inside [`Grads`] until they
 /// are observed or consumed. Keeping the original dtype beside the tensor
@@ -1167,12 +1169,6 @@ impl Accumulated {
             dtype: value.dtype(),
             value,
         }
-    }
-
-    fn new(value: Tensor) -> Result<Accumulated> {
-        let mut accumulated = Accumulated::from_tensor(value);
-        accumulated.ensure_wide()?;
-        Ok(accumulated)
     }
 
     fn ensure_wide(&mut self) -> Result<()> {

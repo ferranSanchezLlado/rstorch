@@ -182,7 +182,23 @@ fn record_matmul(out: Tensor, lhs: &Tensor, rhs: &Tensor, divisor: Option<f64>) 
                 })?,
                 None => None,
             };
+            let reduced = g.dtype().accumulation_dtype() != g.dtype();
+            let on_cpu = g.device() == crate::Device::Cpu;
             let db = match &a {
+                // One matrix for the whole batch, the weight of a layer: the
+                // batch is more rows of a single product, which sums over them
+                // wide. A product for each member would be the largest tensor of
+                // the backward pass, and `F32`. An accelerator is faster with
+                // the batched product.
+                Some(a) if reduced && b_dims.len() == 2 && g.rank() > 2 && on_cpu => {
+                    ctx.grad(1, || {
+                        let rows = |x: &Tensor| {
+                            let (width, batch) = x.dims().split_last().expect("a matrix");
+                            x.reshape([batch.iter().product(), *width])
+                        };
+                        rows(&a.get(ctx))?.transpose(0, 1)?.matmul(&rows(g)?)
+                    })?
+                }
                 Some(a) => ctx.grad(1, || {
                     gradient_from(g, &a.get(ctx), broadcast_from(&b_dims), |g, a| {
                         a.transpose(-2, -1)?.matmul(g)

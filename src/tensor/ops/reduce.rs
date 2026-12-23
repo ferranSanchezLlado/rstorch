@@ -64,7 +64,7 @@
 //! and capture them as `Saved`. The extrema `NaN` rule is stated in full on
 //! `route_to_extrema`.
 
-use super::widened;
+use super::{widened, widened_rows};
 use crate::autograd::{BackwardFn, Saved, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
 use crate::device::Device;
@@ -293,8 +293,7 @@ fn wide_prod(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result
 /// The product along `axis`. The kernel forms it in `F32` for `F16` and `BF16`,
 /// whose many small elements soon need more.
 fn axis_prod(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
-    let reduced = x.dtype().accumulation_dtype() != x.dtype();
-    if reduced && x.device() == Device::Cpu {
+    if is_reduced(x) && x.device() == Device::Cpu {
         wide_prod(op, x, axis, keepdim)
     } else {
         axis_reduce(op, ReduceOp::Prod, x, axis, keepdim)
@@ -781,6 +780,24 @@ fn composed_softmax(op: &'static str, x: &Tensor, axis: usize) -> Result<Tensor>
     e.div(&denom)
 }
 
+/// Whether the formulas for `x` run in a wider dtype. Composed of recorded ops,
+/// they would keep their intermediate values in it for the backward pass.
+fn is_reduced(x: &Tensor) -> bool {
+    x.dtype().accumulation_dtype() != x.dtype()
+}
+
+/// `f` over `axis` by way of the last axis, where it has a rule of its own.
+fn over_last_axis(
+    x: &Tensor,
+    axis: usize,
+    f: impl Fn(&Tensor, isize) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let axis = axis as isize;
+    f(&x.transpose(axis, -1)?, -1)?
+        .transpose(axis, -1)?
+        .contiguous()
+}
+
 /// Attempt the fused contract only for its initial production scope. `None`
 /// means the caller must run the composed implementation unchanged.
 fn try_fused_softmax(x: &Tensor, axis: usize) -> Result<Option<Tensor>> {
@@ -1175,15 +1192,19 @@ impl Tensor {
         require_float(OP, self)?;
         require_non_empty(OP, self, ax)?;
         let Some(out) = try_fused_softmax(self, ax)? else {
+            if is_reduced(self) && ax + 1 != self.rank() {
+                return over_last_axis(self, ax, Tensor::softmax);
+            }
             return widened(self, |x| composed_softmax(OP, x, ax));
         };
         let y = out.clone();
         Ok(record(OP, out, &[self], |_| {
             let y = Saved::for_wide_output(self, &y);
             move |ctx, g| {
-                let dx = widened(g, |g| {
-                    let y = y.wide_output(ctx, |x| x.softmax(axis))?;
-                    softmax_backward(g, &y, ax)
+                let operands = [g, &y.get(ctx)];
+                let dx = widened_rows(g.dims()[ax], operands, |[g, x]| {
+                    let y = y.wide_output(ctx, || x.softmax(-1))?;
+                    softmax_backward(&g, &y, g.rank() - 1)
                 })?;
                 Ok(vec![Some(dx)])
             }
@@ -1201,10 +1222,25 @@ impl Tensor {
     pub fn log_softmax(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "log_softmax";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        widened(self, |x| {
-            let (z, _e, denom) = softmax_parts(OP, x, ax)?;
-            z.sub(&denom.ln()?)
-        })
+        if !is_reduced(self) {
+            let (z, _e, denom) = softmax_parts(OP, self, ax)?;
+            return z.sub(&denom.ln()?);
+        }
+        require_non_empty(OP, self, ax)?;
+        if ax + 1 != self.rank() {
+            return over_last_axis(self, ax, Tensor::log_softmax);
+        }
+        let width = self.dims()[ax];
+        let out = widened_rows(width, [&self.detach()], |[x]| x.log_softmax(-1))?;
+        Ok(record(OP, out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| {
+                let dx = widened_rows(width, [g, &x.get(ctx)], |[g, x]| {
+                    g.sub(&x.softmax(-1)?.mul(&g.sum_keepdim(-1)?)?)
+                })?;
+                Ok(vec![Some(dx)])
+            }
+        }))
     }
 
     // ---- norm --------------------------------------------------------

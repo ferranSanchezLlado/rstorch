@@ -51,8 +51,8 @@
 //! the residual), so a backward pass that creates a graph has to be told how:
 //! that is what the rules passed to `BackwardCtx::attach` say.
 
-use super::{require_dtype, same_device, same_dtype, widened};
-use crate::autograd::{self, BackwardCtx};
+use super::{in_runs, require_dtype, same_device, same_dtype, widened};
+use crate::autograd::{self, BackwardCtx, Saved};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
@@ -109,46 +109,75 @@ fn check_targets(op: &'static str, logits: &Tensor, targets: &Tensor, rows: usiz
     }
 }
 
-/// Everything the `cross_entropy` backward needs, all of it detached and in the
-/// accumulation dtype: the log-probabilities the forward already computed, the
-/// bounds-safe labels, the float keep-mask (`None` when no row is ignored), the
-/// divisor, and the class count.
-#[derive(Clone)]
+/// Everything the `cross_entropy` backward needs, all of it detached.
 struct CrossEntropyBackward {
-    logp: Tensor,
+    /// The log-probabilities the forward already computed, or for a reduced
+    /// dtype the logits to compute them from again. Kept, they would be the only
+    /// wide tensor of the graph, and the size of the logits.
+    source: LogProbabilities,
+    /// The labels, bounds-safe.
     safe: Tensor,
+    /// The keep-mask in the accumulation dtype; `None` when no row is ignored.
     keep: Option<Tensor>,
     divisor: Tensor,
-    classes: usize,
+}
+
+enum LogProbabilities {
+    Kept(Tensor),
+    Of(Saved),
 }
 
 /// The log-probabilities as a backward rule should read them: with a gradient
-/// back to the logits, which are input 0 and have the dtype `dtype`, when a
-/// graph is being created.
-fn attached_log_softmax(ctx: &BackwardCtx<'_>, logp: &Tensor, dtype: DType) -> Tensor {
+/// back to the logits, which are input 0, when a graph is being created.
+fn attached_log_softmax(ctx: &BackwardCtx<'_>, logp: &Tensor) -> Tensor {
     let saved = logp.clone();
     ctx.attach("log_softmax", logp, &[0], move |ctx, c| {
-        let p = attached_log_softmax(ctx, &saved, dtype).exp()?;
-        let dx = c.sub(&p.mul(&c.sum_keepdim(1)?)?)?;
-        Ok(vec![Some(dx.to_dtype(dtype)?)])
+        let p = attached_log_softmax(ctx, &saved).exp()?;
+        Ok(vec![Some(c.sub(&p.mul(&c.sum_keepdim(1)?)?)?)])
     })
 }
 
+/// `(softmax(x) − onehot(target)) · keep / count · g` in the dtype of `logp`,
+/// the cotangent of the logits. `g` is the rank-0 cotangent of the scalar loss
+/// and broadcasts over the whole matrix, or over the rows of it that are given.
+fn cross_entropy_grad(
+    logp: &Tensor,
+    safe: &Tensor,
+    keep: Option<&Tensor>,
+    divisor: &Tensor,
+    g: &Tensor,
+) -> Result<Tensor> {
+    // onehot[r][c] == (safe[r] == c), in the dtype of the probabilities.
+    let classes = logp.dims()[1];
+    let all = Tensor::index_range(classes, &logp.device())?.reshape([1, classes])?;
+    let onehot = safe.eq(&all)?.to_dtype(logp.dtype())?;
+    let d = logp.exp()?.sub(&onehot)?;
+    let d = match keep {
+        Some(k) => d.mul(k)?,
+        None => d,
+    };
+    d.div(divisor)?.mul(g)
+}
+
 impl CrossEntropyBackward {
-    /// `(softmax(x) − onehot(target)) · keep / count · g`, the cotangent of
-    /// the logits. `g` is the rank-0 cotangent of the scalar loss and
-    /// broadcasts over the whole matrix.
-    fn grad(&self, g: &Tensor) -> Result<Tensor> {
-        let device = self.logp.device();
-        // onehot[r][c] == (safe[r] == c), in the dtype of the probabilities.
-        let all = Tensor::index_range(self.classes, &device)?.reshape([1, self.classes])?;
-        let onehot = self.safe.eq(&all)?.to_dtype(self.logp.dtype())?;
-        let d = self.logp.exp()?.sub(&onehot)?;
-        let d = match &self.keep {
-            Some(k) => d.mul(k)?,
-            None => d,
+    fn grad(&self, ctx: &BackwardCtx<'_>, g: &Tensor) -> Result<Tensor> {
+        let (safe, keep, divisor) = (&self.safe, self.keep.as_ref(), &self.divisor);
+        let logits = match &self.source {
+            LogProbabilities::Kept(logp) => {
+                let logp = attached_log_softmax(ctx, logp);
+                return cross_entropy_grad(&logp, safe, keep, divisor, g);
+            }
+            LogProbabilities::Of(logits) => logits.get(ctx),
         };
-        widened(g, |g| d.div(&self.divisor)?.mul(g))
+        let dtype = g.dtype();
+        let g = g.to_dtype(divisor.dtype())?;
+        let log_softmax = |x: &Tensor| x.to_dtype(divisor.dtype())?.log_softmax(1);
+        in_runs(&logits, logits.dims()[1], |start, len| {
+            let run = |x: &Tensor| x.narrow(0, start, len);
+            let logp = log_softmax(&run(&logits)?)?;
+            let keep = keep.map(run).transpose()?;
+            cross_entropy_grad(&logp, &run(safe)?, keep.as_ref(), divisor, &g)?.to_dtype(dtype)
+        })
     }
 }
 
@@ -177,10 +206,7 @@ fn cross_entropy_impl(
     // It is wide throughout: a confident row has a loss, and a gradient, that
     // round to nothing where its probability rounds to one.
     let accumulation_dtype = dtype.accumulation_dtype();
-    let logp = logits
-        .detach()
-        .to_dtype(accumulation_dtype)?
-        .log_softmax(1)?;
+    let logits_d = logits.detach();
     let labels = targets.detach().reshape([rows, 1])?;
 
     // `keep[r]` is false exactly on an ignored row; `safe` replaces its
@@ -201,7 +227,20 @@ fn cross_entropy_impl(
     // An out-of-range class label surfaces from `gather`; the offending value
     // came from `targets`, not from an index the user handed to `gather`, so
     // the error is re-labelled with the loss method the caller used.
-    let nll = logp.gather(1, &safe).map_err(|e| e.with_op(op))?.neg()?;
+    let nll = |logp: &Tensor, safe: &Tensor| -> Result<Tensor> {
+        logp.gather(1, safe).map_err(|e| e.with_op(op))?.neg()
+    };
+    let (nll, source) = if accumulation_dtype == dtype {
+        let logp = logits_d.log_softmax(1)?;
+        (nll(&logp, &safe)?, LogProbabilities::Kept(logp))
+    } else {
+        let wide = |x: &Tensor| x.to_dtype(accumulation_dtype)?.log_softmax(1);
+        let nll = in_runs(&logits_d, classes, |start, len| {
+            let run = |x: &Tensor| x.narrow(0, start, len);
+            nll(&wide(&run(&logits_d)?)?, &run(&safe)?)
+        })?;
+        (nll, LogProbabilities::Of(Saved::input(0, logits)))
+    };
     let (nll, divisor, backward_keep) = match &keep {
         Some(k) => {
             let zero = Tensor::zeros((), accumulation_dtype, &device)?;
@@ -220,26 +259,13 @@ fn cross_entropy_impl(
     let out = nll.sum_all()?.div(&divisor)?.to_dtype(dtype)?;
 
     let bwd = CrossEntropyBackward {
-        logp,
+        source,
         safe,
         keep: backward_keep,
         divisor,
-        classes,
     };
     Ok(autograd::record(op, out, &[logits], |_| {
-        move |ctx, g| {
-            let grad = if ctx.creates_graph() {
-                let logp = attached_log_softmax(ctx, &bwd.logp, dtype);
-                CrossEntropyBackward {
-                    logp,
-                    ..bwd.clone()
-                }
-                .grad(g)?
-            } else {
-                bwd.grad(g)?
-            };
-            Ok(vec![Some(grad)])
-        }
+        move |ctx, g| Ok(vec![Some(bwd.grad(ctx, g)?)])
     }))
 }
 
@@ -614,23 +640,21 @@ mod tests {
     // closures end to end.
     // ------------------------------------------------------------------
 
-    /// Rebuild what `cross_entropy_impl` captures, for a batch with no
-    /// ignored rows.
-    fn ce_backward(logits: &Tensor, target: &[i64], classes: usize) -> CrossEntropyBackward {
-        CrossEntropyBackward {
-            logp: logits.log_softmax(1).unwrap(),
-            safe: Tensor::from_vec(target.to_vec(), [target.len(), 1], &CPU).unwrap(),
-            keep: None,
-            divisor: Tensor::full((), target.len() as f64, DType::F32, &CPU).unwrap(),
-            classes,
-        }
+    /// The gradient of the logits for the labels `target` and the cotangent `g`,
+    /// with the ignored rows as `cross_entropy_impl` describes them.
+    fn ce_grad(logits: &Tensor, target: &[i64], keep: Option<&[f32]>, g: f32) -> Tensor {
+        let logp = logits.log_softmax(1).unwrap();
+        let safe = labels(target).unsqueeze(1).unwrap();
+        let count = keep.map_or(target.len() as f32, |keep| keep.iter().sum());
+        let keep = keep.map(|keep| t(keep, [keep.len(), 1]));
+        cross_entropy_grad(&logp, &safe, keep.as_ref(), &t(&[count], ()), &t(&[g], ())).unwrap()
     }
 
     #[test]
     fn cross_entropy_backward_is_softmax_minus_onehot_over_rows() {
         let logits = t(&[1.0, 2.0, 3.0, 0.0, 0.0, 0.0], [2, 3]);
-        let g = t(&[2.0], ()); // a rank-0 cotangent, so the scale is visible
-        let grad = ce_backward(&logits, &[2, 0], 3).grad(&g).unwrap();
+        // The cotangent is not 1, so that the scale is visible.
+        let grad = ce_grad(&logits, &[2, 0], None, 2.0);
 
         let mut expected = logits.softmax(1).unwrap().to_vec::<f32>().unwrap();
         expected[2] -= 1.0; // row 0's target
@@ -650,23 +674,13 @@ mod tests {
     #[test]
     fn cross_entropy_backward_zeroes_the_ignored_rows() {
         let logits = t(&[1.0, 2.0, 3.0, 0.0, 1.0, 0.0], [2, 3]);
-        let bwd = CrossEntropyBackward {
-            logp: logits.log_softmax(1).unwrap(),
-            // The ignored row's label was clamped to class 0 by the forward.
-            safe: Tensor::from_vec(vec![2i64, 0], [2, 1], &CPU).unwrap(),
-            keep: Some(t(&[1.0, 0.0], [2, 1])),
-            divisor: Tensor::full((), 1.0, DType::F32, &CPU).unwrap(),
-            classes: 3,
-        };
-        let grad = bwd.grad(&t(&[1.0], ())).unwrap().to_vec::<f32>().unwrap();
+        // The ignored row's label was clamped to class 0 by the forward.
+        let grad = ce_grad(&logits, &[2, 0], Some(&[1.0, 0.0]), 1.0);
+        let grad = grad.to_vec::<f32>().unwrap();
         assert_eq!(&grad[3..], &[0.0, 0.0, 0.0]);
         // The kept row is undivided: one row, divisor 1.
-        let alone = ce_backward(&logits.narrow(0, 0, 1).unwrap(), &[2], 3)
-            .grad(&t(&[1.0], ()))
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        for (a, b) in grad[..3].iter().zip(&alone) {
+        let alone = ce_grad(&logits.narrow(0, 0, 1).unwrap(), &[2], None, 1.0);
+        for (a, b) in grad[..3].iter().zip(&alone.to_vec::<f32>().unwrap()) {
             assert!((a - b).abs() < 1e-6);
         }
     }
