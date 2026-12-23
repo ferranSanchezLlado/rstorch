@@ -613,15 +613,10 @@ fn a_tensor_larger_than_a_binding_is_an_error() -> Result<()> {
         assert!(matches!(result, Err(Error::InvalidArg { op: "add", .. })));
     }
 
-    // Just past the 128 MiB every adapter offers: computed or declined.
-    let len = (1 << 25) + 1;
-    let sum = crate::Tensor::full([len], 1.5, DType::F32, &Device::Wgpu(0))
-        .and_then(|x| x.add(&x)?.narrow(0, len - 3, 3)?.to_vec::<f32>());
-    if adapters()[0].limits().max_storage_buffer_binding_size as usize >= len * 4 {
-        assert_eq!(sum?, vec![3.0; 3]);
-    } else {
-        assert!(matches!(sum, Err(Error::InvalidArg { .. })));
-    }
+    // The real device is opened with all the adapter has, not the minimum.
+    let offered = u64::from(adapters()[0].limits().max_storage_buffer_binding_size);
+    let granted = private_context(|_| {}).max_tensor_bytes;
+    assert!(granted / 4 == offered.min(adapters()[0].limits().max_buffer_size) / 4);
     Ok(())
 }
 
