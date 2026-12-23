@@ -385,6 +385,17 @@ fn reduce(
     let axis = p[3];
     let count = p[4];
     var value = reduce_identity(p[2]);
+    // One invocation multiplies in order: a regrouped product can overflow in
+    // one part and underflow in another, and turn a finite answer into NaN.
+    if (p[2] == 4u) {
+        if (local.x == 0u) {
+            for (var i = 0u; i < count; i += 1u) {
+                value *= bitcast<f32>(a[address_reduced_fast(oi, 8u, axis, i, count, p[5] != 0u)]);
+            }
+            out[oi] = bitcast<u32>(value);
+        }
+        return;
+    }
     var k = local.x;
     loop {
         if (k >= count) { break; }

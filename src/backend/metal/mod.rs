@@ -647,7 +647,10 @@ fn encode_threadgroups(
             .extend(resources.iter().map(|buffer| Arc::clone(buffer)));
         open.dispatches += 1;
         #[cfg(test)]
-        INSTRUMENTATION.dispatches.fetch_add(1, Ordering::Relaxed);
+        {
+            INSTRUMENTATION.dispatches.fetch_add(1, Ordering::Relaxed);
+            crate::backend::conformance::coverage::note(|| tests::kernel_name(context, pipeline));
+        }
         if open.dispatches >= COMMIT_THRESHOLD {
             commit_open(&mut submission);
         }
@@ -1532,12 +1535,12 @@ impl MetalBackend {
         let p = values[0];
         let g = values[1];
         let velocity = values.get(2).copied();
-        let next = output_for(&context, dtype, p.len)?;
-        let next_velocity = output_for(
-            &context,
-            DType::F32,
-            if *momentum != 0.0 { p.len } else { 1 },
-        )?;
+        // A dense view may be the head of a longer buffer, so the buffers do not
+        // say how much there is to update.
+        let len = inputs[0].layout().num_elements();
+        let next = output_for(&context, dtype, len)?;
+        let next_velocity =
+            output_for(&context, DType::F32, if *momentum != 0.0 { len } else { 1 })?;
         let pipe = pipeline_typed(&context, "sgd", dtype)?;
         let hp = [*lr as f32, *momentum as f32, *decay as f32];
         let mut resources = vec![&p.buffer, &g.buffer, &next.buffer, &next_velocity.buffer];
@@ -1545,14 +1548,14 @@ impl MetalBackend {
             resources.push(&value.buffer);
         }
         let use_momentum = *momentum != 0.0;
-        encode(&context, &pipe, p.len, &resources, |encoder| {
+        encode(&context, &pipe, len, &resources, |encoder| {
             encoder.set_buffer(0, Some(&p.buffer), 0);
             encoder.set_buffer(1, Some(&g.buffer), 0);
             // Every argument must be bound, though the first step reads no velocity.
             encoder.set_buffer(2, Some(&velocity.unwrap_or(p).buffer), 0);
             encoder.set_buffer(3, Some(&next.buffer), 0);
             encoder.set_buffer(4, Some(&next_velocity.buffer), 0);
-            set_bytes(encoder, 5, &[p.len as u64]);
+            set_bytes(encoder, 5, &[len as u64]);
             set_bytes(encoder, 6, &hp);
             set_bytes(encoder, 7, &[u32::from(velocity.is_some())]);
             set_bytes(encoder, 8, &[u32::from(use_momentum)]);
@@ -1607,15 +1610,17 @@ impl MetalBackend {
         let [p, g, m, v] = values.as_slice() else {
             unreachable!()
         };
-        let next = output_for(&context, dtype, p.len)?;
-        let next_m = output_for(&context, DType::F32, p.len)?;
-        let next_v = output_for(&context, DType::F32, p.len)?;
+        // As in `fused_sgd`: the length of the view, not of its buffer.
+        let len = inputs[0].layout().num_elements();
+        let next = output_for(&context, dtype, len)?;
+        let next_m = output_for(&context, DType::F32, len)?;
+        let next_v = output_for(&context, DType::F32, len)?;
         let pipe = pipeline_typed(&context, "adam", dtype)?;
         let hp: Vec<f32> = scalars.iter().map(|&value| value as f32).collect();
         encode(
             &context,
             &pipe,
-            p.len,
+            len,
             &[
                 &p.buffer,
                 &g.buffer,
@@ -1633,7 +1638,7 @@ impl MetalBackend {
                 encoder.set_buffer(4, Some(&next.buffer), 0);
                 encoder.set_buffer(5, Some(&next_m.buffer), 0);
                 encoder.set_buffer(6, Some(&next_v.buffer), 0);
-                set_bytes(encoder, 7, &[p.len as u64]);
+                set_bytes(encoder, 7, &[len as u64]);
                 set_bytes(encoder, 8, &hp);
             },
         )?;

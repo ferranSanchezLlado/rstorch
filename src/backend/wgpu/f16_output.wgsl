@@ -22,5 +22,8 @@ fn f16_compare(@builtin(global_invocation_id) gid:vec3<u32>){let i=invocation(gi
 @compute @workgroup_size(256)
 fn f16_cast_out(@builtin(global_invocation_id) gid:vec3<u32>){let i=invocation(gid);if(i>=p[0]){return;}let x=f32(a[address_fast(i,8u,p[3]!=0u)]);if(p[2]==0u){out[i]=bitcast<u32>(x);}else if(p[2]==1u){out[i]=select(0u,1u,x!=0.0);}else{let bits=bitcast<u32>(x);if((bits&0x7fffffffu)>0x7f800000u){out[i*2u]=0u;out[i*2u+1u]=0u;}else if(bits==0x7f800000u){out[i*2u]=0xffffffffu;out[i*2u+1u]=0x7fffffffu;}else if(bits==0xff800000u){out[i*2u]=0u;out[i*2u+1u]=0x80000000u;}else{let value=i32(x);out[i*2u]=bitcast<u32>(value);out[i*2u+1u]=select(0u,0xffffffffu,value<0);}}}
 
+// By its bits: a compiler that assumes there are no NaNs folds `x != x` away.
+fn is_nan(x:f16)->bool{return (bitcast<u32>(f32(x))&0x7fffffffu)>0x7f800000u;}
+
 @compute @workgroup_size(256)
-fn f16_arg_reduce(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gid);if(oi>=p[0]){return;}let axis=p[3];let count=p[4];var best=a[address_reduced(oi,8u,axis,0u)];var best_i=0u;var k=1u;loop{if(k>=count){break;}let x=a[address_reduced(oi,8u,axis,k)];var take=false;if(best==best){take=x!=x;if(!take){take=select(x<best,x>best,p[2]==0u);}}if(take){best=x;best_i=k;}k+=1u;}out[oi*2u]=best_i;out[oi*2u+1u]=0u;}
+fn f16_arg_reduce(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gid);if(oi>=p[0]){return;}let axis=p[3];let count=p[4];var best=a[address_reduced(oi,8u,axis,0u)];var best_i=0u;var k=1u;loop{if(k>=count){break;}let x=a[address_reduced(oi,8u,axis,k)];var take=false;if(!is_nan(best)){take=is_nan(x);if(!take){take=select(x<best,x>best,p[2]==0u);}}if(take){best=x;best_i=k;}k+=1u;}out[oi*2u]=best_i;out[oi*2u+1u]=0u;}

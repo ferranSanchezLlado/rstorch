@@ -118,6 +118,16 @@ fn f16_reduce(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup
     if (oi >= p[0]) { return; }
     let count = p[4];
     var value = reduce_identity(p[2]);
+    // In order, for the same reason as in `kernels.wgsl`.
+    if (p[2] == 4u) {
+        if (local.x == 0u) {
+            for (var i = 0u; i < count; i += 1u) {
+                value *= f32(a[address_reduced_fast(oi, 8u, p[3], i, count, p[5] != 0u)]);
+            }
+            out[oi] = f16(value);
+        }
+        return;
+    }
     var k = local.x;
     loop {
         if (k >= count) { break; }

@@ -36,6 +36,42 @@
 //! CPU is the reference. Metal, CUDA, and WGPU reuse `run` for the rows their
 //! capability declarations cover; the CPU self-check keeps the full table
 //! runnable on every target.
+//!
+//! # Beyond the table
+//!
+//! The rows here pin past bugs and the edges of each contract. Breadth comes
+//! from [`generated`], which draws op x dtype x layout x size from a seed, and
+//! completeness from [`coverage`], which fails a backend's test if those cases
+//! leave any of its kernels undispatched. So a new kernel needs a generated
+//! case that selects it:
+//!
+//! - A new variant of an op enum has to join the list both suites sweep
+//!   (`UNARY_OPS` and the like) before the tests compile.
+//! - A new entry point, or a new encoding of one, gets a `Call` variant and a
+//!   function in `generated::RECIPES` that draws its arguments and operands
+//!   from `generated::Gen`. Draw each length with `Gen::dim`, or a failure
+//!   cannot be shrunk.
+//! - A kernel for some size or layout class needs a length in
+//!   `generated::LENGTHS`, or a layout `Gen::view` can draw, that selects it.
+//! - A kernel this machine's dispatch never picks is excused by name, with the
+//!   reason, where the backend's test calls `generated::check`.
+//!
+//! # What is not generated
+//!
+//! - `total` and `cumsum`: only the CPU implements them, so they have no `Call`
+//!   variant and nothing to compare with. The op layer composes them elsewhere.
+//! - Rank 5 and up. The table has a few rank-5 rows; WGPU stops at rank 8.
+//! - Operands above 257 x 5 x 5 x 5 elements, which would make the suite slow.
+//!   Limits on dispatch and buffer sizes have tests of their own per backend.
+//! - Empty index lists, which the table covers, and indices that are negative
+//!   or out of range. Those are errors, deferred differently by each backend,
+//!   and tested there.
+//! - F32 subnormals. The GPUs treat them as zero in arithmetic, comparisons and
+//!   arg-reductions, and the CPU does not. That difference is documented in the
+//!   README and pinned through [`treats_subnormals_as_zero`].
+//! - Sums that leave the range of F32. The CPU adds in F64, and the accelerators
+//!   add partial sums in F32, which can overflow on their own. This too is in the
+//!   README and pinned by each backend.
 
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
@@ -47,6 +83,10 @@ use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::shape::Shape;
 use crate::storage::{CpuStorage, Storage};
+use crate::tensor::Tensor;
+
+pub(crate) mod coverage;
+pub(crate) mod generated;
 
 /// Default relative tolerance for float comparisons. Exact for CPU-vs-CPU;
 /// the slack exists for accelerators whose fused-multiply-add ordering
@@ -92,6 +132,7 @@ impl Operand {
 /// This mirrors the trait one-for-one, which is the point: the table can
 /// only exercise the coarse enum-routed surface, so it stays valid as
 /// kernels are added behind it.
+#[derive(Debug)]
 pub(crate) enum Call {
     /// [`BackendOps::full`].
     Full {
@@ -264,7 +305,7 @@ pub(crate) struct Case {
     /// Human-readable identity, e.g. `"binary.Add.f32"`; appears verbatim in
     /// failure reports.
     pub(crate) name: String,
-    call: Call,
+    pub(crate) call: Call,
     operands: Vec<Operand>,
     tol: f64,
     outcome: Outcome,
@@ -417,7 +458,6 @@ fn outcome_variant(result: &Result<Vec<CpuStorage>>) -> &'static str {
 /// Run the standard [`suite`] on `candidate` (labelled `device`) against the
 /// CPU reference backend.
 pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
-    let reference = dispatch::backend(Device::Cpu);
     let mut report = Report {
         matched: Vec::new(),
         skipped: Vec::new(),
@@ -426,60 +466,73 @@ pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
         failures: Vec::new(),
     };
     for case in suite() {
-        let reference_result = evaluate(reference, &case);
-        let candidate_result = evaluate(candidate, &case);
-        match case.outcome {
-            Outcome::Rejected { variant } => {
-                let reference_variant = outcome_variant(&reference_result);
-                let candidate_variant = outcome_variant(&candidate_result);
-                if reference_variant == variant && candidate_variant == variant {
-                    report.matched.push(case.name);
-                } else if candidate_variant == "Unsupported" && expected_unsupported(device, &case)
-                {
-                    report.expected_unsupported.push(case.name);
-                } else {
-                    report.rejection_mismatches.push(format!(
-                        "{}: expected rejection {variant}, cpu={reference_variant}, \
-                         {device}={candidate_variant}",
-                        case.name
-                    ));
-                }
+        let name = &case.name;
+        match judge(device, &case, evaluate(candidate, &case)) {
+            Verdict::Matched => report.matched.push(case.name),
+            Verdict::Skipped => report.skipped.push(case.name),
+            Verdict::ExpectedUnsupported => report.expected_unsupported.push(case.name),
+            Verdict::RejectionMismatch(why) => {
+                report.rejection_mismatches.push(format!("{name}: {why}"));
             }
-            Outcome::Declined => {
-                let reference_variant = outcome_variant(&reference_result);
-                let candidate_variant = outcome_variant(&candidate_result);
-                if reference_variant == "Unsupported" && candidate_variant == "Unsupported" {
-                    report.matched.push(case.name);
-                } else {
-                    report.rejection_mismatches.push(format!(
-                        "{}: expected Declined, cpu={reference_variant}, \
-                         {device}={candidate_variant}",
-                        case.name
-                    ));
-                }
-            }
-            Outcome::Value => match (reference_result, candidate_result) {
-                (Err(Error::Unsupported { .. }), _) | (_, Err(Error::Unsupported { .. })) => {
-                    if expected_unsupported(device, &case) {
-                        report.expected_unsupported.push(case.name);
-                    } else {
-                        report.skipped.push(case.name);
-                    }
-                }
-                (Err(e), _) => report
-                    .failures
-                    .push(format!("{}: cpu reference failed: {e}", case.name)),
-                (_, Err(e)) => report
-                    .failures
-                    .push(format!("{}: {device} backend failed: {e}", case.name)),
-                (Ok(want), Ok(got)) => match compare_all(&want, &got, case.tol) {
-                    Ok(()) => report.matched.push(case.name),
-                    Err(diff) => report.failures.push(format!("{}: {diff}", case.name)),
-                },
-            },
+            Verdict::Failed(why) => report.failures.push(format!("{name}: {why}")),
         }
     }
     report
+}
+
+/// What came of one case; [`Report`] describes each outcome.
+enum Verdict {
+    Matched,
+    Skipped,
+    ExpectedUnsupported,
+    RejectionMismatch(String),
+    Failed(String),
+}
+
+/// Compare what `device` answered for `case` with the CPU reference.
+fn judge(device: Device, case: &Case, candidate_result: Result<Vec<CpuStorage>>) -> Verdict {
+    let reference_result = evaluate(dispatch::backend(Device::Cpu), case);
+    let reference_variant = outcome_variant(&reference_result);
+    let candidate_variant = outcome_variant(&candidate_result);
+    let (want, got) = match case.outcome {
+        Outcome::Rejected { variant } => {
+            return if reference_variant == variant && candidate_variant == variant {
+                Verdict::Matched
+            } else if candidate_variant == "Unsupported" && expected_unsupported(device, case) {
+                Verdict::ExpectedUnsupported
+            } else {
+                Verdict::RejectionMismatch(format!(
+                    "expected rejection {variant}, cpu={reference_variant}, \
+                     {device}={candidate_variant}"
+                ))
+            };
+        }
+        Outcome::Declined => {
+            return if reference_variant == "Unsupported" && candidate_variant == "Unsupported" {
+                Verdict::Matched
+            } else {
+                Verdict::RejectionMismatch(format!(
+                    "expected Declined, cpu={reference_variant}, {device}={candidate_variant}"
+                ))
+            };
+        }
+        Outcome::Value => (reference_result, candidate_result),
+    };
+    match (want, got) {
+        (Err(Error::Unsupported { .. }), _) | (_, Err(Error::Unsupported { .. })) => {
+            if expected_unsupported(device, case) {
+                Verdict::ExpectedUnsupported
+            } else {
+                Verdict::Skipped
+            }
+        }
+        (Err(e), _) => Verdict::Failed(format!("cpu reference failed: {e}")),
+        (_, Err(e)) => Verdict::Failed(format!("{device} backend failed: {e}")),
+        (Ok(want), Ok(got)) => match compare_all(&want, &got, case.tol) {
+            Ok(()) => Verdict::Matched,
+            Err(diff) => Verdict::Failed(diff),
+        },
+    }
 }
 
 /// The ops no CUDA kernel exists for.
@@ -677,6 +730,19 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
     }
 }
 
+/// Where `device` takes the F32 subnormal `1e-40` for zero: when it compares it
+/// with zero, looks for the maximum of the two, and casts it to `Bool`. The
+/// generated cases leave subnormals out, so each backend pins its answers.
+pub(crate) fn treats_subnormals_as_zero(device: Device) -> Result<[bool; 3]> {
+    let tensor = |data: &[f32]| Tensor::from_vec(data.to_vec(), [data.len()], &device);
+    let (tiny, zero) = (tensor(&[1e-40])?, tensor(&[0.0])?);
+    Ok([
+        tiny.eq(&zero)?.to_vec::<bool>()? == [true],
+        tensor(&[0.0, 1e-40])?.argmax(0)?.to_vec::<i64>()? == [0],
+        tiny.to_dtype(DType::Bool)?.to_vec::<bool>()? == [false],
+    ])
+}
+
 /// Run the suite against the backend registered for `device`.
 pub(crate) fn run_device(device: Device) -> Report {
     run(dispatch::backend(device), device)
@@ -690,6 +756,15 @@ pub(crate) fn run_device(device: Device) -> Report {
 /// every element (and any length divergence) without the table having to
 /// restate each op's output shape.
 fn evaluate(backend: &dyn BackendOps, case: &Case) -> Result<Vec<CpuStorage>> {
+    evaluate_with(backend, case, |views| case.call.apply(backend, views))
+}
+
+/// [`evaluate`], but computing the result with `apply`.
+fn evaluate_with(
+    backend: &dyn BackendOps,
+    case: &Case,
+    apply: impl FnOnce(&[View<'_>]) -> Result<Vec<Storage>>,
+) -> Result<Vec<CpuStorage>> {
     let storages = case
         .operands
         .iter()
@@ -700,8 +775,7 @@ fn evaluate(backend: &dyn BackendOps, case: &Case) -> Result<Vec<CpuStorage>> {
         .zip(&case.operands)
         .map(|(s, o)| View::new(s, &o.layout))
         .collect();
-    case.call
-        .apply(backend, &views)?
+    apply(&views)?
         .iter()
         .map(|out| {
             let layout = Layout::contiguous([out.len()])?;
@@ -1071,6 +1145,20 @@ fn push_fused(cases: &mut Vec<Case>) {
             ],
         ));
 
+        // One statistic for both rows, through a stride of zero.
+        let broadcast = Layout::from_parts(Shape::from([2, 1]), Box::from([0usize, 1]), 0)
+            .expect("conformance table: broadcast statistics layout");
+        cases.push(Case::new(
+            format!("fused.LayerNormBackward.{dtype}.broadcast_inv_std"),
+            Call::Fused(FusedOp::LayerNorm, vec![]),
+            vec![
+                floats(dtype, &[2, 4], &G),
+                floats(acc, &[2, 4], &XHAT),
+                floats_strided(acc, &INV_STD, broadcast),
+                floats(dtype, &[4], &W),
+            ],
+        ));
+
         for (label, momentum) in [("plain", 0.0), ("momentum", 0.9)] {
             cases.push(Case::new(
                 format!("fused.SgdStep.{label}.{dtype}"),
@@ -1132,6 +1220,32 @@ fn push_fused(cases: &mut Vec<Case>) {
             ],
         ));
     }
+
+    // The parameter is the head of a longer buffer, and the gradient is not: a
+    // kernel sized by the buffer returns too much and reads past the gradient.
+    let head = || {
+        let layout = Layout::contiguous([2]).expect("conformance table: head layout");
+        floats_strided(DType::F32, &[1.0, 2.0, 3.0, 4.0], layout)
+    };
+    let two = |data: &[f32; 2]| f32s(&[2], data);
+    cases.push(Case::new(
+        "fused.SgdStep.f32.head_of_a_buffer".to_string(),
+        Call::Fused(FusedOp::SgdStep, vec![0.1, 0.9, 0.01]),
+        vec![head(), two(&[0.5, -1.0]), two(&[0.1, 0.2])],
+    ));
+    cases.push(Case::new(
+        "fused.AdamStep.f32.head_of_a_buffer".to_string(),
+        Call::Fused(
+            FusedOp::AdamStep,
+            vec![0.1, 0.9, 0.999, 1e-8, 0.0, 0.19, 0.002, 0.0],
+        ),
+        vec![
+            head(),
+            two(&[0.5, -1.0]),
+            two(&[0.1, 0.2]),
+            two(&[0.2, 0.3]),
+        ],
+    ));
 
     // The non-float dtypes: every fused variant must decline them *loudly*,
     // which is the `FloatAcc` gate working. A backend that quietly computed
@@ -1290,58 +1404,33 @@ fn clone_operand(o: &Operand) -> Operand {
     }
 }
 
-/// Every variant of each op enum, hoisted so the edge-case sections below
-/// sweep exactly the same set the main sections do — a variant added to an
-/// enum and forgotten in one list would then be missing from both, which is a
-/// compile-time-visible omission rather than a silent hole.
-const BINARY_OPS: [BinaryOp; 7] = [
-    BinaryOp::Add,
-    BinaryOp::Sub,
-    BinaryOp::Mul,
-    BinaryOp::Div,
-    BinaryOp::Maximum,
-    BinaryOp::Minimum,
-    BinaryOp::Pow,
-];
-const UNARY_OPS: [UnaryOp; 17] = [
-    UnaryOp::Relu,
-    UnaryOp::Gelu,
-    UnaryOp::Exp,
-    UnaryOp::Ln,
-    UnaryOp::Sqrt,
-    UnaryOp::Tanh,
-    UnaryOp::Sigmoid,
-    UnaryOp::Neg,
-    UnaryOp::Abs,
-    UnaryOp::Sign,
-    UnaryOp::Recip,
-    UnaryOp::Floor,
-    UnaryOp::Ceil,
-    UnaryOp::Round,
-    UnaryOp::Erf,
-    UnaryOp::Softplus,
-    UnaryOp::Expm1,
-];
-const CMP_OPS: [CmpOp; 6] = [
-    CmpOp::Eq,
-    CmpOp::Ne,
-    CmpOp::Lt,
-    CmpOp::Le,
-    CmpOp::Gt,
-    CmpOp::Ge,
-];
-const REDUCE_OPS: [ReduceOp; 5] = [
-    ReduceOp::Sum,
-    ReduceOp::Mean,
-    ReduceOp::Max,
-    ReduceOp::Min,
-    ReduceOp::Prod,
-];
+/// A list of every variant of an op enum, for the table and the generator to
+/// sweep. The `match` makes a variant missing from the list a compile error.
+macro_rules! every_variant {
+    ($list:ident: $op:ident { $($variant:ident),+ $(,)? }) => {
+        const $list: [$op; [$(stringify!($variant)),+].len()] = [$($op::$variant),+];
+        const _: fn($op) = |op| match op {
+            $($op::$variant => (),)+
+        };
+    };
+}
+every_variant!(BINARY_OPS: BinaryOp { Add, Sub, Mul, Div, Maximum, Minimum, Pow });
+every_variant!(UNARY_OPS: UnaryOp {
+    Relu, Gelu, Exp, Ln, Sqrt, Tanh, Sigmoid, Neg, Abs, Sign, Recip, Floor, Ceil, Round, Erf,
+    Softplus, Expm1,
+});
+every_variant!(CMP_OPS: CmpOp { Eq, Ne, Lt, Le, Gt, Ge });
+every_variant!(REDUCE_OPS: ReduceOp { Sum, Mean, Max, Min, Prod });
+every_variant!(ARG_REDUCE_OPS: ArgReduceOp { ArgMax, ArgMin });
+every_variant!(CONV_OPS: ConvOp {
+    Conv2d, MaxPool2d, AvgPool2d, Conv2dInputGrad, Conv2dWeightGrad, MaxPool2dBackward,
+    AvgPool2dBackward,
+});
+every_variant!(FUSED_OPS: FusedOp { Softmax, LayerNorm, SgdStep, AdamStep });
 
 /// Binary, scalar-binary, unary, comparison, `where`, and `masked_fill`.
 fn push_elementwise(cases: &mut Vec<Case>) {
-    const BINARY: [BinaryOp; 7] = BINARY_OPS;
-    for op in BINARY {
+    for op in BINARY_OPS {
         cases.push(Case::new(
             format!("binary.{op:?}.f32"),
             Call::Binary(op),
@@ -1393,8 +1482,7 @@ fn push_elementwise(cases: &mut Vec<Case>) {
         ));
     }
 
-    const UNARY: [UnaryOp; 17] = UNARY_OPS;
-    for op in UNARY {
+    for op in UNARY_OPS {
         // Strictly positive data keeps `ln`/`sqrt` in-domain; the signed
         // sample below covers the sign-sensitive unaries.
         cases.push(Case::new(
@@ -1428,8 +1516,7 @@ fn push_elementwise(cases: &mut Vec<Case>) {
         ));
     }
 
-    const CMP: [CmpOp; 6] = CMP_OPS;
-    for op in CMP {
+    for op in CMP_OPS {
         cases.push(Case::new(
             format!("compare.{op:?}.f32"),
             Call::Compare(op),
@@ -1630,8 +1717,7 @@ fn push_strided_integers_and_selection(cases: &mut Vec<Case>) {
 /// Axis reductions and index-producing reductions, over dense and strided
 /// views, on every axis.
 fn push_reduce(cases: &mut Vec<Case>) {
-    const REDUCE: [ReduceOp; 5] = REDUCE_OPS;
-    for op in REDUCE {
+    for op in REDUCE_OPS {
         for axis in [0usize, 1] {
             cases.push(Case::new(
                 format!("reduce.{op:?}.f32.axis{axis}"),
@@ -1680,7 +1766,7 @@ fn push_reduce(cases: &mut Vec<Case>) {
             vec![bools(&[2, 3], &A_BOOL)],
         ));
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         for axis in [0usize, 1] {
             cases.push(Case::new(
                 format!("arg_reduce.{op:?}.f32.axis{axis}"),
@@ -2567,6 +2653,14 @@ fn push_non_finite(cases: &mut Vec<Case>) {
             vec![f32s(&[2, 4], &NAN_A)],
         ));
     }
+    // Far below infinity, where a quotient of exponentials already overflows.
+    for dtype in FLOATS {
+        cases.push(Case::new(
+            format!("unary.Tanh.{dtype}.large"),
+            Call::Unary(UnaryOp::Tanh),
+            vec![floats(dtype, &[4], &[44.0, -44.0, 88.0, -1e4])],
+        ));
+    }
     for op in CMP_OPS {
         // Every comparison against NaN is false, including `Ne`… which is
         // true. A kernel that folds `Ne` into `!Eq` gets this wrong.
@@ -2585,7 +2679,24 @@ fn push_non_finite(cases: &mut Vec<Case>) {
             ));
         }
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    // In order the product never leaves the range of the dtype. Multiplied in
+    // any other grouping it overflows, underflows, and ends up NaN.
+    for dtype in [DType::BF16, DType::F32, DType::F64] {
+        cases.push(Case::new(
+            format!("reduce.Prod.{dtype}.seesaw"),
+            Call::Reduce(ReduceOp::Prod, 0),
+            vec![floats(dtype, &[128], &[1e30, 1e-30].repeat(64))],
+        ));
+    }
+    for op in ARG_REDUCE_OPS {
+        // Behind a number, where a kernel that sees no NaN stops at the number.
+        for dtype in FLOATS {
+            cases.push(Case::new(
+                format!("arg_reduce.{op:?}.{dtype}.nan_last"),
+                Call::ArgReduce(op, 0),
+                vec![floats(dtype, &[2], &[1.0, f32::NAN])],
+            ));
+        }
         // A NaN must win *both* directions, so `max`/`argmax` name the same
         // element. Both axes, because the NaN is in a different position
         // relative to the walk in each.
@@ -2727,7 +2838,7 @@ fn push_integer_extremes(cases: &mut Vec<Case>) {
             vec![i64s(&[2, 3], &EXTREME_A)],
         ));
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         cases.push(Case::new(
             format!("arg_reduce.{op:?}.i64.extremes"),
             Call::ArgReduce(op, 1),
@@ -3226,7 +3337,7 @@ fn push_f64(cases: &mut Vec<Case>) {
             ));
         }
     }
-    for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+    for op in ARG_REDUCE_OPS {
         cases.push(Case::new(
             format!("arg_reduce.{op:?}.f64"),
             Call::ArgReduce(op, 1),
@@ -3366,6 +3477,12 @@ mod tests {
             )
             .collect();
         assert_eq!(skipped, expected);
+    }
+
+    #[test]
+    fn the_cpu_keeps_subnormals() {
+        let zero = treats_subnormals_as_zero(Device::Cpu).unwrap();
+        assert_eq!(zero, [false, false, false]);
     }
 
     /// Every case name is unique, so a failure report identifies exactly one

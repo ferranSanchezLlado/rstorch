@@ -1,4 +1,7 @@
+use std::collections::BTreeSet;
+
 use super::*;
+use crate::backend::conformance::{self, coverage, generated};
 
 pub(crate) fn adapter_available() -> bool {
     if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
@@ -271,18 +274,148 @@ fn f16_is_native_or_loudly_unsupported() {
     }
 }
 
+fn runs_on_metal(device: Device) -> bool {
+    let Device::Wgpu(ordinal) = device else {
+        return false;
+    };
+    adapters()[ordinal].get_info().backend == ::wgpu::Backend::Metal
+}
+
+/// Every entry point of the modules this adapter compiles.
+fn declared_kernels() -> BTreeSet<String> {
+    let mut sources = vec![SOURCE];
+    if context(0).unwrap().f16_shaders.is_some() {
+        let f16 = [
+            F16_SOURCE,
+            F16_MIXED_SOURCE,
+            F16_OUTPUT_SOURCE,
+            F16_INPUT_SOURCE,
+        ];
+        sources.extend(f16);
+    }
+    coverage::declared(&sources.concat(), "@compute", "fn ")
+}
+
+/// The F32 row kernels come in two versions, and an adapter only ever uses one.
+/// The software adapter in CI runs the serial pair, as does any other under
+/// `RSTORCH_WGPU_SERIAL_ROWS=1`.
+fn unused_row_kernels() -> [(&'static str, &'static str); 2] {
+    if context(0).unwrap().serial_row_kernels {
+        let reason = "this adapter runs the serial version";
+        [("softmax", reason), ("layer_norm", reason)]
+    } else {
+        let reason = "only software adapters run the serial version";
+        [("softmax_serial", reason), ("layer_norm_serial", reason)]
+    }
+}
+
 #[test]
 fn conformance_if_adapter_exists() {
     if !adapter_available() {
         return;
     }
-    let report = crate::backend::conformance::run_device(Device::Wgpu(0));
+    let report = conformance::run_device(Device::Wgpu(0));
     assert!(
         report.skipped.is_empty(),
         "unexpected unsupported rows: {:?}",
         report.skipped
     );
     report.into_result(Device::Wgpu(0)).unwrap();
+}
+
+#[test]
+fn generated_cases_match_cpu_and_reach_every_kernel() {
+    if adapter_available() {
+        let device = Device::Wgpu(0);
+        generated::check(
+            device,
+            &declared_kernels(),
+            &unused_row_kernels(),
+            |_| vec![],
+        );
+    }
+}
+
+/// The row kernels again, compiled so that some invocations of a group stall
+/// after every barrier. A kernel with all the barriers it needs cannot tell; one
+/// that reads a slot another invocation may already be reusing always loses.
+#[test]
+fn row_kernels_match_cpu_however_they_are_scheduled() {
+    const BARRIER: &str = "workgroupBarrier();";
+    if !generated::stalled_rows_enabled() || !adapter_available() {
+        return;
+    }
+    let context = context(0).unwrap();
+    // Each kernel, and how many barriers it has.
+    let mut modules = vec![(SOURCE, [("reduce", 2), ("softmax", 5), ("layer_norm", 5)])];
+    if context.f16_shaders.is_some() {
+        let kernels = [("f16_reduce", 2), ("f16_softmax", 5), ("f16_layer_norm", 5)];
+        modules.push((F16_SOURCE, kernels));
+    }
+    for (source, kernels) in &modules {
+        for (kernel, barriers) in kernels {
+            let (_, body) = source.split_once(&format!("fn {kernel}(")).unwrap();
+            let body = body.split("@compute").next().unwrap();
+            assert_eq!(
+                body.matches(BARRIER).count(),
+                *barriers,
+                "a barrier of {kernel} was added, removed, or spelled differently, and would \
+                 not be stalled"
+            );
+        }
+    }
+    for stalled in ["id < 32u", "id >= 32u"] {
+        // `status[3]` is unused, and the write to it keeps the loop alive.
+        let stall = format!(
+            "fn stall(id: u32) {{ var x = id; if ({stalled}) {{ \
+             for (var i = 0u; i < 500u; i += 1u) {{ x = x * x + 7u; }} }} \
+             if (x == 1u << 31u) {{ atomicStore(&status[3], x); }} }}"
+        );
+        for (source, kernels) in &modules {
+            let source = source.replace(BARRIER, &format!("{BARRIER} stall(local.x);"));
+            let source = [&source, MATH_SOURCE, &stall].concat();
+            let module = shader_module(&context.device, "stalling kernels", &source);
+            for &(kernel, _) in kernels {
+                let descriptor = ::wgpu::ComputePipelineDescriptor {
+                    label: Some(kernel),
+                    layout: Some(&context.pipeline_layout),
+                    module: &module,
+                    entry_point: Some(kernel),
+                    compilation_options: Default::default(),
+                    cache: None,
+                };
+                let pipeline = context.device.create_compute_pipeline(&descriptor);
+                lock_cache(&context.pipelines).insert(kernel, pipeline);
+            }
+        }
+        let failures = generated::run_wide_rows(Device::Wgpu(0), 8, 3);
+        // The next use compiles the real ones again.
+        for (kernel, _) in modules.iter().flat_map(|(_, kernels)| kernels) {
+            lock_cache(&context.pipelines).remove(kernel);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
+/// A documented divergence from the CPU, here so that a change is noticed. WGSL
+/// leaves the choice to the driver, so only Metal's is pinned.
+#[test]
+fn subnormals_count_as_zero_except_in_casts() {
+    let device = Device::Wgpu(0);
+    if adapter_available() && runs_on_metal(device) {
+        let zero = conformance::treats_subnormals_as_zero(device).unwrap();
+        assert_eq!(zero, [true, true, false]);
+    }
+}
+
+/// A documented divergence from the CPU, which adds F32 values in F64: here
+/// partial sums are added in F32, and one of them can overflow.
+#[test]
+fn sums_overflow_like_f32() {
+    if adapter_available() {
+        let x = crate::Tensor::from_vec(vec![3e38f32, -3e38, 3e38, -3e38], [4], &Device::Wgpu(0));
+        assert!(x.unwrap().sum(0).unwrap().item().unwrap().is_nan());
+    }
 }
 
 /// Two selected elements, the second through index `bad`.

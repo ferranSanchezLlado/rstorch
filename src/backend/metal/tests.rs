@@ -1,10 +1,12 @@
-use std::sync::{Mutex, MutexGuard, atomic::Ordering};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
+use crate::backend::conformance::{self, Call, generated};
 use crate::backend::{FusedOp, View, dispatch};
 use crate::layout::Layout;
-use crate::nn::{Forward, Linear, Mode, Param};
-use crate::optim::AdamW;
+use crate::nn::{Forward, Linear, Mode, Module, Param, Visitor, VisitorMut};
+use crate::optim::{Adam, AdamW, Sgd};
 use crate::rng::Rng;
 use crate::{DType, Device, Error, Tensor};
 
@@ -12,21 +14,14 @@ const METAL: Device = Device::Metal(0);
 static HARDWARE_LANE: Mutex<()> = Mutex::new(());
 
 /// Serialize hardware tests, but make ordinary no-GPU development runs
-/// pass cleanly. A poisoned lane means an earlier hardware test already
-/// reported the real failure; skipping the rest avoids a misleading
-/// cascade of `PoisonError`s.
+/// pass cleanly. A panic in one hardware test does not stop the others: a test
+/// that skipped itself for it would be reported as passed.
 pub(crate) fn hardware_lane() -> Option<MutexGuard<'static, ()>> {
     if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_some() {
         eprintln!("skipping Metal hardware test: RSTORCH_SKIP_METAL_TESTS is set");
         return None;
     }
-    let guard = match HARDWARE_LANE.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            eprintln!("skipping Metal hardware test: shared hardware lane is poisoned");
-            return None;
-        }
-    };
+    let guard = HARDWARE_LANE.lock().unwrap_or_else(PoisonError::into_inner);
     Tensor::zeros([1], DType::F32, &METAL).unwrap_or_else(|error| {
         panic!(
             "Metal is enabled but device initialization failed: {error}. Set \
@@ -105,10 +100,47 @@ fn device_mismatch_names_the_backend_that_was_asked_for() {
     assert_ne!(expected, got);
 }
 
+/// The name of a pipeline taken from the cache, for the coverage gate.
+pub(super) fn kernel_name(context: &super::Context, pipeline: &super::MetalPipelineRef) -> String {
+    let pipelines = context.pipelines.lock().unwrap();
+    let (key, _) = pipelines
+        .iter()
+        .find(|(_, cached)| std::ptr::eq(&****cached, pipeline))
+        .expect("every dispatched pipeline comes from the cache");
+    key.shader_name()
+}
+
+/// Compile other shaders than the backend's own.
+fn compile(source: &str, version: Option<super::MTLLanguageVersion>) -> super::MetalLibrary {
+    let options = super::MTLCompileOptions::new();
+    if let Some(version) = version {
+        options.setLanguageVersion(version);
+    }
+    let source = super::NSString::from_str(source);
+    let device = &super::context(0).unwrap().raw;
+    let library = device.newLibraryWithSource_options_error(&source, Some(&options));
+    library.unwrap_or_else(|error| panic!("{error}")).into()
+}
+
+fn pipeline_from(library: &super::MetalLibrary, kernel: &str) -> Arc<super::MetalPipeline> {
+    let function = library
+        .newFunctionWithName(&super::NSString::from_str(kernel))
+        .unwrap();
+    let device = &super::context(0).unwrap().raw;
+    let pipeline = device.newComputePipelineStateWithFunction_error(&function);
+    Arc::new(pipeline.unwrap().into())
+}
+
+/// Every kernel in the compiled shader library.
+fn declared_kernels() -> BTreeSet<String> {
+    let names = super::context(0).unwrap().library.functionNames();
+    names.iter().map(|name| name.to_string()).collect()
+}
+
 #[test]
 fn required_backend_table_matches_cpu() {
     let Some(_lane) = hardware_lane() else { return };
-    let report = crate::backend::conformance::run_device(METAL);
+    let report = conformance::run_device(METAL);
     eprintln!(
         "Metal conformance: {} matched, {} expected unsupported, {} unexpected skips, {} failed",
         report.matched.len(),
@@ -121,11 +153,185 @@ fn required_backend_table_matches_cpu() {
         "unexpected skips: {:?}",
         report.skipped
     );
-    assert!(
-        report.failures.is_empty(),
-        "Metal conformance failures:\n{}",
-        report.failures.join("\n")
+    report.into_result(METAL).unwrap();
+}
+
+/// The seeded cases, and with them every shader. Matmuls also run the kernels
+/// a GPU without simdgroup matrices gets, which this one may never pick.
+#[test]
+fn generated_cases_match_cpu_and_reach_every_kernel() {
+    let Some(_lane) = hardware_lane() else { return };
+    let metal = super::MetalBackend { ordinal: 0 };
+    let excused: &[_] = if super::context(0).unwrap().simdgroup_matrix {
+        &[]
+    } else {
+        &[
+            ("gemm_f16", "needs simdgroup matrices"),
+            ("gemm_f32", "needs simdgroup matrices"),
+        ]
+    };
+    generated::check(METAL, &declared_kernels(), excused, |seeds| {
+        let matmuls = seeds.filter(|&seed| matches!(generated::generate(seed).call, Call::Matmul));
+        generated::run(METAL, matmuls, |_, views| {
+            let product = metal.matmul_with(views[0], views[1], false)?;
+            Ok(vec![product])
+        })
+    });
+}
+
+/// The row kernels again, compiled so that some threads of a group stall after
+/// every barrier. A kernel with all the barriers it needs cannot tell; one that
+/// reads scratch memory another thread may already be reusing always loses.
+#[test]
+fn row_kernels_match_cpu_however_they_are_scheduled() {
+    const BARRIER: &str = "threadgroup_barrier(mem_flags::mem_threadgroup);";
+    const ROW_KERNELS: &str = "#define PARALLEL_WIDTH 256";
+    // Two in each of the shared sum, max and min, and one in `layer_norm`.
+    const BARRIERS: usize = 7;
+    if !generated::stalled_rows_enabled() {
+        return;
+    }
+    let Some(_lane) = hardware_lane() else { return };
+    let context = super::context(0).unwrap();
+    let (before, row_kernels) = super::SOURCE.split_once(ROW_KERNELS).unwrap();
+    assert_eq!(
+        row_kernels.matches(BARRIER).count(),
+        BARRIERS,
+        "a barrier was added, removed, or spelled differently, and would not be stalled"
     );
+    let row_kernels = row_kernels.replace(BARRIER, &format!("{BARRIER}stall(tid);"));
+    let keys = || {
+        let bases = [
+            "reduce_parallel",
+            "softmax_parallel",
+            "layer_norm_parallel",
+            "layer_norm_backward_parallel",
+        ];
+        bases.into_iter().flat_map(|base| {
+            [DType::F16, DType::F32].map(|dtype| super::PipelineKey::Typed(base, dtype))
+        })
+    };
+    for stalled in ["tid < 32", "tid >= 32"] {
+        let stall = format!(
+            "static void stall(uint tid) {{ volatile uint x = tid; \
+             if ({stalled}) for (uint i = 0; i < 500; ++i) x = x * 5 + 1; }}"
+        );
+        let library = compile(
+            &format!("{before}{stall}\n{ROW_KERNELS}{row_kernels}"),
+            None,
+        );
+        for key in keys() {
+            let pipeline = pipeline_from(&library, &key.shader_name());
+            context.pipelines.lock().unwrap().insert(key, pipeline);
+        }
+        let failures = generated::run_wide_rows(METAL, 8, 3);
+        // The next use compiles the real ones again.
+        for key in keys() {
+            context.pipelines.lock().unwrap().remove(&key);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
+/// A documented divergence from the CPU, here so that a change is noticed.
+#[test]
+fn subnormals_count_as_zero() {
+    let Some(_lane) = hardware_lane() else { return };
+    let zero = conformance::treats_subnormals_as_zero(METAL).unwrap();
+    assert_eq!(zero, [true, true, true]);
+}
+
+/// Parameters that are views of a larger table: its head, its middle, and a
+/// transposed part. The dense one before them would be updated already if one of
+/// the others failed the step.
+struct Views {
+    params: [Param; 4],
+}
+
+impl Module for Views {
+    fn visit(&self, v: &mut Visitor) {
+        for (name, param) in ["dense", "head", "middle", "transposed"]
+            .iter()
+            .zip(&self.params)
+        {
+            v.param(name, param);
+        }
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        for (name, param) in ["dense", "head", "middle", "transposed"]
+            .iter()
+            .zip(&mut self.params)
+        {
+            v.param(name, param);
+        }
+    }
+}
+
+#[test]
+fn optimizers_step_parameters_that_are_views() {
+    type Step = Box<dyn FnMut(&mut Views, crate::Grads) -> crate::Result<()>>;
+    let Some(_lane) = hardware_lane() else { return };
+    let sgd = |mut opt: Sgd| -> Step { Box::new(move |model, grads| opt.step(model, grads)) };
+    let adam = |mut opt: Adam| -> Step { Box::new(move |model, grads| opt.step(model, grads)) };
+    let optimizer = |kind| match kind {
+        "Sgd" => sgd(Sgd::new(0.1)),
+        "Sgd with momentum" => sgd(Sgd::new(0.1).momentum(0.9)),
+        "Adam" => adam(Adam::new(0.1)),
+        _ => adam(AdamW::new(0.1, 0.01)),
+    };
+    let run = |kind, dtype, device: &Device| {
+        let table = small_integers(dtype, &[6, 5], device);
+        let mut model = Views {
+            params: [
+                table.contiguous().unwrap(),
+                table.narrow(0, 0, 2).unwrap(),
+                table.narrow(0, 2, 3).unwrap(),
+                table.narrow(0, 1, 4).unwrap().transpose(0, 1).unwrap(),
+            ]
+            .map(Param::new),
+        };
+        let mut step = optimizer(kind);
+        for _ in 0..3 {
+            let terms = model.params.each_ref().map(|param| {
+                let x = param.get(Mode::TRAIN);
+                x.mul(&x).unwrap().sum_all().unwrap()
+            });
+            let [a, b, c, d] = &terms;
+            let loss = a.add(b).unwrap().add(c).unwrap().add(d).unwrap();
+            step(&mut model, loss.backward().unwrap()).unwrap();
+        }
+        (table, model.params.map(|param| param.value().clone()))
+    };
+    for kind in ["Sgd", "Sgd with momentum", "Adam", "AdamW"] {
+        for dtype in [DType::F32, DType::F16] {
+            let (cpu_table, cpu) = run(kind, dtype, &Device::Cpu);
+            let (metal_table, metal) = run(kind, dtype, &METAL);
+            let tol = if dtype == DType::F16 { 2e-3 } else { 1e-5 };
+            for (at, (c, m)) in cpu.iter().zip(&metal).enumerate() {
+                assert_eq!(c.shape(), m.shape());
+                assert_floats_match(&format!("{kind} {dtype} parameter {at}"), c, m, tol);
+            }
+            assert_floats_match("the table itself", &cpu_table, &metal_table, 0.0);
+        }
+    }
+}
+
+/// A documented divergence from the CPU, which adds F32 values in F64: here they
+/// are added in F32, and from 64 on as partial sums.
+#[test]
+fn sums_overflow_like_f32() {
+    let Some(_lane) = hardware_lane() else { return };
+    let sum = |data: Vec<f32>, device| {
+        let x = Tensor::from_vec(data.clone(), [data.len()], &device).unwrap();
+        x.sum(0).unwrap().item().unwrap()
+    };
+    let alternating = [3e38f32, -3e38].repeat(2);
+    let halves = [[3e38f32; 32], [-3e38; 32]].concat();
+    assert_eq!(sum(alternating.clone(), Device::Cpu), 0.0);
+    assert_eq!(sum(alternating, METAL), 0.0);
+    assert_eq!(sum(halves.clone(), Device::Cpu), 0.0);
+    assert!(sum(halves, METAL).is_nan());
 }
 
 /// A dtype this backend cannot honor must be an `Unsupported`, never any
@@ -941,27 +1147,13 @@ fn i64_scatter_carries_between_words() {
 fn shaders_compile_and_accumulate_as_msl_2_3() {
     let Some(_lane) = hardware_lane() else { return };
     let context = super::context(0).unwrap();
-    let options = super::MTLCompileOptions::new();
-    options.setLanguageVersion(super::MTLLanguageVersion::Version2_3);
-    let library = context
-        .raw
-        .newLibraryWithSource_options_error(
-            &super::NSString::from_str(super::SOURCE),
-            Some(&options),
-        )
-        .unwrap_or_else(|error| panic!("{error}"));
-    let function = library
-        .newFunctionWithName(&super::NSString::from_str("scatter_add_f32"))
-        .unwrap();
-    let fallback = context
-        .raw
-        .newComputePipelineStateWithFunction_error(&function)
-        .unwrap();
+    let library = compile(super::SOURCE, Some(super::MTLLanguageVersion::Version2_3));
+    let fallback = pipeline_from(&library, "scatter_add_f32");
 
     // Stand in for the native pipeline while 4096 threads contend for one slot.
     let key = super::PipelineKey::Typed("scatter_add", DType::F32);
     let swap = |pipeline| context.pipelines.lock().unwrap().insert(key, pipeline);
-    let native = swap(std::sync::Arc::new(super::MetalPipeline::from(fallback)));
+    let native = swap(fallback);
     let x = Tensor::ones([2], DType::F32, &METAL).unwrap();
     let ids = Tensor::zeros([4096], DType::I64, &METAL).unwrap();
     let src = Tensor::ones([4096], DType::F32, &METAL).unwrap();
