@@ -175,6 +175,20 @@ fn prod_at_zeros() {
 }
 
 #[test]
+fn prod_of_lines_of_every_short_length() {
+    // Lengths around powers of two, where the passes of the running products
+    // change in number, with zeros to divide by.
+    for n in 1..=9 {
+        let x = randn([2, n], 70 + n as u64);
+        let holes: Vec<bool> = (0..2 * n).map(|i| i == 1 || i == n + n / 2).collect();
+        let holes = Tensor::from_vec(holes, [2, n], &CPU).unwrap();
+        let x = x.masked_fill(&holes, 0.0).unwrap();
+        check_second_grad(|x| x[0].prod(1), &[x], 1e-4, 1e-6)
+            .unwrap_or_else(|e| panic!("{n}: {e}"));
+    }
+}
+
+#[test]
 fn matmul_and_shape_ops() {
     let cases: [(&str, Op); 12] = [
         ("matmul", |x| x[0].matmul(&x[1])),

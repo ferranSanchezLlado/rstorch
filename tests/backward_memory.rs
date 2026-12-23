@@ -1,7 +1,9 @@
 //! What a backward pass leaves allocated, measured with the counting allocator
 //! of the `testing` feature.
 //!
-//! The counters are process-wide, so the tests take turns.
+//! The counters are process-wide, so the tests take turns. The test harness
+//! still allocates now and then to report one, so exact counts are the least of
+//! several runs.
 
 use rstorch::prelude::*;
 use rstorch::testing::{CountingAllocator, allocation_stats, reset_allocation_stats};
@@ -16,6 +18,7 @@ fn take_turn() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+const RUNS: usize = 5;
 const LAYERS: usize = 16;
 const ELEMENTS: usize = 64 * 1024;
 const LAYER_BYTES: usize = ELEMENTS * size_of::<f32>();
@@ -111,13 +114,13 @@ fn a_default_backward_pays_nothing_for_differentiable_gradients() -> Result<()> 
         assert_eq!(grads.len(), 4);
         Ok((forward, backward))
     };
-    // Warm up whatever is initialized once.
-    counts()?;
-    let (forward, backward) = counts()?;
-    // What this step allocated before rules could be differentiated. Lower the
-    // numbers when it gets cheaper; a new op or kernel buffer may raise them,
-    // support for `with_create_graph` must not.
-    assert!(forward <= 687, "{forward} allocations in the forward pass");
+    let runs = (0..RUNS).map(|_| counts()).collect::<Result<Vec<_>>>()?;
+    let forward = runs.iter().map(|run| run.0).min().unwrap();
+    let backward = runs.iter().map(|run| run.1).min().unwrap();
+    // No more than this step allocated before rules could be differentiated.
+    // Lower the numbers when it gets cheaper; a new op or kernel buffer may
+    // raise them, support for `with_create_graph` must not.
+    assert!(forward <= 675, "{forward} allocations in the forward pass");
     assert!(
         backward <= 1159,
         "{backward} allocations in the backward pass"
@@ -127,11 +130,14 @@ fn a_default_backward_pays_nothing_for_differentiable_gradients() -> Result<()> 
 
 /// Bytes still live after `f`, whose result is dropped.
 fn leaked<T>(f: impl Fn() -> Result<T>) -> Result<usize> {
-    // The first run initializes what is kept for good.
-    drop(f()?);
-    let before = allocation_stats().live_bytes;
-    drop(f()?);
-    Ok(allocation_stats().live_bytes - before)
+    let mut least = usize::MAX;
+    for _ in 0..RUNS {
+        let before = allocation_stats().live_bytes;
+        drop(f()?);
+        let after = allocation_stats().live_bytes;
+        least = least.min(after.saturating_sub(before));
+    }
+    Ok(least)
 }
 
 #[test]
@@ -165,5 +171,21 @@ fn traced_gradients_release_their_graph_when_dropped() -> Result<()> {
         "{live} bytes behind a {} tensor",
         product.shape()
     );
+    Ok(())
+}
+
+#[test]
+fn a_traced_prod_gradient_is_not_quadratic() -> Result<()> {
+    let _turn = take_turn();
+    const N: usize = 4096;
+    let x = Tensor::ones([N], DType::F32, &Device::Cpu)?.traced()?;
+    let y = x.prod(0)?;
+    let before = allocation_stats().live_bytes;
+    reset_allocation_stats();
+    let grads = y.backward_with(&BackwardOptions::new().with_create_graph(true))?;
+    let copies = (allocation_stats().peak_bytes - before) / (N * size_of::<f32>());
+    assert_eq!(grads.wrt_input(&x)?.to_vec::<f32>()?, vec![1.0; N]);
+    // log₂ n is 12.
+    assert!(copies <= 40, "{copies} copies of the input at peak");
     Ok(())
 }

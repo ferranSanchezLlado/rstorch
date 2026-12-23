@@ -70,6 +70,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
+use crate::tensor::ops::elementwise::running;
 
 // ---------------------------------------------------------------------------
 // Shared plumbing
@@ -312,7 +313,7 @@ fn axis_reduce(
                     let g_kd = with_axis(g, axis, keepdim)?;
                     let xd = saved.get(ctx);
                     if ctx.creates_graph() {
-                        return Ok(vec![Some(g_kd.mul(&leave_one_out(op, &xd, axis)?)?)]);
+                        return Ok(vec![Some(g_kd.mul(&leave_one_out(&xd, axis)?)?)]);
                     }
                     let ones = xd.ones_like()?;
                     let zeros = xd.zeros_like()?;
@@ -345,19 +346,18 @@ fn axis_reduce(
 ///
 /// The zero-counting formula of the `prod` backward gives the right values, but
 /// not the right derivative at a zero: the entries it masks to zero there are
-/// not constant. Here each line of `n` becomes `n` lines that have a 1 in place
-/// of one element each, so nothing is divided and every order of derivative
-/// holds, for `n` times the memory.
-fn leave_one_out(op: &'static str, x: &Tensor, axis: usize) -> Result<Tensor> {
-    let last = x.rank() - 1;
-    let n = x.dims()[axis];
-    let lines = x.transpose(axis as isize, last as isize)?;
-    let at = Tensor::index_range(n, &x.device())?;
-    let diagonal = at.reshape([n, 1])?.eq(&at.reshape([1, n])?)?;
-    let one = Tensor::ones((), x.dtype(), &x.device())?;
-    let copies = diagonal.where_cond(&one, &lines.unsqueeze(last as isize)?)?;
-    axis_reduce(op, ReduceOp::Prod, &copies, last + 1, false)?
-        .transpose(axis as isize, last as isize)
+/// not constant. The product of everything before an element and everything
+/// after it divides nothing and masks nothing, so its derivatives of every
+/// order are right.
+fn leave_one_out(x: &Tensor, axis: usize) -> Result<Tensor> {
+    let ax = axis as isize;
+    let rest = x.dims()[axis] - 1;
+    let mut edge = x.dims().to_vec();
+    edge[axis] = 1;
+    let edge = Tensor::ones(edge, x.dtype(), &x.device())?;
+    let before = running(&x.narrow(ax, 0, rest)?, axis, false, Tensor::mul)?;
+    let after = running(&x.narrow(ax, 1, rest)?, axis, true, Tensor::mul)?;
+    Tensor::cat(&[&edge, &before], ax)?.mul(&Tensor::cat(&[&after, &edge], ax)?)
 }
 
 /// Reduce every axis to a rank-0 scalar, one axis at a time from the last to
@@ -748,6 +748,11 @@ impl Tensor {
     /// other elements at that one position and zero elsewhere. It is built
     /// from the product over the non-zero elements rather than as `prod / xᵢ`,
     /// which would be `0/0` exactly where the interesting answer is.
+    ///
+    /// Under [`with_create_graph`](crate::BackwardOptions::with_create_graph)
+    /// it is built from the products of the elements before and after each one
+    /// instead. That saves about `2·log₂ n` copies of the tensor for an axis of
+    /// length `n`, where the ordinary gradient saves none.
     ///
     /// ```
     /// use rstorch::{Device, Tensor};

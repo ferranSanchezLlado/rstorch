@@ -294,14 +294,27 @@ fn recorded_scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
 /// The passes run in the accumulation dtype. Their partial sums are not totals
 /// anyone asked for, and one of them can overflow `F16` where no total does.
 fn scan_by_doubling(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
+    let wide = x.detach().to_dtype(x.dtype().accumulation_dtype())?;
+    running(&wide, axis, reverse, Tensor::add)?.to_dtype(x.dtype())
+}
+
+/// The running total of the associative `combine` along `axis`, including each
+/// element itself and starting from the end when `reverse`, as recorded ops:
+/// `log₂ n` passes over `n` elements.
+pub(super) fn running(
+    x: &Tensor,
+    axis: usize,
+    reverse: bool,
+    combine: fn(&Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
     let n = x.dims()[axis];
     let ax = axis as isize;
-    let mut out = x.detach().to_dtype(x.dtype().accumulation_dtype())?;
+    let mut out = x.clone();
     let mut shift = 1;
     while shift < n {
         let front = out.narrow(ax, 0, n - shift)?;
         let back = out.narrow(ax, shift, n - shift)?;
-        let moved = front.add(&back)?;
+        let moved = combine(&front, &back)?;
         // The elements with nothing left to add stay as they are.
         out = if reverse {
             Tensor::cat(&[&moved, &out.narrow(ax, n - shift, shift)?], ax)?
@@ -310,7 +323,7 @@ fn scan_by_doubling(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
         };
         shift *= 2;
     }
-    out.to_dtype(x.dtype())
+    Ok(out)
 }
 
 impl Tensor {
