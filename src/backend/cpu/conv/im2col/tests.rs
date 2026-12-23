@@ -148,14 +148,52 @@ fn matches_the_generic_loops_at_the_edges() {
     assert_matches_the_generic_loops([2, 3, 0, 5], 2, &wide);
     assert_matches_the_generic_loops([2, 3, 5, 0], 2, &wide);
 
-    // Several strips per image, and more batch items than weight-grad groups.
+    // Several strips per image, strips that are pieces of one row (with and
+    // without steps between the columns they read), and more batch items than weight-grad groups.
     let strips = [1, 8, 66, 66];
     const { assert!(8 * 9 * 66 * 66 > STRIP) };
     assert_matches_the_generic_loops(strips, 2, &same);
+    for stride in [1, 3] {
+        let wide = params((1, 129), (1, stride), (0, 70), (1, 2));
+        assert_matches_the_generic_loops([1, 4, 2, 2048], 3, &wide);
+    }
     assert_matches_the_generic_loops([GROUPS + 9, 2, 5, 5], 3, &same);
     // A weight too large to give every group its own copy.
     const { assert!(90 * 90 * 9 * GROUPS > GROUPS_LEN) };
     assert_matches_the_generic_loops([2, 90, 3, 3], 90, &same);
+}
+
+/// The scratch a thread holds is bounded even when one output row of `col` is
+/// far over the budget, and the strips still visit every position once.
+#[test]
+fn a_strip_never_outgrows_its_budget() {
+    // The last one has a single column of `col` larger than the budget.
+    for (input, kernel) in [
+        ([1, 4, 3, 2048], (1, 257)),
+        ([1, 16, 80, 80], (3, 3)),
+        ([1, 1024, 1, 260], (1, 257)),
+    ] {
+        let p = params(kernel, (1, 1), (0, 0), (1, 1));
+        let weight = [1, input[1], kernel.0, kernel.1];
+        let geo = Conv2dGeometry::conv2d("conv2d", &input, &weight, &p).unwrap();
+        let unfold = Unfold::new(&geo);
+        assert!(unfold.rows * geo.out_h * geo.out_w > STRIP);
+
+        let image = vec![1.0f32; len(input)];
+        let mut buffer = Vec::new();
+        let mut next = 0;
+        for strip in unfold.strips() {
+            assert_eq!(unfold.start(&strip), next, "strips are consecutive");
+            next += strip.len();
+            unfold.columns(&image, &strip, &mut buffer);
+            assert!(
+                buffer.capacity() <= STRIP.max(unfold.rows),
+                "{input:?} {kernel:?}: {} elements of scratch",
+                buffer.capacity()
+            );
+        }
+        assert_eq!(next, geo.out_h * geo.out_w);
+    }
 }
 
 fn f32_storage(data: Vec<f32>) -> Storage {

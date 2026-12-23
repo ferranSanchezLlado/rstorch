@@ -12,13 +12,16 @@
 //! ```
 //!
 //! `col` repeats each input element up to `kernel_h · kernel_w` times, so it is
-//! built a strip of output rows at a time and never outgrows [`STRIP`]. A 1x1,
-//! stride-1, unpadded convolution is its own unfolding and skips the copy.
+//! built a strip at a time: some output rows, or part of one row when a whole
+//! row is too much. A strip holds at most [`STRIP`] elements, or a single
+//! column of `col` (one output channel's weights) where that alone is larger,
+//! and each thread holds one strip. A 1x1, stride-1, unpadded convolution is its
+//! own unfolding and skips the copy.
 //!
 //! Results are independent of the thread count: strips and batch groups are
-//! functions of the shape alone, and [`gemm`] makes the same promise for its
-//! own split (Accelerate excepted). The generic loops in the parent module are the reference these
-//! are tested against.
+//! functions of the shape alone, and [`gemm`] does not let its own split show
+//! (Accelerate excepted). The generic loops in the parent module are the
+//! reference these are tested against.
 
 use std::ops::Range;
 
@@ -26,7 +29,7 @@ use crate::backend::conv_geometry::Conv2dGeometry;
 use crate::backend::cpu::gemm::{BLAS, Dims, Mat, Out, Real, Threads, Write, gemm, splits_across};
 use crate::backend::parallel;
 
-/// Elements of `col` held at once: 1 MiB of f32, which stays in L2.
+/// Elements of `col` a thread holds at once: 1 MiB of f32, which stays in L2.
 const STRIP: usize = 1 << 18;
 
 /// Partial weight gradients summed at the end; see [`weight_grad`].
@@ -43,6 +46,40 @@ struct Span {
     step: usize,
 }
 
+impl Span {
+    /// The part of the span within the output columns `cols`, counted from
+    /// their start.
+    fn clip(&self, cols: &Range<usize>) -> Span {
+        let start = self.inside.start.max(cols.start);
+        let end = self.inside.end.min(cols.end);
+        if start >= end {
+            return Span {
+                inside: 0..0,
+                first: 0,
+                step: 1,
+            };
+        }
+        Span {
+            inside: start - cols.start..end - cols.start,
+            first: self.first + (start - self.inside.start) * self.step,
+            step: self.step,
+        }
+    }
+}
+
+/// The output positions whose columns of `col` are built together: whole rows,
+/// or a piece of a single one, so they are consecutive either way.
+struct Strip {
+    rows: Range<usize>,
+    cols: Range<usize>,
+}
+
+impl Strip {
+    fn len(&self) -> usize {
+        self.rows.len() * self.cols.len()
+    }
+}
+
 /// How one image unfolds into `col`.
 struct Unfold<'g> {
     geo: &'g Conv2dGeometry,
@@ -50,8 +87,8 @@ struct Unfold<'g> {
     rows: usize,
     /// One entry per kernel column.
     spans: Vec<Span>,
-    /// Output rows per strip.
-    strip: usize,
+    /// Output rows and columns per strip.
+    strip: (usize, usize),
     /// The image already is its unfolding.
     pointwise: bool,
 }
@@ -80,44 +117,52 @@ impl<'g> Unfold<'g> {
                 span
             })
             .collect();
-        let pointwise = geo.window() == 1
-            && (geo.out_h, geo.out_w) == (geo.in_h, geo.in_w)
-            && geo.source_h(0, 0) == Some(0)
-            && geo.source_w(0, 0) == Some(0);
+        let fits = (STRIP / rows.max(1)).max(1);
         Unfold {
             geo,
             rows,
             spans,
-            strip: (STRIP / (rows * geo.out_w).max(1)).clamp(1, geo.out_h),
-            pointwise,
+            strip: ((fits / geo.out_w).clamp(1, geo.out_h), fits.min(geo.out_w)),
+            pointwise: is_pointwise(geo),
         }
     }
 
-    fn strips(&self) -> impl Iterator<Item = Range<usize>> + use<> {
-        let (out_h, strip) = (self.geo.out_h, self.strip);
-        (0..out_h)
-            .step_by(strip)
-            .map(move |start| start..out_h.min(start + strip))
+    fn strips(&self) -> impl Iterator<Item = Strip> + use<> {
+        let ((rows, cols), out_h, out_w) = (self.strip, self.geo.out_h, self.geo.out_w);
+        (0..out_h).step_by(rows).flat_map(move |h| {
+            (0..out_w).step_by(cols).map(move |w| Strip {
+                rows: h..out_h.min(h + rows),
+                cols: w..out_w.min(w + cols),
+            })
+        })
+    }
+
+    /// The index of a strip's first position in the `out_h · out_w` map.
+    fn start(&self, strip: &Strip) -> usize {
+        strip.rows.start * self.geo.out_w + strip.cols.start
     }
 
     /// The kernel's shape for a strip: `out_channels × rows @ rows × columns`.
-    fn dims(&self, strip: &Range<usize>) -> Dims {
+    fn dims(&self, strip: &Strip) -> Dims {
         Dims {
             m: self.geo.out_channels,
             k: self.rows,
-            n: strip.len() * self.geo.out_w,
+            n: strip.len(),
         }
     }
 
     /// Visit a strip of `col` one output row at a time, in storage order:
     /// `visit(line, span)` gets the start of the input row it reads, or `None`
     /// in the vertical padding.
-    fn walk(&self, strip: &Range<usize>, mut visit: impl FnMut(Option<usize>, &Span)) {
+    fn walk(&self, strip: &Strip, mut visit: impl FnMut(Option<usize>, &Span)) {
         let geo = self.geo;
+        let spans: Vec<_> = (self.spans.iter())
+            .map(|span| span.clip(&strip.cols))
+            .collect();
         for ic in 0..geo.in_channels {
             for kh in 0..geo.kernel_h {
-                for span in &self.spans {
-                    for oh in strip.clone() {
+                for span in &spans {
+                    for oh in strip.rows.clone() {
                         let line = geo.source_h(oh, kh);
                         visit(line.map(|ih| (ic * geo.in_h + ih) * geo.in_w), span);
                     }
@@ -131,16 +176,16 @@ impl<'g> Unfold<'g> {
     fn columns<'a, T: Real>(
         &self,
         image: &'a [T],
-        strip: &Range<usize>,
+        strip: &Strip,
         buffer: &'a mut Vec<T>,
     ) -> Mat<'a, T> {
         let geo = self.geo;
         if self.pointwise {
-            return Mat::new(&image[strip.start * geo.in_w..], geo.in_h * geo.in_w, 1);
+            return Mat::new(&image[self.start(strip)..], geo.in_h * geo.in_w, 1);
         }
-        let columns = strip.len() * geo.out_w;
+        let columns = strip.len();
         buffer.resize(self.rows * columns, T::ZERO);
-        let mut out = buffer.chunks_exact_mut(geo.out_w);
+        let mut out = buffer.chunks_exact_mut(strip.cols.len());
         self.walk(strip, |line, span| {
             let row = out.next().expect("one buffer row per visit");
             let Some(line) = line else {
@@ -164,8 +209,8 @@ impl<'g> Unfold<'g> {
 
     /// The adjoint of [`columns`](Self::columns): add a strip back onto the
     /// input positions it was read from, dropping the padding.
-    fn fold<T: Real>(&self, buffer: &[T], strip: &Range<usize>, image: &mut [T]) {
-        let mut rows = buffer.chunks_exact(self.geo.out_w);
+    fn fold<T: Real>(&self, buffer: &[T], strip: &Strip, image: &mut [T]) {
+        let mut rows = buffer.chunks_exact(strip.cols.len());
         self.walk(strip, |line, span| {
             let row = rows.next().expect("one buffer row per visit");
             let Some(line) = line else { return };
@@ -182,6 +227,14 @@ impl<'g> Unfold<'g> {
             }
         });
     }
+}
+
+/// Whether the image already is its own unfolding.
+fn is_pointwise(geo: &Conv2dGeometry) -> bool {
+    geo.window() == 1
+        && (geo.out_h, geo.out_w) == (geo.in_h, geo.in_w)
+        && geo.source_h(0, 0) == Some(0)
+        && geo.source_w(0, 0) == Some(0)
 }
 
 /// Whether any window reaches into the zero padding.
@@ -242,7 +295,7 @@ pub(super) fn forward<T: Real>(input: &[T], weight: &[T], geo: &Conv2dGeometry) 
         for strip in unfold.strips() {
             let col = unfold.columns(&input[n * image..][..image], &strip, buffer);
             let out = Out {
-                data: &mut item[strip.start * geo.out_w..],
+                data: &mut item[unfold.start(&strip)..],
                 rs: map,
                 count: 1,
             };
@@ -271,7 +324,7 @@ pub(super) fn input_grad<T: Real>(grad: &[T], weight: &[T], geo: &Conv2dGeometry
         for strip in unfold.strips() {
             let Dims { m, k, n: columns } = unfold.dims(&strip);
             let g = Mat::new(
-                &grad[n * geo.out_channels * map + strip.start * geo.out_w..],
+                &grad[n * geo.out_channels * map + unfold.start(&strip)..],
                 map,
                 1,
             );
@@ -281,7 +334,7 @@ pub(super) fn input_grad<T: Real>(grad: &[T], weight: &[T], geo: &Conv2dGeometry
                 n: columns,
             };
             let (data, rs) = if unfold.pointwise {
-                (&mut item[strip.start * geo.out_w..], map)
+                (&mut item[unfold.start(&strip)..], map)
             } else {
                 buffer.resize(k * columns, T::ZERO);
                 (&mut buffer[..], columns)
@@ -319,7 +372,7 @@ pub(super) fn weight_grad<T: Real>(grad: &[T], input: &[T], geo: &Conv2dGeometry
                 let Dims { m, k, n: columns } = unfold.dims(&strip);
                 let col = unfold.columns(&input[n * image..][..image], &strip, &mut buffer);
                 let g = Mat::new(
-                    &grad[n * geo.out_channels * map + strip.start * geo.out_w..],
+                    &grad[n * geo.out_channels * map + unfold.start(&strip)..],
                     map,
                     1,
                 );
