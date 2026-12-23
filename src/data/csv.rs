@@ -16,7 +16,8 @@ use std::path::Path;
 ///
 /// The format is RFC 4180: comma-separated, with `"quoted"` fields that may
 /// contain commas, line breaks and doubled quotes. Lines may end in `\n` or
-/// `\r\n`, and blank ones are skipped. There is no support for missing values
+/// `\r\n`, and blank ones are skipped. Spaces around a name or a number do not
+/// count. There is no support for missing values
 /// or text columns: every cell must be a finite number.
 ///
 /// ```
@@ -83,19 +84,26 @@ impl CsvDataset {
             });
         }
         let mut records = records(text.trim_start_matches('\u{feff}'))?.into_iter();
-        let header = records
+        let header: Vec<String> = records
             .next()
             .ok_or_else(|| Error::data("the CSV has no header"))?
-            .fields;
-        let mut matches = (0..header.len()).filter(|&column| header[column] == target);
+            .fields
+            .iter()
+            .map(|name| name.trim().to_string())
+            .collect();
+        let mut matches = (0..header.len()).filter(|&column| header[column] == target.trim());
         let (Some(target_column), None) = (matches.next(), matches.next()) else {
             return Err(Error::data(format!(
-                "the CSV header must name the target column `{target}` exactly once, got {header:?}"
+                "the CSV header must name the target column `{target}` exactly once among its {} \
+                 columns",
+                header.len()
             )));
         };
 
         let rows = records.len();
-        let mut features = Vec::with_capacity(rows * (header.len() - 1));
+        // Grown as rows prove to be as long as the header, whose length alone
+        // says nothing about how much data there is.
+        let mut features = Vec::new();
         let mut classes = Vec::new();
         let mut values = Vec::new();
         for Record { line, fields } in records {
@@ -110,7 +118,7 @@ impl CsvDataset {
                 let cell = field.trim();
                 let bad = |kind| {
                     Error::data(format!(
-                        "CSV line {line}, column `{}`: `{cell}` is not {kind}",
+                        "CSV line {line}, column `{}`: `{cell:.40}` is not {kind}",
                         header[column]
                     ))
                 };
@@ -205,7 +213,9 @@ fn records(text: &str) -> Result<Vec<Record>> {
                         }
                     }
                 }
-                if chars.peek() == Some(&'\r') {
+                // Part of the line break, if that is what follows.
+                let mut ahead = chars.clone();
+                if ahead.next() == Some('\r') && matches!(ahead.next(), Some('\n') | None) {
                     chars.next();
                 }
             } else {
@@ -262,14 +272,14 @@ mod tests {
                 vec!["y"],
             ]
         );
-        for malformed in ["\"open", "a\"b", "\"a\"b"] {
+        for malformed in ["\"open", "a\"b", "\"a\"b", "\"a\"\r,b"] {
             assert!(records(malformed).is_err(), "{malformed}");
         }
     }
 
     #[test]
     fn the_target_can_be_any_column_and_either_kind() {
-        let text = "\u{feff}y,\"a, b\",c\r\n1, 2.5 ,3e1\r\n-4,\"5\",6\r\n";
+        let text = "\u{feff}y,\"a, b\", c \r\n1, 2.5 ,3e1\r\n-4,\"5\",6\r\n";
         let ds = CsvDataset::parse(text, "y", DType::F32, &CPU).unwrap();
         assert_eq!(ds.feature_names(), ["a, b", "c"]);
         let (x, y) = ds.batch(&[0, 1]).unwrap();
@@ -295,6 +305,9 @@ mod tests {
         assert!(error("x,z\n1,2\n").contains("exactly once"));
         assert!(error("y,y\n1,2\n").contains("exactly once"));
         assert!(error("").contains("no header"));
+        // Rows times columns would be terabytes, for a file of 6 MB.
+        let wide = format!("{}y\n{}", ",".repeat(2_000_000), "1\n".repeat(2_000_000));
+        assert!(error(&wide).contains("line 2 has 1 fields"));
         assert!(CsvDataset::parse("y\n1\n", "y", DType::Bool, &CPU).is_err());
     }
 }

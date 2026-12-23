@@ -64,10 +64,15 @@ impl TextLineDataset {
     }
 
     /// Splits `text` into lines as [`str::lines`] does: at `\n` or `\r\n`,
-    /// neither of which is part of the item. Blank lines are items too.
+    /// neither of which is part of the item. Blank lines are items too, and a
+    /// byte order mark at the start is not text.
     pub fn from_text(text: &str) -> TextLineDataset {
         TextLineDataset {
-            lines: text.lines().map(str::to_string).collect(),
+            lines: text
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .map(str::to_string)
+                .collect(),
         }
     }
 
@@ -97,5 +102,18 @@ impl Dataset for TextLineDataset {
             .iter()
             .map(|&index| self.lines[index].clone())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_exclude_their_endings_and_a_byte_order_mark() {
+        let ds = TextLineDataset::from_text("\u{feff}a\r\n\nb");
+        assert_eq!(ds.lines(), ["a", "", "b"]);
+        assert_eq!(ds.batch(&[2, 0]).unwrap(), ["b", "a"]);
+        assert!(ds.batch(&[3]).is_err());
     }
 }
