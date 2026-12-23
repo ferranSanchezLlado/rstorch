@@ -189,12 +189,11 @@ pub use mode::Mode;
 pub use norm::{BatchNorm2d, LayerNorm, RMSNorm};
 pub use pool::{AvgPool2d, Flatten, Identity, MaxPool2d};
 // Shared with the typed normalization wrappers (`typed::nn::norm`), the only
-// consumers outside `nn::norm` itself.
+// consumers outside `nn::norm` itself and the table of operations under test.
+#[cfg(any(test, feature = "typed"))]
+pub(crate) use norm::{batch_norm2d_forward, layer_norm_forward, rms_norm_forward};
 #[cfg(feature = "typed")]
-pub(crate) use norm::{
-    batch_norm2d_forward, check_eps, check_momentum, check_normalized_shape, check_suffix,
-    layer_norm_forward, rms_norm_forward,
-};
+pub(crate) use norm::{check_eps, check_momentum, check_normalized_shape, check_suffix};
 pub use param::Param;
 pub use recurrent::{
     Gru, GruCell, Lstm, LstmCell, LstmState, RecurrentConfig, RecurrentInput, Rnn, RnnCell,

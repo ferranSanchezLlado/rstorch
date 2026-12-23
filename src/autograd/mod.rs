@@ -437,6 +437,8 @@ where
     if parents.iter().all(Option::is_none) {
         return output;
     }
+    #[cfg(test)]
+    RECORDED.with_borrow_mut(|log| log.extend([op]));
     let backward = build(&BackwardCtx {
         parents: &parents,
         wanted: None,
@@ -449,6 +451,21 @@ where
         backward: Some(Box::new(backward)),
     });
     Tensor::from_parts_traced(output.storage().clone(), output.layout().clone(), node)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The names of the ops recorded on this thread.
+    static RECORDED: RefCell<std::collections::BTreeSet<&'static str>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// The names of the ops that `f` records.
+#[cfg(test)]
+pub(crate) fn recorded_during(f: impl FnOnce()) -> std::collections::BTreeSet<&'static str> {
+    RECORDED.take();
+    f();
+    RECORDED.take()
 }
 
 /// The engine half of [`Tensor::with_gradient`] and its differentiable sibling:

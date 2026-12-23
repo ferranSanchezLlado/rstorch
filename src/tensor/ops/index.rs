@@ -923,32 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn index_select_backward_matches_finite_differences() {
-        // Out of order, and row 1 is never selected — its gradient is checked
-        // against zero, not skipped.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [3, 2]);
-        let idx = ids(&[2, 0], [2]);
-        crate::testing::check_grad(
-            |inputs| wsum(&inputs[0].index_select(0, &idx)?),
-            &[x],
-            EPS,
-            TOL,
-        )
-        .unwrap();
-
-        // Selecting along a trailing axis, where the gathered stride is 1.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [2, 3]);
-        let idx = ids(&[2, 0, 2], [3]);
-        crate::testing::check_grad(
-            |inputs| wsum(&inputs[0].index_select(1, &idx)?),
-            &[x],
-            EPS,
-            TOL,
-        )
-        .unwrap();
-    }
-
-    #[test]
     fn index_select_backward_accumulates_repeated_indices() {
         // Row 1 twice, under *different* weights (0.25 and 0.75): its
         // gradient is their sum, 1.0. A backward that overwrote instead of
@@ -973,22 +947,6 @@ mod tests {
             .unwrap();
         let g = grads.wrt_input(&traced).unwrap().to_vec::<f32>().unwrap();
         assert_eq!(g, vec![0.0, 1.0, 1.25]);
-    }
-
-    #[test]
-    fn gather_backward_matches_finite_differences() {
-        // Repeated column indices inside a row: the scatter-add has to sum
-        // two cotangents into the same source element.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [2, 3]);
-        let idx = ids(&[2, 0, 2, 1, 1, 1], [2, 3]);
-        crate::testing::check_grad(|inputs| wsum(&inputs[0].gather(1, &idx)?), &[x], EPS, TOL)
-            .unwrap();
-
-        // …and along the leading axis, with a narrower index than the source.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [3, 2]);
-        let idx = ids(&[2, 0, 2, 2], [2, 2]);
-        crate::testing::check_grad(|inputs| wsum(&inputs[0].gather(0, &idx)?), &[x], EPS, TOL)
-            .unwrap();
     }
 
     // ------------------------------------------------------------------

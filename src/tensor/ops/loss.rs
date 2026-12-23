@@ -412,7 +412,6 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::shape::Shape;
-    use crate::testing::check_grad;
 
     const CPU: Device = Device::Cpu;
 
@@ -611,8 +610,8 @@ mod tests {
 
     // ------------------------------------------------------------------
     // Backward helpers: these tests exercise the value-level functions the
-    // backward closures are made of. The finite-difference cases that check
-    // the closures end to end are further down.
+    // backward closures are made of. The table in `testing::ops` checks the
+    // closures end to end.
     // ------------------------------------------------------------------
 
     /// Rebuild what `cross_entropy_impl` captures, for a batch with no
@@ -680,45 +679,5 @@ mod tests {
             .to_vec::<f32>()
             .unwrap();
         assert_eq!(grad, vec![1.5, -3.0, 0.75, 0.0]);
-    }
-
-    // ------------------------------------------------------------------
-    // Backward: finite differences against the single `check_grad` harness.
-    // ------------------------------------------------------------------
-
-    const EPS: f64 = 1e-3;
-    const TOL: f64 = 1e-4;
-
-    #[test]
-    fn grad_cross_entropy() {
-        let logits = t(&[0.5, -1.0, 2.0, 0.25, 1.5, -0.75], [2, 3]);
-        let y = labels(&[2, 0]);
-        check_grad(
-            |xs| xs[0].cross_entropy(&y),
-            std::slice::from_ref(&logits),
-            EPS,
-            TOL,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn grad_cross_entropy_ignore_index_is_zero_on_ignored_rows() {
-        let logits = t(&[0.5, -1.0, 2.0, 0.25, 1.5, -0.75], [2, 3]);
-        let y = labels(&[1, -100]);
-        check_grad(
-            |xs| xs[0].cross_entropy_ignore_index(&y, -100),
-            std::slice::from_ref(&logits),
-            EPS,
-            TOL,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn grad_mse_loss_flows_to_both_operands() {
-        let pred = t(&[1.0, -2.0, 0.5, 3.0], [2, 2]);
-        let target = t(&[0.25, 1.0, -1.5, 2.0], [2, 2]);
-        check_grad(|xs| xs[0].mse_loss(&xs[1]), &[pred, target], EPS, TOL).unwrap();
     }
 }

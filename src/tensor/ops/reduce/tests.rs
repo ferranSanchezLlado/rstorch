@@ -910,70 +910,6 @@ fn fd(f: impl Fn(&[Tensor]) -> Result<Tensor>, x: &Tensor) {
     check_grad(f, std::slice::from_ref(x), EPS, TOL).unwrap();
 }
 
-#[test]
-fn grad_sum_and_mean() {
-    let x = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].sum(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].mean(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].sum_all(), &x);
-    fd(|xs| xs[0].mean_all(), &x);
-
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].sum_keepdim(1)?.mul(&wk)?.sum_all(), &x);
-    fd(|xs| xs[0].mean_keepdim(-1)?.mul(&wk)?.sum_all(), &x);
-}
-
-#[test]
-fn grad_max_and_min_route_to_the_winners() {
-    // Distinct values: the cotangent goes to exactly one element per line
-    // (finite differences agree only away from ties).
-    let x = t(&[1.0, 5.0, 3.0, 4.0, 0.5, 2.0], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].max(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].min(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].max_all(), &x);
-    fd(|xs| xs[0].min_all(), &x);
-
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].max_keepdim(1)?.mul(&wk)?.sum_all(), &x);
-}
-
-#[test]
-fn grad_var_and_std() {
-    let x = t(&[1.0, 2.0, 4.0, 8.0, 3.0, 5.0], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].var(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].std(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].var_all(), &x);
-    fd(|xs| xs[0].std_all(), &x);
-}
-
-#[test]
-fn grad_softmax_and_log_softmax() {
-    let x = t(&[0.3, -1.2, 2.0, 0.7, 1.1, -0.4], [2, 3]);
-    let w = weights(&[2, 3]);
-    fd(|xs| xs[0].softmax(-1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].log_softmax(-1)?.mul(&w)?.sum_all(), &x);
-    // Along the leading axis too.
-    fd(|xs| xs[0].softmax(0)?.mul(&w)?.sum_all(), &x);
-}
-
-#[test]
-fn grad_prod_matches_finite_differences_away_from_zero() {
-    // No element is zero, so a central difference is meaningful and the
-    // leave-one-out product is finite and non-degenerate in every slot.
-    let x = t(&[1.5, -2.0, 0.5, 3.0, -1.25, 2.5], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].prod(1)?.mul(&w)?.sum_all(), &x);
-    let w0 = weights(&[3]);
-    fd(|xs| xs[0].prod(0)?.mul(&w0)?.sum_all(), &x);
-    fd(|xs| xs[0].prod_all(), &x);
-
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].prod_keepdim(1)?.mul(&wk)?.sum_all(), &x);
-}
-
 /// `∂∏/∂xₖ = ∏_{j≠k} xⱼ`, which is finite everywhere — a product is
 /// multilinear — including at a zero, where it is generally *not* zero.
 /// Computing it as `∏/xₖ` is `0/0` exactly there, so the leave-one-out
@@ -1011,25 +947,6 @@ fn grad_prod_builds_the_leave_one_out_product_at_a_zero() {
         grad(&t(&[2.0, 0.0], [1, 2]), |x| x.prod_keepdim(1)),
         vec![0.0, 2.0]
     );
-}
-
-#[test]
-fn grad_norm_flows_through_its_composition() {
-    // Every element away from zero: `|x|` has a kink there and the p-norm
-    // inherits it, so finite differences need to stay off it.
-    let x = t(&[1.5, -2.0, 0.5, 3.0, -1.25, 2.5], [2, 3]);
-    let w = weights(&[2]);
-    // p = 2 (mul + sum + sqrt) and p = 1 (abs + sum): the two special-cased
-    // routes that never touch `pow`.
-    fd(|xs| xs[0].norm(1, 2.0)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].norm(1, 1.0)?.mul(&w)?.sum_all(), &x);
-    // …and a `p` that does, twice: `|x|^p` and then the outer `^(1/p)`.
-    fd(|xs| xs[0].norm(1, 3.0)?.mul(&w)?.sum_all(), &x);
-
-    let w0 = weights(&[3]);
-    fd(|xs| xs[0].norm(0, 2.0)?.mul(&w0)?.sum_all(), &x);
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].norm_keepdim(-1, 2.0)?.mul(&wk)?.sum_all(), &x);
 }
 
 /// `√` has an infinite slope at zero, but the norm of a zero line and the

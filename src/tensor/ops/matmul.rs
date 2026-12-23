@@ -459,42 +459,6 @@ mod tests {
     const TOL: f64 = 1e-4;
 
     #[test]
-    fn grad_matmul_2d() {
-        let a = iota([2, 3]);
-        let b = iota([3, 2]);
-        for flat in 0..4 {
-            check_grad(
-                move |xs| pick(&xs[0].matmul(&xs[1])?, flat),
-                &[a.clone(), b.clone()],
-                EPS,
-                TOL,
-            )
-            .unwrap();
-        }
-    }
-
-    #[test]
-    fn grad_matmul_batched() {
-        let a = iota([2, 2, 3]);
-        let b = iota([2, 3, 2]);
-        check_grad(|xs| pick(&xs[0].matmul(&xs[1])?, 5), &[a, b], EPS, TOL).unwrap();
-    }
-
-    #[test]
-    fn grad_matmul_broadcast_batch_is_summed_back() {
-        // The lhs is a bare matrix reused across the batch: its gradient is
-        // the sum over the batch axis (the `sum_to` path).
-        let a = iota([2, 3]);
-        let b = iota([2, 3, 2]);
-        check_grad(|xs| pick(&xs[0].matmul(&xs[1])?, 3), &[a, b], EPS, TOL).unwrap();
-
-        // …and symmetrically, with a size-1 batch axis on the right.
-        let a = iota([2, 2, 3]);
-        let b = iota([1, 3, 2]);
-        check_grad(|xs| pick(&xs[0].matmul(&xs[1])?, 6), &[a, b], EPS, TOL).unwrap();
-    }
-
-    #[test]
     fn grad_matmul_through_a_transposed_operand() {
         // The `Linear` spelling `x @ wᵀ`: the transpose's backward and the
         // matmul's must compose.
