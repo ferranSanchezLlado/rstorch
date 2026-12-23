@@ -784,10 +784,6 @@ fn known_bug(device: Device, case: &Case) -> Option<&'static str> {
             Call::ArgReduce(..) if on_metal && x.host.dtype() == DType::F16 => {
                 any_float(x, f64::is_nan).then_some("the F16 kernel does not recognise a NaN")
             }
-            Call::Unary(UnaryOp::Tanh) if on_metal => {
-                any_float(x, |v| v.is_finite() && v.abs() > 40.0)
-                    .then_some("Metal's tanh overflows long before infinity")
-            }
             _ => None,
         };
     }
@@ -2461,13 +2457,6 @@ fn push_known_bugs(cases: &mut Vec<Case>) {
             vec![reduceds(DType::F16, &[2], &[1.0, f32::NAN])],
         );
     }
-    for dtype in [DType::F16, DType::F32] {
-        push(
-            &format!("unary.Tanh.{dtype}.large"),
-            Call::Unary(UnaryOp::Tanh),
-            vec![floats(dtype, &[4], &[44.0, -44.0, 88.0, -88.0])],
-        );
-    }
     push(
         "reduce.Prod.f32.seesaw",
         Call::Reduce(ReduceOp::Prod, 0),
@@ -2748,6 +2737,14 @@ fn push_non_finite(cases: &mut Vec<Case>) {
             format!("unary.{op:?}.f32.non_finite"),
             Call::Unary(op),
             vec![f32s(&[2, 4], &NAN_A)],
+        ));
+    }
+    // Far below infinity, where a quotient of exponentials already overflows.
+    for dtype in FLOATS {
+        cases.push(Case::new(
+            format!("unary.Tanh.{dtype}.large"),
+            Call::Unary(UnaryOp::Tanh),
+            vec![floats(dtype, &[4], &[44.0, -44.0, 88.0, -1e4])],
         ));
     }
     for op in CMP_OPS {
