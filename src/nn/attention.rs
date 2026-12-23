@@ -107,6 +107,18 @@ pub fn scaled_dot_product_attention(
     v: &Tensor,
     mask: Option<&Tensor>,
 ) -> Result<Tensor> {
+    attention_with(q, k, v, mask, Ok)
+}
+
+/// [`scaled_dot_product_attention`] with `on_weights` applied to the softmax
+/// output before it meets the values, which is where attention dropout goes.
+pub(crate) fn attention_with(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    on_weights: impl FnOnce(Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
     const OP: &str = "scaled_dot_product_attention";
     for (name, t) in [("q", q), ("k", k), ("v", v)] {
         if t.rank() < 2 {
@@ -158,7 +170,7 @@ pub fn scaled_dot_product_attention(
         None => scores,
     };
     // The softmax is over the *key* axis: each query's weights sum to one.
-    scores.softmax(-1)?.matmul(v)
+    on_weights(scores.softmax(-1)?)?.matmul(v)
 }
 
 /// The last two dimensions of a rank ≥ 2 tensor (`seq`, `dim`).

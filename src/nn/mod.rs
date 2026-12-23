@@ -175,6 +175,7 @@ pub use activation::{Gelu, GeluTanh, Relu};
 pub use attention::{AttentionInput, MultiHeadAttention, scaled_dot_product_attention};
 // The head axis motion, shared with the typed attention wrapper
 // (`typed::nn::attention`), which splits and merges heads identically.
+pub(crate) use attention::attention_with;
 #[cfg(feature = "typed")]
 pub(crate) use attention::{merge_heads, split_heads};
 pub use conv::Conv2d;

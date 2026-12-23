@@ -114,6 +114,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   outside the crate.
 - `Tensor::gelu_tanh` and the `nn::GeluTanh` layer: the `tanh` approximation of
   GELU that GPT-2 uses, PyTorch's `gelu(approximate="tanh")`.
+- `TransformerConfig` options for attention biases, an output layer tied to the
+  token embedding, the activation (`models::Activation`), and dropout on the
+  embeddings, the attention weights and the residual branches. The defaults are
+  the model of 1.0.0, and such a model is still saved as a file 1.0.0 can load.
+  A checkpoint of any other is refused by 1.0.0 with "unsupported transformer
+  config version 2".
 
 ### Changed
 
