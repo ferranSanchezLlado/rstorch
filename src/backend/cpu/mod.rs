@@ -4,8 +4,9 @@
 //! One module per kernel family: `host`, `elementwise`, `reduce`, `matmul`,
 //! `index`, `conv`, and `fused`. `acc` holds the wide-accumulator traits every
 //! one of those families shares, `gemm` the f32/f64 matrix multiply under both
-//! `matmul` and `conv`, and `dispatch` the single runtime-dtype dispatch they
-//! all route through; `backend/parallel.rs` is the rayon switch.
+//! `matmul` and `conv`, `runs` the walk over strided views, `erf` the error
+//! function and GELU, and `dispatch` the single runtime-dtype dispatch they all
+//! route through; `backend/parallel.rs` is the rayon switch.
 
 use crate::backend::View;
 use crate::storage::{CpuStorage, Storage};
@@ -14,12 +15,16 @@ pub(crate) mod acc;
 pub(crate) mod conv;
 pub(crate) mod dispatch;
 pub(crate) mod elementwise;
+mod erf;
 pub(crate) mod fused;
 mod gemm;
 pub(crate) mod host;
 pub(crate) mod index;
 pub(crate) mod matmul;
 pub(crate) mod reduce;
+mod runs;
+#[cfg(test)]
+mod testkit;
 
 /// Borrow the [`CpuStorage`] behind a view.
 ///

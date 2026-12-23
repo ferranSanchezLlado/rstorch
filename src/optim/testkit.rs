@@ -287,6 +287,7 @@ pub(crate) fn assert_state_left_behind_by_a_conversion_is_refused<R: Rule>(
     build: impl Fn() -> Engine<R>,
 ) {
     type Convert = fn(&Tensor) -> Result<Tensor>;
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(unused_mut))]
     let mut conversions: Vec<Convert> = vec![|t| t.to_dtype(DType::F64)];
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if t(&[1.0]).to_device(&Device::Metal(0)).is_ok() {

@@ -8,6 +8,7 @@
 use super::cpu_storage;
 use crate::backend::cpu::acc::{FloatAcc, NumAcc};
 use crate::backend::cpu::dispatch::{CpuElement, CpuFloat, dispatch_float};
+use crate::backend::cpu::host::{dense_elements, transfer_out};
 use crate::backend::{FusedOp, View};
 use crate::dtype::{DType, Element};
 use crate::error::{Error, Result};
@@ -27,12 +28,51 @@ pub(crate) fn fused(op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result
     match op {
         FusedOp::Softmax => softmax(inputs, scalars).map(|output| vec![output]),
         FusedOp::LayerNorm => layer_norm(inputs, scalars),
-        FusedOp::SgdStep => sgd_step(inputs, scalars),
-        FusedOp::AdamStep => adam_step(inputs, scalars),
+        FusedOp::SgdStep | FusedOp::AdamStep => optimizer_step(op, inputs, scalars),
     }
 }
 
-fn sgd_step(inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
+fn optimizer_step(op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
+    validate_optimizer_step(op, inputs, scalars)?;
+    // The caller still holds these buffers, so the update moves to copies.
+    let mut state: Vec<Storage> = inputs[2..]
+        .iter()
+        .map(|view| Storage::Cpu(transfer_out(*view)))
+        .collect();
+    let next = run_optimizer_step(op, inputs[0], inputs[1], &mut state, scalars);
+    let mut outputs = vec![next];
+    outputs.append(&mut state);
+    Ok(outputs)
+}
+
+/// An `SgdStep` or `AdamStep` that advances `state` where it lies and returns
+/// the new parameter.
+///
+/// `state` holds what [`fused`] takes after the gradient, as contiguous buffers
+/// of the parameter's shape. A buffer something else also holds is replaced by
+/// an advanced copy, never written to. An error leaves all of them as they were.
+pub(crate) fn optimizer_step_in_place(
+    op: FusedOp,
+    param: View<'_>,
+    grad: View<'_>,
+    state: &mut Vec<Storage>,
+    scalars: &[f64],
+) -> Result<Storage> {
+    let dense = Layout::contiguous(param.layout().shape().clone())?;
+    let mut inputs = vec![param, grad];
+    inputs.extend(state.iter().map(|buffer| View::new(buffer, &dense)));
+    validate_optimizer_step(op, &inputs, scalars)?;
+    Ok(run_optimizer_step(op, param, grad, state, scalars))
+}
+
+/// Everything that can fail in an optimizer step, before anything is written.
+fn validate_optimizer_step(op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<()> {
+    if op == FusedOp::AdamStep {
+        const OP: &str = "fused_adam_step";
+        require_encoding(OP, inputs, 4, scalars, 8)?;
+        validate_optimizer_views(OP, inputs, 2)?;
+        return crate::optim::validate::adam_scalars(OP, scalars, inputs[0].dtype());
+    }
     const OP: &str = "fused_sgd_step";
     if !(inputs.len() == 2 || inputs.len() == 3) || scalars.len() != 3 {
         return invalid_encoding(OP, inputs, scalars, "2 or 3", 3);
@@ -41,133 +81,130 @@ fn sgd_step(inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
         unreachable!("arity validated")
     };
     validate_optimizer_views(OP, inputs, 2)?;
-    crate::optim::validate::sgd_scalars(OP, *lr, *momentum, *weight_decay, inputs[0].dtype())?;
-    if inputs.len() == 3
-        && crate::optim::validate::effective_scalar(*momentum, inputs[0].dtype()) == 0.0
-    {
+    let dtype = inputs[0].dtype();
+    crate::optim::validate::sgd_scalars(OP, *lr, *momentum, *weight_decay, dtype)?;
+    if inputs.len() == 3 && crate::optim::validate::effective_scalar(*momentum, dtype) == 0.0 {
         return Err(Error::InvalidArg {
             op: OP,
             msg: "a velocity input requires non-zero momentum".to_owned(),
         });
     }
+    Ok(())
+}
 
-    let param = cpu_storage(inputs[0]);
-    let grad = cpu_storage(inputs[1]);
-    let velocity = inputs.get(2).map(|view| cpu_storage(*view));
-    dispatch_float!(inputs[0].dtype(), E => {
-        // The guard above rejects a velocity operand under zero momentum, so
-        // whenever one is supplied the step returns a velocity as well.
-        let velocity = velocity.map(|state| (E::acc_slice(state), inputs[2].layout()));
-        let (param, velocity) = sgd_generic::<E>(
-            E::slice(param),
-            inputs[0].layout(),
-            E::slice(grad),
-            inputs[1].layout(),
-            velocity,
-            E::scalar(*lr),
-            E::scalar(*momentum),
-            E::scalar(*weight_decay),
-        );
-        let mut outputs = vec![E::storage(param)];
-        if let Some(velocity) = velocity {
-            outputs.push(E::acc_storage(velocity));
+/// Run a validated step. A first momentum step pushes the velocity it starts.
+fn run_optimizer_step(
+    op: FusedOp,
+    param: View<'_>,
+    grad: View<'_>,
+    state: &mut Vec<Storage>,
+    scalars: &[f64],
+) -> Storage {
+    dispatch_float!(param.dtype(), E => {
+        let param = dense_elements(E::slice(cpu_storage(param)), param.layout());
+        let grad = dense_elements(E::slice(cpu_storage(grad)), grad.layout());
+        let mut buffers = state.iter_mut().map(|buffer| match buffer {
+            Storage::Cpu(buffer) => &mut E::acc_slice_mut(buffer)[..param.len()],
+            _ => unreachable!("validated to be on the parameter's device"),
+        });
+        if op == FusedOp::AdamStep {
+            let (Some(first), Some(second)) = (buffers.next(), buffers.next()) else {
+                unreachable!("arity validated")
+            };
+            return E::storage(adam_generic::<E>(&param, &grad, first, second, scalars));
         }
-        Ok(outputs)
+        let (next, velocity) = sgd_generic::<E>(&param, &grad, buffers.next(), scalars);
+        state.extend(velocity.map(E::acc_storage));
+        E::storage(next)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sgd_generic<E: Element>(
+/// One SGD step over dense operands: advances a running velocity in place, and
+/// returns the new parameter and the velocity a first momentum step starts.
+fn sgd_generic<E: CpuFloat>(
     param: &[E],
-    param_layout: &Layout,
     grad: &[E],
-    grad_layout: &Layout,
-    velocity: Option<(&[E::Acc], &Layout)>,
-    lr: E::Acc,
-    momentum: E::Acc,
-    weight_decay: E::Acc,
+    velocity: Option<&mut [E::Acc]>,
+    scalars: &[f64],
 ) -> (Vec<E>, Option<Vec<E::Acc>>)
 where
     E::Acc: FloatAcc,
 {
-    let use_momentum = momentum != E::Acc::ZERO;
-    let len = param_layout.num_elements();
-    let dense = param_layout.is_contiguous()
-        && grad_layout.is_contiguous()
-        && velocity.is_none_or(|(_, layout)| layout.is_contiguous());
-    // Contiguous parameter/gradient/state buffers are the normal optimizer
-    // case. Avoiding offset_for_linear here removes one div+rem walk per
-    // operand while leaving the strided fallback and its cost model intact.
-    let step = |logical: usize| -> (E, E::Acc) {
-        let param_index = if dense {
-            logical
-        } else {
-            offset_for_linear(param_layout, logical)
-        };
-        let grad_index = if dense {
-            logical
-        } else {
-            offset_for_linear(grad_layout, logical)
-        };
-        let p = param[param_index].to_acc();
-        let grad = grad[grad_index].to_acc();
-        let g = if weight_decay != E::Acc::ZERO {
-            grad + p * weight_decay
-        } else {
-            grad
-        };
-        let direction = if let Some((values, layout)) = velocity {
-            let index = if dense {
-                logical
-            } else {
-                offset_for_linear(layout, logical)
-            };
-            values[index] * momentum + g
-        } else {
-            g
-        };
-        (E::from_acc(p - direction * lr), direction)
+    let &[lr, momentum, weight_decay] = scalars else {
+        unreachable!("arity validated")
     };
+    let [lr, momentum, weight_decay] = [lr, momentum, weight_decay].map(E::scalar);
+    let decays = weight_decay != E::Acc::ZERO;
+    let len = param.len();
+    let mut next = vec![E::ZERO; len];
 
-    let zero_param = E::from_acc(E::Acc::ZERO);
-    if use_momentum {
-        let mut next_param = vec![zero_param; len];
-        let mut next_velocity = vec![E::Acc::ZERO; len];
-        crate::backend::parallel::for_each_row_mut2(
-            len,
-            (&mut next_param, 1),
-            (&mut next_velocity, 1),
-            OPTIMIZER_STEP_COST,
-            |base, params, velocities| {
-                for ((slot, vel), logical) in
-                    params.iter_mut().zip(velocities.iter_mut()).zip(base..)
-                {
-                    (*slot, *vel) = step(logical);
-                }
-            },
-        );
-        (next_param, Some(next_velocity))
-    } else {
-        let next_param = crate::backend::parallel::build(
-            len,
-            zero_param,
+    if momentum == E::Acc::ZERO {
+        crate::backend::parallel::for_each_window_mut(
+            &mut next,
             1,
             OPTIMIZER_STEP_COST,
-            |base, params| {
-                for (slot, logical) in params.iter_mut().zip(base..) {
-                    *slot = step(logical).0;
+            |base, next| {
+                let rows = base..base + next.len();
+                let operands = param[rows.clone()].iter().zip(&grad[rows]);
+                for (slot, (&p, &g)) in next.iter_mut().zip(operands) {
+                    let (p, mut g) = (p.to_acc(), g.to_acc());
+                    if decays {
+                        g = g + p * weight_decay;
+                    }
+                    *slot = E::from_acc(p - g * lr);
                 }
             },
         );
-        (next_param, None)
+        return (next, None);
     }
+
+    // The first velocity is the gradient itself, not one decayed from zero.
+    let running = velocity.is_some();
+    let mut started = None;
+    let velocity = match velocity {
+        Some(velocity) => velocity,
+        None => started.insert(vec![E::Acc::ZERO; len]),
+    };
+    crate::backend::parallel::for_each_row_mut2(
+        len,
+        (&mut next, 1),
+        (velocity, 1),
+        OPTIMIZER_STEP_COST,
+        |base, next, velocity| {
+            // Copies, so that the loop vectorizes: through the captures these
+            // could alias the velocities being written.
+            let [lr, momentum, weight_decay] = [lr, momentum, weight_decay];
+            let rows = base..base + next.len();
+            let operands = param[rows.clone()].iter().zip(&grad[rows]);
+            for ((slot, v), (&p, &g)) in next.iter_mut().zip(velocity).zip(operands) {
+                let (p, mut g) = (p.to_acc(), g.to_acc());
+                if decays {
+                    g = g + p * weight_decay;
+                }
+                if running {
+                    g = *v * momentum + g;
+                }
+                *v = g;
+                *slot = E::from_acc(p - g * lr);
+            }
+        },
+    );
+    (next, started)
 }
 
-fn adam_step(inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
-    const OP: &str = "fused_adam_step";
-    require_encoding(OP, inputs, 4, scalars, 8)?;
-    validate_optimizer_views(OP, inputs, 2)?;
-    let [
+/// One Adam step over dense operands: advances both moments in place and
+/// returns the new parameter.
+fn adam_generic<E: CpuFloat>(
+    param: &[E],
+    grad: &[E],
+    first: &mut [E::Acc],
+    second: &mut [E::Acc],
+    scalars: &[f64],
+) -> Vec<E>
+where
+    E::Acc: FloatAcc,
+{
+    let &[
         lr,
         beta1,
         beta2,
@@ -180,152 +217,50 @@ fn adam_step(inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
     else {
         unreachable!("arity validated")
     };
-    crate::optim::validate::adam_scalars(OP, scalars, inputs[0].dtype())?;
-    let param = cpu_storage(inputs[0]);
-    let grad = cpu_storage(inputs[1]);
-    let first = cpu_storage(inputs[2]);
-    let second = cpu_storage(inputs[3]);
+    let decays = E::scalar(weight_decay) != E::Acc::ZERO;
+    let (coupled, decoupled) = (decays && decoupled != 1.0, decays && decoupled == 1.0);
 
-    dispatch_float!(inputs[0].dtype(), E => {
-        let (param, first, second) = adam_generic::<E>(
-            E::slice(param),
-            inputs[0].layout(),
-            E::slice(grad),
-            inputs[1].layout(),
-            E::acc_slice(first),
-            inputs[2].layout(),
-            E::acc_slice(second),
-            inputs[3].layout(),
-            E::scalar(*lr),
-            E::scalar(*beta1),
-            E::scalar(1.0 - *beta1),
-            E::scalar(*beta2),
-            E::scalar(1.0 - *beta2),
-            E::scalar(*eps),
-            E::scalar(*weight_decay),
-            E::scalar(*correction1),
-            E::scalar(*correction2),
-            E::scalar(1.0 - *lr * *weight_decay),
-            *decoupled == 1.0,
-        );
-        Ok(vec![
-            E::storage(param),
-            E::acc_storage(first),
-            E::acc_storage(second),
-        ])
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn adam_generic<E: Element>(
-    param: &[E],
-    param_layout: &Layout,
-    grad: &[E],
-    grad_layout: &Layout,
-    m: &[E::Acc],
-    m_layout: &Layout,
-    v: &[E::Acc],
-    v_layout: &Layout,
-    lr: E::Acc,
-    beta1: E::Acc,
-    one_minus_beta1: E::Acc,
-    beta2: E::Acc,
-    one_minus_beta2: E::Acc,
-    eps: E::Acc,
-    weight_decay: E::Acc,
-    correction1: E::Acc,
-    correction2: E::Acc,
-    decoupled_scale: E::Acc,
-    decoupled: bool,
-) -> (Vec<E>, Vec<E::Acc>, Vec<E::Acc>)
-where
-    E::Acc: FloatAcc,
-{
-    let len = param_layout.num_elements();
-    let mut next_param = vec![E::from_acc(E::Acc::ZERO); len];
-    let mut next_m = vec![E::Acc::ZERO; len];
-    let mut next_v = vec![E::Acc::ZERO; len];
-    let dense = param_layout.is_contiguous()
-        && grad_layout.is_contiguous()
-        && m_layout.is_contiguous()
-        && v_layout.is_contiguous();
-    // Keep one loop body for dense and strided layouts. Dense rows use direct
-    // indexing; the fallback preserves the existing offset walk.
+    let len = param.len();
+    let mut next = vec![E::ZERO; len];
     crate::backend::parallel::for_each_row_mut3(
         len,
-        (&mut next_param, 1),
-        (&mut next_m, 1),
-        (&mut next_v, 1),
+        (&mut next, 1),
+        (first, 1),
+        (second, 1),
         OPTIMIZER_STEP_COST,
-        |base, params, ms, vs| {
-            for (((slot, m_slot), v_slot), logical) in params
-                .iter_mut()
-                .zip(ms.iter_mut())
-                .zip(vs.iter_mut())
-                .zip(base..)
-            {
-                let param_index = if dense {
-                    logical
-                } else {
-                    offset_for_linear(param_layout, logical)
-                };
-                let grad_index = if dense {
-                    logical
-                } else {
-                    offset_for_linear(grad_layout, logical)
-                };
-                let m_index = if dense {
-                    logical
-                } else {
-                    offset_for_linear(m_layout, logical)
-                };
-                let v_index = if dense {
-                    logical
-                } else {
-                    offset_for_linear(v_layout, logical)
-                };
-                let p = param[param_index].to_acc();
-                let mut g = grad[grad_index].to_acc();
-                if weight_decay != E::Acc::ZERO && !decoupled {
+        |base, next, first, second| {
+            // Narrowed here, so that the loop vectorizes: captured, these could
+            // alias the moments being written.
+            let (keep1, take1) = (E::scalar(beta1), E::scalar(1.0 - beta1));
+            let (keep2, take2) = (E::scalar(beta2), E::scalar(1.0 - beta2));
+            let (correction1, correction2) = (E::scalar(correction1), E::scalar(correction2));
+            let decoupled_scale = E::scalar(1.0 - lr * weight_decay);
+            let [lr, eps, weight_decay] = [lr, eps, weight_decay].map(E::scalar);
+
+            let rows = base..base + next.len();
+            let operands = param[rows.clone()].iter().zip(&grad[rows]);
+            for (((slot, m), v), (&p, &g)) in next.iter_mut().zip(first).zip(second).zip(operands) {
+                let (mut p, mut g) = (p.to_acc(), g.to_acc());
+                if coupled {
                     g = g + p * weight_decay;
                 }
-                let next_m_value = m[m_index] * beta1 + g * one_minus_beta1;
-                let next_v_value = v[v_index] * beta2 + (g * g) * one_minus_beta2;
-                let direction =
-                    (next_m_value / correction1) / ((next_v_value / correction2).sqrt() + eps);
-                let mut next = p;
-                if weight_decay != E::Acc::ZERO && decoupled {
-                    next = next * decoupled_scale;
+                *m = *m * keep1 + g * take1;
+                *v = *v * keep2 + (g * g) * take2;
+                let direction = (*m / correction1) / ((*v / correction2).sqrt() + eps);
+                if decoupled {
+                    p = p * decoupled_scale;
                 }
-                next = next - direction * lr;
-                *slot = E::from_acc(next);
-                *m_slot = next_m_value;
-                *v_slot = next_v_value;
+                *slot = E::from_acc(p - direction * lr);
             }
         },
     );
-    (next_param, next_m, next_v)
+    next
 }
 
 /// What one parameter costs in a fused optimizer step, in the work units
-/// [`crate::backend::parallel`] budgets in.
-///
-/// Dominated not by the arithmetic but by [`offset_for_linear`], which walks
-/// the layout with an integer divide and remainder **per axis, per operand** —
-/// and Adam has four operands. Integer division is tens of cycles, so a
-/// parameter element here costs far more than a streaming one.
-const OPTIMIZER_STEP_COST: usize = 32;
-
-fn offset_for_linear(layout: &Layout, mut logical: usize) -> usize {
-    let mut offset = layout.offset();
-    for (&dim, &stride) in layout.dims().iter().zip(layout.strides()).rev() {
-        if dim != 0 {
-            offset += (logical % dim) * stride;
-            logical /= dim;
-        }
-    }
-    offset
-}
+/// [`crate::backend::parallel`] budgets in: up to seven streams, and Adam's
+/// divisions and square root.
+const OPTIMIZER_STEP_COST: usize = 16;
 
 fn softmax(inputs: &[View<'_>], scalars: &[f64]) -> Result<Storage> {
     const OP: &str = "fused_softmax";

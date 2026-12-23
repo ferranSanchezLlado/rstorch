@@ -208,6 +208,20 @@ pub enum Error {
         msg: String,
     },
 
+    /// A backward pass went through the gradient of an operation whose backward
+    /// rule is first-order only: one attached with
+    /// [`Tensor::with_gradient`](crate::Tensor::with_gradient). The gradient
+    /// itself was computed; how it depends on the operation's inputs is not
+    /// known.
+    #[error(
+        "{op}: its gradient cannot be differentiated again (the backward rule is first-order only; define it with Tensor::with_differentiable_gradient)"
+    )]
+    #[non_exhaustive]
+    NotDifferentiable {
+        /// The name the operation was given.
+        op: &'static str,
+    },
+
     /// The optimizer found no gradient for a non-frozen parameter.
     ///
     /// `op` is the public method that reported the missing gradient.
@@ -327,10 +341,10 @@ const _: () = {
 /// which a layer declining a dtype or rejecting an index argument raises just
 /// as directly — plus [`Error::MissingGrad`], which an optimizer written
 /// outside the crate reports like the built-in ones, and the three
-/// message-carrying wrappers. [`Error::NotTraced`], [`Error::NonFiniteGrad`]
-/// and [`Error::Backend`] have no constructor on purpose: they report on the
-/// autograd engine and on backend internals, which only this crate owns.
-/// [`Error::Io`] is built with `From<std::io::Error>`.
+/// message-carrying wrappers. [`Error::NotTraced`], [`Error::NonFiniteGrad`],
+/// [`Error::NotDifferentiable`] and [`Error::Backend`] have no constructor on
+/// purpose: they report on the autograd engine and on backend internals, which
+/// only this crate owns. [`Error::Io`] is built with `From<std::io::Error>`.
 impl Error {
     /// Two shapes were incompatible for `op`.
     pub fn shape_mismatch(op: &'static str, lhs: impl Into<Shape>, rhs: impl Into<Shape>) -> Error {
@@ -482,6 +496,7 @@ impl Error {
             | Error::IndexOutOfBounds { op: slot, .. }
             | Error::Unsupported { op: slot, .. }
             | Error::NotTraced { op: slot }
+            | Error::NotDifferentiable { op: slot }
             | Error::NonFiniteGrad { op: slot, .. }
             | Error::MissingGrad { op: slot, .. }
             | Error::InvalidArg { op: slot, .. }
@@ -596,6 +611,13 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "backward_with: non-finite gradient at `ln`: the gradient it computed for input 0"
+        );
+
+        let e = Error::NotDifferentiable { op: "round_ste" };
+        assert_eq!(
+            e.to_string(),
+            "round_ste: its gradient cannot be differentiated again (the backward rule is \
+             first-order only; define it with Tensor::with_differentiable_gradient)"
         );
 
         let e = Error::MissingGrad {

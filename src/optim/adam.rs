@@ -2,6 +2,7 @@
 
 use crate::autograd::Grads;
 use crate::backend::{FusedOp, dispatch};
+use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::nn::{Module, Param};
@@ -104,6 +105,14 @@ impl Rule for AdamRule {
         crate::optim::validate::adam_scalars("step", &scalars, acc)
     }
 
+    fn start(&self, weights: &Tensor) -> Result<Moments> {
+        let zeros = weights.zeros_like()?;
+        Ok(Moments {
+            m: zeros.clone(),
+            v: zeros,
+        })
+    }
+
     /// The formula in [`Adam`]'s docs.
     ///
     /// A backend with a fused `AdamStep` kernel runs it in one pass; where there
@@ -111,32 +120,29 @@ impl Rule for AdamRule {
     /// which is the definition the two agree on. `weights` and `grad` arrive
     /// already widened to the accumulation dtype, and the value returned is
     /// narrowed back by the caller.
-    fn update(&self, update: Update<'_, Self>) -> Result<(Tensor, Moments)> {
+    fn update(&self, update: Update<'_, Self>) -> Result<Tensor> {
         let Update {
             hyper,
             lr,
             weights,
             grad,
-            previous,
+            buffers,
             clock,
         } = update;
         let decoupled = self.decoupled;
-        let (previous_m, previous_v) = match previous {
-            Some(moments) => (moments.m.clone(), moments.v.clone()),
-            None => {
-                let zeros = Tensor::zeros(weights.dims(), weights.dtype(), &weights.device())?;
-                (zeros.clone(), zeros)
-            }
-        };
         let scalars = kernel_scalars(lr, hyper, decoupled, clock);
+        if weights.device() == Device::Cpu {
+            let state = &mut [&mut buffers.m, &mut buffers.v];
+            return engine::step_on_cpu(FusedOp::AdamStep, &weights, &grad, state, &scalars);
+        }
         // Materialize the four backend inputs in a short scope. The fallback
         // consumes `grad` and the weight/moment handles after this call.
         let fused = {
             let inputs = [
                 weights.ready_view()?,
                 grad.ready_view()?,
-                previous_m.ready_view()?,
-                previous_v.ready_view()?,
+                buffers.m.ready_view()?,
+                buffers.v.ready_view()?,
             ];
             dispatch::backend(inputs[0].device()).fused(FusedOp::AdamStep, &inputs, &scalars)
         };
@@ -165,10 +171,12 @@ impl Rule for AdamRule {
                 if hyper.weight_decay != 0.0 && !decoupled {
                     g = g.add(&weights.mul_scalar(hyper.weight_decay)?)?;
                 }
-                let next_m = previous_m
+                let next_m = buffers
+                    .m
                     .mul_scalar(hyper.beta1)?
                     .add(&g.mul_scalar(1.0 - hyper.beta1)?)?;
-                let next_v = previous_v
+                let next_v = buffers
+                    .v
                     .mul_scalar(hyper.beta2)?
                     .add(&g.mul(&g)?.mul_scalar(1.0 - hyper.beta2)?)?;
 
@@ -185,7 +193,8 @@ impl Rule for AdamRule {
             }
             Err(error) => return Err(error),
         };
-        Ok((next, Moments { m, v }))
+        *buffers = Moments { m, v };
+        Ok(next)
     }
 
     fn hypers(&self, base: AdamGroup) -> Vec<(&'static str, f64)> {

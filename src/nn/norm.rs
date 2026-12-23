@@ -46,7 +46,7 @@
 //! recording axis, through `Param::get`. [`BatchNorm2d`] reads **both**: see
 //! its docs for the two-branch table.
 
-use crate::autograd;
+use crate::autograd::{self, BackwardCtx, Saved};
 use crate::backend::{FusedOp, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -148,14 +148,36 @@ struct LayerNormInputGrad {
     width: f64,
 }
 
+/// The normalized input and the inverse deviation of a last-axis `LayerNorm`,
+/// as a backward rule should read them: with their gradients back to the input
+/// `x`, which is input 0 and has the dtype `dtype`, when a graph is being
+/// created.
+fn attached_statistics(
+    ctx: &BackwardCtx<'_>,
+    xhat: &Tensor,
+    inv_std: &Tensor,
+    dtype: DType,
+) -> (Tensor, Tensor) {
+    const OP: &str = "LayerNorm::forward";
+    let (h, s) = (xhat.clone(), inv_std.clone());
+    let traced_xhat = ctx.attach(OP, xhat, &[0], move |ctx, c| {
+        let (h, s) = attached_statistics(ctx, &h, &s, dtype);
+        let projected = h.mul(&c.mul(&h)?.mean_keepdim(-1)?)?;
+        let dx = c.sub(&c.mean_keepdim(-1)?)?.sub(&projected)?.mul(&s)?;
+        Ok(vec![Some(dx.to_dtype(dtype)?)])
+    });
+    let (h, s) = (xhat.clone(), inv_std.clone());
+    let traced_inv_std = ctx.attach(OP, inv_std, &[0], move |ctx, c| {
+        let width = h.dims()[h.rank() - 1] as f64;
+        let (h, s) = attached_statistics(ctx, &h, &s, dtype);
+        let dx = h.mul(&s.mul(&s)?.mul(c)?)?.div_scalar(-width)?;
+        Ok(vec![Some(dx.to_dtype(dtype)?)])
+    });
+    (traced_xhat, traced_inv_std)
+}
+
 impl LayerNormInputGrad {
     fn grad(&self, g: &Tensor, g_wide: &Tensor) -> Result<Tensor> {
-        let state_dtype = self.xhat.dtype();
-        let weight_wide = if self.weight.dtype() == state_dtype {
-            self.weight.clone()
-        } else {
-            self.weight.to_dtype(state_dtype)?
-        };
         let fused = {
             let inputs = [
                 g.ready_view()?,
@@ -178,24 +200,22 @@ impl LayerNormInputGrad {
                     ),
                 });
             }
-            Err(Error::Unsupported { .. }) => {
-                let weighted = g_wide.mul(&weight_wide)?;
-                let sum = weighted.sum_to(&self.stat_dims)?;
-                let projected = weighted.mul(&self.xhat)?.sum_to(&self.stat_dims)?;
-                let dx = weighted
-                    .mul_scalar(self.width)?
-                    .sub(&sum)?
-                    .sub(&self.xhat.mul(&projected)?)?
-                    .mul(&self.inv_std)?
-                    .div_scalar(self.width)?;
-                if dx.dtype() == g.dtype() {
-                    dx
-                } else {
-                    dx.to_dtype(g.dtype())?
-                }
-            }
+            Err(Error::Unsupported { .. }) => self.composed(g_wide)?.to_dtype(g.dtype())?,
             Err(err) => return Err(err),
         })
+    }
+
+    /// [`grad`](Self::grad) in terms of recorded ops, in the state's dtype.
+    fn composed(&self, g_wide: &Tensor) -> Result<Tensor> {
+        let weighted = g_wide.mul(&self.weight.to_dtype(self.xhat.dtype())?)?;
+        let sum = weighted.sum_to(&self.stat_dims)?;
+        let projected = weighted.mul(&self.xhat)?.sum_to(&self.stat_dims)?;
+        weighted
+            .mul_scalar(self.width)?
+            .sub(&sum)?
+            .sub(&self.xhat.mul(&projected)?)?
+            .mul(&self.inv_std)?
+            .div_scalar(self.width)
     }
 }
 
@@ -249,13 +269,34 @@ fn fused_layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Res
         move |ctx, g| {
             let g_wide = g.to_dtype(g.dtype().accumulation_dtype())?;
             let reduce = |d: &Tensor| d.sum_to(&affine_dims)?.to_dtype(g.dtype());
-            let dx = input.as_ref().map(|input| input.grad(g, &g_wide));
-            let dweight = xhat.as_ref().map(|xhat| reduce(&g_wide.mul(xhat)?));
-            Ok(vec![
-                dx.transpose()?,
-                dweight.transpose()?,
-                ctx.grad(2, || reduce(&g_wide))?,
-            ])
+            // The input gradient the way a graph can be made of it, which the
+            // weight gradient shares the traced statistics of.
+            let traced = input.as_ref().filter(|_| ctx.creates_graph()).map(|input| {
+                let (xhat, inv_std) =
+                    attached_statistics(ctx, &input.xhat, &input.inv_std, g.dtype());
+                LayerNormInputGrad {
+                    xhat,
+                    inv_std,
+                    weight: Saved::input(1, &input.weight).get(ctx),
+                    stat_dims: input.stat_dims.clone(),
+                    width: input.width,
+                }
+            });
+            let dx = match (&traced, &input) {
+                (Some(traced), _) => {
+                    ctx.grad(0, || traced.composed(&g_wide)?.to_dtype(g.dtype()))?
+                }
+                (None, Some(input)) => ctx.grad(0, || input.grad(g, &g_wide))?,
+                (None, None) => None,
+            };
+            let dweight = match &xhat {
+                Some(xhat) => {
+                    let xhat = traced.as_ref().map_or(xhat, |traced| &traced.xhat);
+                    ctx.grad(1, || reduce(&g_wide.mul(xhat)?))?
+                }
+                None => None,
+            };
+            Ok(vec![dx, dweight, ctx.grad(2, || reduce(&g_wide))?])
         }
     }))
 }

@@ -3,9 +3,9 @@
 #[path = "common/metal.rs"]
 mod gpu;
 
-use rstorch::BackwardOptions;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
+use rstorch::{BackwardOptions, func};
 
 const METAL: Device = Device::Metal(0);
 
@@ -368,6 +368,101 @@ fn non_finite_gradients_are_detected_on_metal() -> Result<()> {
             Err(Error::NonFiniteGrad { node: "mul", .. }) => assert!(!finite, "{scale}"),
             Err(other) => return Err(other),
         }
+    }
+    Ok(())
+}
+
+/// The ordinary gradient of `prod` runs on the device. The differentiable one
+/// has no kernel, and moving the operand is up to the caller.
+fn assert_prod_is_first_order_only() -> Result<()> {
+    let create_graph = BackwardOptions::new().with_create_graph(true);
+    let values = vec![2.0f32, 0.0, -3.0, 0.5, 4.0, 1.5];
+    let on = |device: &Device| Tensor::from_vec(values.clone(), [2, 3], device)?.traced();
+    let (cpu, x) = (on(&Device::Cpu)?, on(&METAL)?);
+    for dtype in [DType::F32, DType::F16] {
+        let slope = |x: &Tensor| x.to_dtype(dtype)?.prod(1)?.backward()?.wrt_input(x);
+        assert_eq!(slope(&x)?.device(), METAL);
+        assert_eq!(slope(&x)?.to_vec::<f32>()?, slope(&cpu)?.to_vec::<f32>()?);
+
+        let refused = x.to_dtype(dtype)?.prod(1)?.backward_with(&create_graph);
+        match refused.err() {
+            Some(Error::Unsupported {
+                op,
+                device,
+                dtype: got,
+                ..
+            }) => {
+                assert_eq!(op, "differentiable gradient of prod");
+                assert_eq!((device, got), (METAL, dtype));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(
+        func::hessian(|x| x.prod_all(), &x.detach()),
+        Err(Error::Unsupported { .. })
+    ));
+
+    // Moved by the caller, it works, and the result is back on the device.
+    let moved = |x: &Tensor| x.to_device(&Device::Cpu)?.prod(1)?.sum_all();
+    let hessian = func::hessian(moved, &x.detach())?;
+    assert_eq!(hessian.device(), METAL);
+    let expected = func::hessian(moved, &cpu.detach())?;
+    assert_eq!(hessian.to_vec::<f32>()?, expected.to_vec::<f32>()?);
+    Ok(())
+}
+
+#[test]
+fn a_differentiable_prod_gradient_is_refused_instead_of_read_back() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    assert_prod_is_first_order_only()
+}
+
+#[test]
+fn second_order_pooling_picks_the_winners_of_the_kernel() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    // Ties, infinities, the lowest finite value and NaN, with padding around.
+    let (inf, low) = (f32::INFINITY, f32::MIN);
+    let image = vec![
+        -inf,
+        low,
+        1.0,
+        1.0,
+        low,
+        -inf,
+        -inf,
+        -inf,
+        inf,
+        inf,
+        f32::NAN,
+        2.0,
+        0.0,
+        -0.0,
+        -inf,
+        low,
+        3.0,
+        f32::NAN,
+        -inf,
+        low,
+    ];
+    let direction: Vec<f32> = (0..20).map(|i| i as f32 - 7.5).collect();
+    for (kernel, stride, padding) in [
+        ((1, 2), (1, 2), (0, 0)),
+        ((2, 2), (1, 1), (1, 1)),
+        ((3, 3), (2, 1), (1, 1)),
+    ] {
+        let pool = |x: &Tensor| x.max_pool2d(kernel, stride, padding);
+        let x = Tensor::from_vec(image.clone(), [1, 1, 4, 5], &METAL)?;
+        let v = Tensor::from_vec(direction.clone(), [1, 1, 4, 5], &METAL)?;
+        let (_, product) = func::jvp(pool, &x, &v)?;
+        let rows = product.num_elements();
+        let jacobian = func::jacobian(pool, &x)?.reshape([rows, 20])?;
+        let expected = jacobian.matmul(&v.reshape([20, 1])?)?;
+        assert_eq!(product.to_vec::<f32>()?, expected.to_vec::<f32>()?);
     }
     Ok(())
 }

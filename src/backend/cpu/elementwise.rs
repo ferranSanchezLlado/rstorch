@@ -1,13 +1,15 @@
 //! Element-wise CPU kernels for strided and broadcast-aware views.
 //!
-//! `Cursor` maps each row-major logical index to a storage index for
-//! contiguous, permuted, narrowed, and broadcast layouts. The op layer
-//! pre-broadcasts binary inputs to the same shape.
+//! The op layer pre-broadcasts binary inputs to the same shape. Contiguous
+//! inputs use flat-slice drivers; permuted, narrowed, and broadcast ones are
+//! walked a run at a time ([`Runs`]). Both hand an op the same operands for the
+//! same output slot, so they agree bit for bit.
 //!
-//! Contiguous inputs use flat-slice drivers; other inputs use the cursor path.
 //! Runtime dtype and operation dispatch happens once per call, outside the
 //! element loop. The `rayon` feature changes only how output slots are split.
 use crate::backend::cpu::dispatch::{CpuElement, dispatch_all};
+use crate::backend::cpu::erf;
+use crate::backend::cpu::runs::Runs;
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
@@ -15,96 +17,11 @@ use crate::layout::Layout;
 use crate::storage::Storage;
 
 // ---------------------------------------------------------------------------
-// Iteration engine
+// Contiguous fast path
 // ---------------------------------------------------------------------------
-
-/// Maps a row-major logical element index (`0..num_elements`) to a storage
-/// index for one [`Layout`](crate::layout::Layout).
-///
-/// Two shapes, so the common contiguous case pays nothing:
-/// - `Contiguous` — the layout is
-///   [`is_contiguous`](crate::layout::Layout::is_contiguous) (offset 0,
-///   row-major), so the storage index equals the logical index.
-/// - `Strided` — a per-axis `(divisor, dim, stride)` table plus the base
-///   offset. The storage index of logical `i` is
-///   `offset + Σ ((i / divisor_a) % dim_a) * stride_a`, which handles
-///   permuted/narrowed offsets and stride-0 broadcast axes uniformly.
-enum Cursor {
-    Contiguous,
-    Strided {
-        offset: usize,
-        /// One `(divisor, dim, stride)` per axis. `divisor` is the product of
-        /// the dims to the axis's right (its row-major place value).
-        axes: Vec<(usize, usize, usize)>,
-    },
-}
-
-impl Cursor {
-    /// Build the cursor for `layout`.
-    fn new(layout: &Layout) -> Cursor {
-        if layout.is_contiguous() {
-            return Cursor::Contiguous;
-        }
-        let dims = layout.dims();
-        let strides = layout.strides();
-        let mut axes = Vec::with_capacity(dims.len());
-        let mut divisor = 1usize;
-        // Walk right-to-left so `divisor` accumulates the place value.
-        for (&dim, &stride) in dims.iter().zip(strides).rev() {
-            axes.push((divisor, dim, stride));
-            divisor *= dim;
-        }
-        Cursor::Strided {
-            offset: layout.offset(),
-            axes,
-        }
-    }
-
-    /// The storage index of the logical element at row-major position `i`.
-    #[inline]
-    fn index(&self, i: usize) -> usize {
-        match self {
-            Cursor::Contiguous => i,
-            Cursor::Strided { offset, axes } => {
-                let mut idx = *offset;
-                for &(divisor, dim, stride) in axes {
-                    // Broadcast axes carry stride 0, so their contribution is
-                    // multiplied away — no special case needed.
-                    idx += ((i / divisor) % dim) * stride;
-                }
-                idx
-            }
-        }
-    }
-}
-
-/// What one element of the strided path costs, in the work units
-/// [`crate::backend::parallel`] budgets in: the streaming load/store traffic a
-/// dense element already pays, plus a [`Cursor::index`] walk per input — a
-/// handful of integer ops each, feeding a scattered load the prefetcher misses.
-const STRIDED_COST: usize = 2 * DENSE_COST;
 
 /// What one element of the contiguous drivers costs: pure streaming traffic.
 const DENSE_COST: usize = crate::backend::parallel::STREAMING_COST;
-
-/// Fill `out` by writing `f(i)` at every position.
-///
-/// This is the **general** driver: it pays one [`Cursor`] map per input per
-/// element. Kernels whose inputs are all contiguous use the `map*_dense`
-/// drivers below instead. Whether the fill is threaded is
-/// [`parallel`](crate::backend::parallel)'s decision, not this module's.
-#[inline]
-fn fill<T, F>(out: &mut [T], f: F)
-where
-    T: Send,
-    F: Fn(usize) -> T + Send + Sync,
-{
-    crate::backend::parallel::for_each_mut(out, STRIDED_COST, |idx, slot| *slot = f(idx));
-}
-
-// ---------------------------------------------------------------------------
-// Contiguous fast path
-// ---------------------------------------------------------------------------
 
 /// The dense `n`-element prefix of `data`, or `None` when `layout` is not the
 /// identity map into it.
@@ -112,7 +29,7 @@ where
 /// `Layout::is_contiguous` means offset 0 and canonical row-major strides, so
 /// logical element `i` lives at `data[i]` and the first `n` elements of the
 /// storage *are* the view. Non-contiguous layouts (permuted, narrowed,
-/// broadcast) return `None` and their kernel takes the `Cursor` path.
+/// broadcast) return `None` and their kernel takes the strided path.
 ///
 /// Returning a slice of length exactly `n` is what makes the drivers below
 /// fast: every iterator in the zip then has the same length, so the bounds
@@ -122,8 +39,8 @@ where
 /// layout claims, and it is the only one on this path: [`View::new`] stores two
 /// references without checking them against each other, so nothing upstream has
 /// proved the layout fits the storage. Note that the fallback `dense` selects —
-/// the `Cursor`/`Walk` element paths — index directly and *would* panic on such
-/// a view; only `fused::validate_view` performs that check, and the
+/// the strided drivers — index directly and *would* panic on such a view; only
+/// `fused::validate_view` performs that check, and the
 /// elementwise/reduce/matmul/conv kernels do not call it.
 #[inline]
 fn dense<'a, E>(layout: &Layout, data: &'a [E], n: usize) -> Option<&'a [E]> {
@@ -197,6 +114,134 @@ where
         for (((slot, &x), &y), &z) in window.iter_mut().zip(a).zip(b).zip(c) {
             *slot = f(x, y, z);
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Strided path
+// ---------------------------------------------------------------------------
+
+/// What one element of the strided drivers costs: a run whose operands are
+/// contiguous or repeat streams like a dense one, any other scatters its loads.
+fn strided_cost(steps: &[usize]) -> usize {
+    if steps.iter().all(|&step| step <= 1) {
+        DENSE_COST
+    } else {
+        2 * DENSE_COST
+    }
+}
+
+/// [`map1_dense`] over a view of any layout.
+#[inline]
+fn map1_strided<A, O, F>(a: &[A], layout: &Layout, f: F) -> Vec<O>
+where
+    A: Copy + Sync,
+    O: CpuElement,
+    F: Fn(A) -> O + Send + Sync,
+{
+    let runs = Runs::new([layout]);
+    let steps = runs.steps();
+    let cost = strided_cost(&steps);
+    crate::backend::parallel::build(layout.num_elements(), O::ZERO, 1, cost, |base, window| {
+        runs.for_each(base, window.len(), |at, [i]| {
+            let out = &mut window[at];
+            match steps {
+                [1] => {
+                    let a = &a[i..i + out.len()];
+                    for (slot, &x) in out.iter_mut().zip(a) {
+                        *slot = f(x);
+                    }
+                }
+                [0] => out.fill(f(a[i])),
+                [step] => {
+                    for (k, slot) in out.iter_mut().enumerate() {
+                        *slot = f(a[i + k * step]);
+                    }
+                }
+            }
+        });
+    })
+}
+
+/// [`map2_dense`] over two views of one shape and any layouts.
+#[inline]
+fn map2_strided<A, B, O, F>(a: &[A], b: &[B], layouts: [&Layout; 2], f: F) -> Vec<O>
+where
+    A: Copy + Sync,
+    B: Copy + Sync,
+    O: CpuElement,
+    F: Fn(A, B) -> O + Send + Sync,
+{
+    let n = layouts[0].num_elements();
+    let runs = Runs::new(layouts);
+    let steps = runs.steps();
+    let cost = strided_cost(&steps);
+    crate::backend::parallel::build(n, O::ZERO, 1, cost, |base, window| {
+        runs.for_each(base, window.len(), |at, [i, j]| {
+            let out = &mut window[at];
+            match steps {
+                [1, 1] => {
+                    let a = &a[i..i + out.len()];
+                    let b = &b[j..j + out.len()];
+                    for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                        *slot = f(x, y);
+                    }
+                }
+                [1, 0] => {
+                    let a = &a[i..i + out.len()];
+                    let y = b[j];
+                    for (slot, &x) in out.iter_mut().zip(a) {
+                        *slot = f(x, y);
+                    }
+                }
+                [0, 1] => {
+                    let x = a[i];
+                    let b = &b[j..j + out.len()];
+                    for (slot, &y) in out.iter_mut().zip(b) {
+                        *slot = f(x, y);
+                    }
+                }
+                [s, t] => {
+                    for (k, slot) in out.iter_mut().enumerate() {
+                        *slot = f(a[i + k * s], b[j + k * t]);
+                    }
+                }
+            }
+        });
+    })
+}
+
+/// [`map3_dense`] over three views of one shape and any layouts.
+#[inline]
+fn map3_strided<A, B, C, O, F>(a: &[A], b: &[B], c: &[C], layouts: [&Layout; 3], f: F) -> Vec<O>
+where
+    A: Copy + Sync,
+    B: Copy + Sync,
+    C: Copy + Sync,
+    O: CpuElement,
+    F: Fn(A, B, C) -> O + Send + Sync,
+{
+    let n = layouts[0].num_elements();
+    let runs = Runs::new(layouts);
+    let steps = runs.steps();
+    let cost = strided_cost(&steps);
+    crate::backend::parallel::build(n, O::ZERO, 1, cost, |base, window| {
+        runs.for_each(base, window.len(), |at, [i, j, l]| {
+            let out = &mut window[at];
+            if steps == [1, 1, 1] {
+                let a = &a[i..i + out.len()];
+                let b = &b[j..j + out.len()];
+                let c = &c[l..l + out.len()];
+                for (((slot, &x), &y), &z) in out.iter_mut().zip(a).zip(b).zip(c) {
+                    *slot = f(x, y, z);
+                }
+            } else {
+                let [s, t, u] = steps;
+                for (k, slot) in out.iter_mut().enumerate() {
+                    *slot = f(a[i + k * s], b[j + k * t], c[l + k * u]);
+                }
+            }
+        });
     })
 }
 
@@ -296,9 +341,8 @@ macro_rules! dispatch_cmp_op {
 /// Apply `f` element-wise over two pre-broadcast, shape-identical views,
 /// producing a fresh contiguous `Vec<E>` output.
 ///
-/// Both views contiguous is the fast path: a flat slice zip with no cursor.
-/// Otherwise the general `Cursor` path runs. Either way `f` sees the same
-/// operand pair for the same output slot, so the two paths agree bit for bit.
+/// Both views contiguous is the fast path: a flat slice zip. Otherwise they are
+/// walked a run at a time.
 fn zip_map<E, F>(op: &'static str, lhs: View<'_>, rhs: View<'_>, f: F) -> Result<Storage>
 where
     E: CpuElement,
@@ -312,15 +356,7 @@ where
         dense(rhs.layout(), rhs_data, n),
     ) {
         (Some(a), Some(b)) => map2_dense(a, b, f),
-        _ => {
-            let lc = Cursor::new(lhs.layout());
-            let rc = Cursor::new(rhs.layout());
-            let mut out = vec![E::ZERO; n];
-            fill(&mut out, |i| {
-                f(lhs_data[lc.index(i)], rhs_data[rc.index(i)])
-            });
-            out
-        }
+        _ => map2_strided(lhs_data, rhs_data, [lhs.layout(), rhs.layout()], f),
     };
     Ok(E::storage(out))
 }
@@ -588,9 +624,8 @@ pub(crate) fn fused_binary_scalar_i64(op: BinaryOp, a: i64, scalar: f64) -> i64 
 
 /// Apply `f` element-wise over one view, producing a fresh contiguous output.
 ///
-/// A contiguous input takes the flat slice walk; anything else takes the
-/// general `Cursor` path. `f` sees the same element for the same output slot
-/// either way, so the two paths agree bit for bit.
+/// A contiguous input takes the flat slice walk; anything else is walked a run
+/// at a time.
 fn unary_map<E, F>(op: &'static str, x: View<'_>, f: F) -> Result<Storage>
 where
     E: CpuElement,
@@ -600,12 +635,7 @@ where
     let data = cpu_slice::<E>(x.storage(), op)?;
     let out = match dense(x.layout(), data, n) {
         Some(src) => map1_dense(src, f),
-        None => {
-            let cursor = Cursor::new(x.layout());
-            let mut out = vec![E::ZERO; n];
-            fill(&mut out, |i| f(data[cursor.index(i)]));
-            out
-        }
+        None => map1_strided(data, x.layout(), f),
     };
     Ok(E::storage(out))
 }
@@ -619,14 +649,14 @@ pub(crate) fn unary(op: UnaryOp, x: View<'_>) -> Result<Storage> {
         match x.dtype() {
             // The `f64` round trip is the contract, not an accident: every
             // float dtype gets the same `unary_f64` definition, and the same
-            // rounding, so f16/bf16/f32/f64 agree. Unchanged here.
-            DType::F32 => unary_map::<f32, _>(name, x, |a| unary_f64(OP, a as f64) as f32),
+            // rounding, so f16/bf16/f32/f64 agree.
+            DType::F32 => unary_map::<f32, _>(name, x, |a| unary_narrow(OP, a as f64) as f32),
             DType::F64 => unary_map::<f64, _>(name, x, |a| unary_f64(OP, a)),
             DType::F16 => unary_map::<half::f16, _>(name, x, |a| {
-                half::f16::from_f64(unary_f64(OP, a.to_f64()))
+                half::f16::from_f64(unary_narrow(OP, a.to_f64()))
             }),
             DType::BF16 => unary_map::<half::bf16, _>(name, x, |a| {
-                half::bf16::from_f64(unary_f64(OP, a.to_f64()))
+                half::bf16::from_f64(unary_narrow(OP, a.to_f64()))
             }),
             DType::I64 => match OP {
                 // Only the sign-preserving integer unaries are defined; the
@@ -689,7 +719,7 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
                 x.max(0.0)
             }
         }
-        UnaryOp::Gelu => 0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2)),
+        UnaryOp::Gelu => erf::gelu(x),
         UnaryOp::Exp => x.exp(),
         UnaryOp::Ln => x.ln(),
         UnaryOp::Sqrt => x.sqrt(),
@@ -724,9 +754,21 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
         // Ties to even (`PyTorch`'s `round`), not Rust's away-from-zero
         // `f64::round`.
         UnaryOp::Round => x.round_ties_even(),
-        UnaryOp::Erf => erf(x),
+        UnaryOp::Erf => erf::erf(x),
         UnaryOp::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
         UnaryOp::Expm1 => x.exp_m1(),
+    }
+}
+
+/// [`unary_f64`] for a result that is about to be rounded to `f32` or narrower.
+/// Rounded, the two are equal; this one takes the shortcuts an `f64` result
+/// could not.
+#[inline(always)]
+fn unary_narrow(op: UnaryOp, x: f64) -> f64 {
+    match op {
+        UnaryOp::Gelu => erf::gelu_narrow(x),
+        UnaryOp::Erf => erf::erf_narrow(x),
+        _ => unary_f64(op, x),
     }
 }
 
@@ -734,7 +776,7 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
 /// intentionally widens through f64 before narrowing to f32.
 #[inline(always)]
 pub(crate) fn fused_unary_f32(op: UnaryOp, value: f32) -> f32 {
-    unary_f64(op, value as f64) as f32
+    unary_narrow(op, value as f64) as f32
 }
 
 /// F64 unary primitive shared by the lazy executor.
@@ -779,13 +821,7 @@ where
             dense(rhs.layout(), rhs_data, n),
         ) {
             (Some(a), Some(b)) => map2_dense(a, b, f),
-            _ => {
-                let lc = Cursor::new(lhs.layout());
-                let rc = Cursor::new(rhs.layout());
-                let mut out = vec![false; n];
-                fill(&mut out, |i| f(lhs_data[lc.index(i)], rhs_data[rc.index(i)]));
-                out
-            }
+            _ => map2_strided(lhs_data, rhs_data, [lhs.layout(), rhs.layout()], f),
         }
     });
     Ok(<bool as CpuElement>::storage(out))
@@ -839,28 +875,18 @@ where
     let cond_data = cpu_slice::<bool>(cond.storage(), OP)?;
     let t_data = cpu_slice::<E>(on_true.storage(), OP)?;
     let f_data = cpu_slice::<E>(on_false.storage(), OP)?;
+    // Both operands are loaded before one is selected, which every view
+    // permits: an unselected load is in bounds and never observable.
+    let select = |c, t, f| if c { t } else { f };
     let out = match (
         dense(cond.layout(), cond_data, n),
         dense(on_true.layout(), t_data, n),
         dense(on_false.layout(), f_data, n),
     ) {
-        // The dense path loads both operands and selects; the general path
-        // below only walks the selected operand's cursor. Same value either
-        // way — an unselected load is always in bounds, never observable.
-        (Some(c), Some(t), Some(f)) => map3_dense(c, t, f, |c, t, f| if c { t } else { f }),
+        (Some(c), Some(t), Some(f)) => map3_dense(c, t, f, select),
         _ => {
-            let cc = Cursor::new(cond.layout());
-            let tc = Cursor::new(on_true.layout());
-            let fc = Cursor::new(on_false.layout());
-            let mut out = vec![E::ZERO; n];
-            fill(&mut out, |i| {
-                if cond_data[cc.index(i)] {
-                    t_data[tc.index(i)]
-                } else {
-                    f_data[fc.index(i)]
-                }
-            });
-            out
+            let layouts = [cond.layout(), on_true.layout(), on_false.layout()];
+            map3_strided(cond_data, t_data, f_data, layouts, select)
         }
     };
     Ok(E::storage(out))
@@ -886,105 +912,15 @@ where
     let n = x.layout().num_elements();
     let x_data = cpu_slice::<E>(x.storage(), OP)?;
     let mask_data = cpu_slice::<bool>(mask.storage(), OP)?;
+    let fill = |a, m| if m { value } else { a };
     let out = match (
         dense(x.layout(), x_data, n),
         dense(mask.layout(), mask_data, n),
     ) {
-        (Some(src), Some(m)) => map2_dense(src, m, |a, m| if m { value } else { a }),
-        _ => {
-            let xc = Cursor::new(x.layout());
-            let mc = Cursor::new(mask.layout());
-            let mut out = vec![E::ZERO; n];
-            fill(&mut out, |i| {
-                if mask_data[mc.index(i)] {
-                    value
-                } else {
-                    x_data[xc.index(i)]
-                }
-            });
-            out
-        }
+        (Some(src), Some(m)) => map2_dense(src, m, fill),
+        _ => map2_strided(x_data, mask_data, [x.layout(), mask.layout()], fill),
     };
     Ok(E::storage(out))
-}
-
-// ---------------------------------------------------------------------------
-// erf (for exact GELU)
-// ---------------------------------------------------------------------------
-
-/// Error function `erf(x)`, evaluated in `f64` for the exact-GELU kernel.
-///
-/// `erf` is odd, so the sign is handled up front and the body works on
-/// `|x|`. Two convergent, self-contained methods (no external dependency,
-/// no magic-constant tables to transcribe) cover the whole range to full f64
-/// accuracy:
-/// - `|x| < 2`: the Maclaurin series
-///   `erf(x) = 2/√π · Σ (−1)ⁿ x^(2n+1) / (n!(2n+1))`, summed until the term
-///   is below the running total's ulp.
-/// - `2 ≤ |x| < 6`: `erf(x) = 1 − erfc(x)`, with `erfc` from the Lentz
-///   evaluation of its standard continued fraction.
-/// - `|x| ≥ 6`: `erf` has saturated to `±1` to well within f64.
-fn erf(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    let sign = x.is_sign_negative();
-    let ax = x.abs();
-    let magnitude = if ax < 2.0 {
-        erf_series(ax)
-    } else if ax >= 6.0 {
-        1.0
-    } else {
-        1.0 - erfc_cont_frac(ax)
-    };
-    if sign { -magnitude } else { magnitude }
-}
-
-/// `erf(x)` for `x ≥ 0` via its Maclaurin series (converges quickly for the
-/// small arguments GELU sees).
-fn erf_series(x: f64) -> f64 {
-    // `term` is (-1)^n x^(2n+1) / n!; the summand is `term / (2n+1)`.
-    let mut total = 0.0f64;
-    let mut term = x;
-    for n in 0..200usize {
-        let add = term / (2.0 * n as f64 + 1.0);
-        total += add;
-        if n > 2 && add.abs() < total.abs() * f64::EPSILON {
-            break;
-        }
-        term *= -x * x / (n as f64 + 1.0);
-    }
-    std::f64::consts::FRAC_2_SQRT_PI * total
-}
-
-/// `erfc(x)` for `x > 0` via the Lentz evaluation of the continued fraction
-/// `erfc(x) = exp(−x²)/√π · 1/(x + ½/(x + 1/(x + 3⁄2/(x + …))))`.
-fn erfc_cont_frac(x: f64) -> f64 {
-    const TINY: f64 = 1e-300;
-    let mut b = x;
-    let mut c = 1e300;
-    let mut d = if b == 0.0 { 1e300 } else { 1.0 / b };
-    let mut h = d;
-    for i in 1..300usize {
-        let a = i as f64 / 2.0;
-        b = x;
-        d = b + a * d;
-        if d == 0.0 {
-            d = TINY;
-        }
-        c = b + a / c;
-        if c == 0.0 {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < f64::EPSILON {
-            break;
-        }
-    }
-    // 1/√π = ½ · (2/√π); the stable constant is FRAC_2_SQRT_PI.
-    (-x * x).exp() * (0.5 * std::f64::consts::FRAC_2_SQRT_PI) * h
 }
 
 #[cfg(test)]

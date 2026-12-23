@@ -41,7 +41,7 @@
 //! through the output node can form.
 
 use super::{same_device, same_dtype};
-use crate::autograd::record;
+use crate::autograd::{Saved, record};
 use crate::backend::dispatch;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
@@ -143,20 +143,26 @@ impl Tensor {
             let (a_dims, b_dims) = (self.dims().to_vec(), rhs.dims().to_vec());
             // Each product reads only the *other* operand, so an untraced side
             // costs neither its own product nor the memory of its partner.
-            let a = ctx.needs(1).then(|| self.detach());
-            let b = ctx.needs(0).then(|| rhs.detach());
-            move |_, g| {
+            let a = ctx.needs(1).then(|| Saved::input(0, self));
+            let b = ctx.needs(0).then(|| Saved::input(1, rhs));
+            move |ctx, g| {
                 // Each product lands at the output's broadcast batch shape;
                 // `sum_to` folds the batch axes this operand did not have (or
                 // held at 1) back down, which is the transpose of the forward
                 // broadcast.
-                let da = b
-                    .as_ref()
-                    .map(|b| g.matmul(&b.transpose(-2, -1)?)?.sum_to(&a_dims));
-                let db = a
-                    .as_ref()
-                    .map(|a| a.transpose(-2, -1)?.matmul(g)?.sum_to(&b_dims));
-                Ok(vec![da.transpose()?, db.transpose()?])
+                let da = match &b {
+                    Some(b) => ctx.grad(0, || {
+                        g.matmul(&b.get(ctx).transpose(-2, -1)?)?.sum_to(&a_dims)
+                    })?,
+                    None => None,
+                };
+                let db = match &a {
+                    Some(a) => ctx.grad(1, || {
+                        a.get(ctx).transpose(-2, -1)?.matmul(g)?.sum_to(&b_dims)
+                    })?,
+                    None => None,
+                };
+                Ok(vec![da, db])
             }
         }))
     }

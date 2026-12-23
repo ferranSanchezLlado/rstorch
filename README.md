@@ -62,6 +62,7 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 |---|---|
 | Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
 | Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
+| Higher-order derivatives | Differentiable gradients to any order; `grad`, `vjp`, `jvp`, `hvp`, `jacobian`, and `hessian` of a function |
 | `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, `#[derive(Module)]`, and visiting or freezing parameters by path |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
@@ -138,7 +139,8 @@ compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
 I64/Bool storage. Individual operations can support fewer dtype combinations
-and return `Error::Unsupported` for the rest.
+and return `Error::Unsupported` for the rest. Higher-order derivatives work on
+every device, except through `prod`, which needs its operand on the CPU for them.
 
 Metal accumulates the gradients of repeated indices with unordered atomic adds,
 and so does CUDA for dense F32 tables, so an embedding gradient can differ in
