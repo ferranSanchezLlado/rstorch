@@ -20,6 +20,8 @@
 //!   written atomically and read under [`Limits`].
 //! - [`Envelope`]: a minimal versioned checkpoint carrying tensors plus
 //!   opaque `config`/`optimizer`/`rng` sections.
+//! - [`TrainState`]: a whole training run in one such checkpoint, so that a
+//!   resumed run continues exactly as the uninterrupted one would have.
 //! - [`stage`] + [`StagedTensors`]: the all-or-nothing restore surface —
 //!   validate a loaded map against an [`Expected`] schema under
 //!   [`LoadOptions`], then hand the caller a value whose mere existence proves
@@ -44,10 +46,13 @@ mod import;
 mod options;
 mod restore;
 pub(crate) mod safetensors_io;
+mod train_state;
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use crate::checkpoint::from_host_tensor;
 use crate::error::{Error, Result};
 use crate::nn::{Module, ModuleExt, StateDict, load_partial_state_dict};
 
@@ -56,6 +61,7 @@ pub use host_tensor::HostTensor;
 pub use import::{ImportReport, WeightImporter};
 pub use options::{Limits, LoadOptions, MissingPolicy, UnexpectedPolicy};
 pub use restore::{Expected, StagedTensors, stage};
+pub use train_state::{OptimizerState, TrainState};
 
 /// Atomically write a map of named [`HostTensor`]s to `path` as an
 /// ecosystem-compatible safetensors file.
@@ -147,7 +153,8 @@ fn reject_reserved_model_paths<'a>(
 ///
 /// This function writes model tensors only. Configuration, optimizer state,
 /// RNG state, and application sections remain caller-owned and can be added to
-/// the same envelope before [`Envelope::save`].
+/// the same envelope before [`Envelope::save`]. [`TrainState`] puts everything
+/// a training run needs into one.
 ///
 /// # Errors
 ///
@@ -173,9 +180,10 @@ pub fn save_model_state<M: Module + ?Sized>(model: &M, envelope: &mut Envelope) 
 /// The target model supplies each tensor's expected shape, dtype, and device.
 /// Missing and unexpected **model** paths follow `options`; shape and dtype
 /// mismatches are always errors. This helper selects model state from a
-/// composable envelope, ignoring its reserved optimizer section and
-/// `optim.*` tensors. Optimizer restoration remains a separate caller
-/// operation; this load does not provide a combined rollback.
+/// composable envelope, ignoring its reserved optimizer section, `optim.*`
+/// tensors and the application tensors of a [`TrainState`]. Optimizer
+/// restoration remains a separate caller operation; [`TrainState::restore`]
+/// restores both or neither.
 ///
 /// # Errors
 ///
@@ -186,16 +194,25 @@ pub fn load_model_state<M: Module + ?Sized>(
     envelope: &Envelope,
     options: &LoadOptions,
 ) -> Result<()> {
-    let model_tensors = envelope
+    let current = model.state_dict()?;
+    reject_reserved_model_paths(current.paths(), "persist::load_model_state")?;
+    let replacements = stage_model_state(&current, model_tensors(envelope, &current), options)?;
+    load_partial_state_dict(model, &replacements)
+}
+
+/// The tensors of `envelope` that are a model's, `current` being its state.
+fn model_tensors<'a>(
+    envelope: &'a Envelope,
+    current: &StateDict,
+) -> BTreeMap<String, &'a HostTensor> {
+    envelope
         .tensors()
         .iter()
         .filter(|(path, _)| !reserved_optimizer_path(path))
-        .map(|(path, tensor)| (path.clone(), tensor.clone()))
-        .collect::<BTreeMap<_, _>>();
-
-    let current = model.state_dict()?;
-    reject_reserved_model_paths(current.paths(), "persist::load_model_state")?;
-    replace_model_state(model, &current, model_tensors, options)
+        // A hand-written module may use such a path; `TrainState` refuses it.
+        .filter(|(path, _)| !train_state::is_app_tensor(path) || current.contains_key(path))
+        .map(|(path, tensor)| (path.clone(), tensor))
+        .collect()
 }
 
 /// Stage `tensors` against `current` — the state dict just taken from `model`
@@ -206,24 +223,37 @@ fn replace_model_state<M: Module + ?Sized>(
     tensors: BTreeMap<String, HostTensor>,
     options: &LoadOptions,
 ) -> Result<()> {
+    load_partial_state_dict(model, &stage_model_state(current, tensors, options)?)
+}
+
+/// Check `tensors` against `current` and put the ones it has on its devices.
+fn stage_model_state<T: Borrow<HostTensor>>(
+    current: &StateDict,
+    mut tensors: BTreeMap<String, T>,
+    options: &LoadOptions,
+) -> Result<StateDict> {
     let schema = current
         .iter()
         .map(|(path, tensor)| Expected::new(path, tensor.dtype(), tensor.dims().to_vec()))
         .collect::<Vec<_>>();
-    let staged = restore::stage_owned(&schema, tensors, options)?;
+    restore::validate(&schema, &tensors, options)?;
 
     let mut replacements = StateDict::new();
-    for (path, host) in staged.into_entries() {
-        let device = current[path.as_str()].device();
-        replacements.insert(path, crate::checkpoint::from_host_tensor(&host, &device)?)?;
+    for (path, value) in current.iter() {
+        // Taken out of the map, so that a caller's own copy is freed one tensor
+        // at a time.
+        if let Some(host) = tensors.remove(path) {
+            replacements.insert(path, from_host_tensor(host.borrow(), &value.device())?)?;
+        }
     }
-    load_partial_state_dict(model, &replacements)
+    Ok(replacements)
 }
 
 /// Save a model-only dynamic checkpoint to `path`.
 ///
-/// The file contains only model tensors. Use [`Envelope`] directly when a
-/// checkpoint also needs configuration, optimizer, RNG, or application state.
+/// The file contains only model tensors. To stop and resume training, save a
+/// [`TrainState`]. Use [`Envelope`] directly when a checkpoint also needs
+/// configuration or other sections.
 pub fn save_checkpoint<M: Module + ?Sized>(
     model: &M,
     path: impl AsRef<Path>,
@@ -238,8 +268,8 @@ pub fn save_checkpoint<M: Module + ?Sized>(
 ///
 /// The checkpoint may be a composable envelope carrying configuration,
 /// optimizer, RNG, or application state in addition to model tensors.
-/// Optimizer restoration remains a separate caller operation; this helper does
-/// not provide a combined rollback.
+/// Optimizer restoration remains a separate caller operation;
+/// [`TrainState::restore`] restores both or neither.
 pub fn load_checkpoint<M: Module + ?Sized>(
     model: &mut M,
     path: impl AsRef<Path>,

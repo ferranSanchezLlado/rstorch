@@ -115,11 +115,9 @@
 //! and checks every buffer against the parameter it belongs to before it
 //! replaces any of the optimizer's own state.
 //!
-//! **Scope.** This layer owns *optimizer* state. It deliberately does not
-//! decide the model-level checkpoint surface — which sections a full checkpoint
-//! carries, how `config` + weights reconstruct a model, or where the
-//! [`Rng`](crate::Rng) section is written. Those are one decision, and
-//! inventing half of it here would be the wrong half.
+//! **Scope.** This layer owns *optimizer* state only. To save and restore a
+//! whole training run, use [`TrainState`](crate::persist::TrainState), which
+//! calls these methods.
 //! What this module guarantees is that an optimizer's state can be written into
 //! an envelope that already holds a model's tensors, and read back out of one,
 //! without the two colliding: model keys and `optim.*` keys share a file.

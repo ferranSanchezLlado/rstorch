@@ -129,6 +129,22 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   See `examples/gpt2.rs`.
 - `DecoderTransformer::reseed_dropout` starts new dropout masks, which a loaded
   model needs for them to differ between runs.
+- `persist::TrainState` saves a training run and continues it exactly: model,
+  optimizer (`Sgd`, `Adam`, or your own through `persist::OptimizerState`),
+  random streams, frozen parameters, and named generators, tensors and counters
+  of the application. On the CPU a resumed run computes the same losses and
+  weights as an uninterrupted one, bit for bit. A restore that fails leaves
+  model and optimizer as they were. The file is a normal checkpoint, which
+  `load_checkpoint` can load the model from. 1.0.0 can too, unless it contains
+  application tensors, which it refuses in a strict load. See
+  `examples/resume.rs`.
+- `ModuleExt::rng_states` and `load_rng_states` read and set the random streams
+  of a model by path: those of `Dropout`, the recurrent layers and
+  `DecoderTransformer`, and of any `Rng` field marked `#[module(rng)]` or passed
+  to `Visitor::rng`. State dicts and existing checkpoint files are unchanged.
+- `DataLoader::batches_from` and `PrefetchLoader::batches_from` start in the
+  middle of an epoch without building the batches before it, and `nth` on their
+  iterators no longer builds the batches it passes over.
 
 ### Changed
 
