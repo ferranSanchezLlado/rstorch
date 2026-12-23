@@ -809,3 +809,76 @@ fn sum_to_rejects_shapes_that_never_broadcast() {
         Err(Error::Unsupported { op: "reduce", .. })
     ));
 }
+
+/// An element count that fits in `usize` but in no allocator must come back as
+/// an error: the default allocation path aborts the whole process instead.
+#[test]
+fn constructors_report_an_unallocatable_size() {
+    fn assert_refused(what: &str, result: Result<Tensor>) {
+        assert!(
+            matches!(result, Err(Error::Backend { .. })),
+            "{what}: {:?}",
+            result.map(|t| t.shape().clone())
+        );
+    }
+
+    let huge = [usize::MAX / 8];
+    let floats = [DType::F16, DType::BF16, DType::F32, DType::F64];
+    for dtype in floats.into_iter().chain([DType::I64, DType::Bool]) {
+        assert_refused("zeros", Tensor::zeros(huge, dtype, &CPU));
+        assert_refused("ones", Tensor::ones(huge, dtype, &CPU));
+        if dtype != DType::Bool {
+            assert_refused("arange", Tensor::arange(0.0, 1e18, 1.0, dtype, &CPU));
+        }
+    }
+
+    {
+        let _guard = crate::lazy::set_fusion(true);
+        let deferred = Tensor::zeros(huge, DType::F32, &CPU).unwrap();
+        assert_refused("deferred zeros", deferred.realize().map(|()| deferred));
+    }
+
+    let mut rng = Rng::seed(0);
+    for dtype in floats {
+        assert_refused("rand", Tensor::rand(huge, dtype, &CPU, &mut rng));
+        assert_refused("randn", Tensor::randn(huge, dtype, &CPU, &mut rng));
+    }
+    assert!(crate::nn::Linear::new(1, usize::MAX / 8, &CPU, &mut rng).is_err());
+    assert_eq!(
+        rng.state(),
+        Rng::seed(0).state(),
+        "a refused draw must not consume randomness"
+    );
+}
+
+/// Whether an oversized shape is refused must not depend on where its zero
+/// sits: the element count is zero either way, but products over the remaining
+/// axes, which strides and kernels do compute, overflow.
+#[test]
+fn a_zero_axis_does_not_hide_an_overflowing_shape() {
+    let mut rng = Rng::seed(0);
+    for shape in [
+        [usize::MAX, 2, 0],
+        [usize::MAX, 0, 2],
+        [0, usize::MAX, 2],
+        [2, usize::MAX, 0],
+    ] {
+        for result in [
+            Tensor::zeros(shape, DType::F32, &CPU),
+            Tensor::rand(shape, DType::F32, &CPU, &mut rng),
+            Tensor::randn(shape, DType::F32, &CPU, &mut rng),
+            Tensor::from_vec(Vec::<f32>::new(), shape, &CPU),
+            Tensor::zeros([1, 1, 1], DType::F32, &CPU).and_then(|t| t.broadcast_to(shape)),
+            Tensor::zeros([0], DType::F32, &CPU).and_then(|t| t.reshape(shape)),
+        ] {
+            assert!(result.is_err(), "{shape:?}");
+        }
+    }
+
+    // Ordinary empty shapes, and a large axis that overflows nothing, are fine.
+    for shape in [[0, 3, 2], [3, 2, 0], [usize::MAX, 1, 0]] {
+        let empty = Tensor::zeros(shape, DType::F32, &CPU).unwrap();
+        assert_eq!(empty.num_elements(), 0);
+        assert!(empty.to_vec::<f32>().unwrap().is_empty());
+    }
+}

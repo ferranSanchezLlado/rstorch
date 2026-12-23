@@ -98,10 +98,11 @@ fn main() -> Result<()> {
             let loss = model.forward(&x, Mode::TRAIN)?.cross_entropy(&y)?;
             total += loss.item()?;
             batches += 1;
-            // `backward` hands over the one `Grads` for this step and `step`
-            // consumes it. There is no `zero_grad`: gradients are never
-            // accumulated in the parameters, so there is nothing to clear.
-            optimizer.step(&mut model, loss.backward()?)?;
+            // `into_backward` frees the graph and hands over the one `Grads`
+            // for this step, and `step` consumes it. There is no `zero_grad`:
+            // gradients are never accumulated in the parameters, so there is
+            // nothing to clear.
+            optimizer.step(&mut model, loss.into_backward()?)?;
         }
         if epoch % 5 == 0 || epoch == EPOCHS - 1 {
             println!("epoch {epoch:>2}  loss {:.4}", total / batches as f64);

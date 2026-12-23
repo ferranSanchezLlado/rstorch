@@ -15,8 +15,26 @@ use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 #[cfg(feature = "testing")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// A [`System`]-backed allocator that feeds [`allocation_stats`].
+///
+/// The library never installs it: a program has exactly one global allocator,
+/// and that choice belongs to the final binary. A test binary that wants the
+/// counters declares it itself; without that, every counter stays at zero.
+///
+/// ```
+/// use rstorch::testing::{CountingAllocator, allocation_stats};
+///
+/// #[global_allocator]
+/// static ALLOCATOR: CountingAllocator = CountingAllocator;
+///
+/// let before = allocation_stats().allocations;
+/// let values = vec![1u8; 64];
+/// assert!(allocation_stats().allocations > before);
+/// # drop(values);
+/// ```
 #[cfg(feature = "testing")]
-struct CountingAllocator;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CountingAllocator;
 
 #[cfg(feature = "testing")]
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -28,10 +46,8 @@ static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "testing")]
-#[global_allocator]
-static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
-
-#[cfg(feature = "testing")]
+// SAFETY: every method forwards to `System` unchanged and only updates atomic
+// counters around the call, so `System`'s guarantees carry over.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
         // SAFETY: delegated unchanged to the process allocator.
@@ -55,24 +71,21 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // SAFETY: delegated unchanged to the process allocator.
         unsafe { System.dealloc(ptr, layout) };
         DEALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
-            Some(live.saturating_sub(layout.size()))
-        });
+        LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: AllocLayout, new_size: usize) -> *mut u8 {
         // SAFETY: delegated unchanged to the process allocator.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-            let live = LIVE_BYTES.load(Ordering::Relaxed);
-            let adjusted = if new_size >= layout.size() {
-                live.saturating_add(new_size - layout.size())
+            // One atomic adjustment by the difference: a load and a separate
+            // store would drop whatever another thread recorded in between.
+            if new_size >= layout.size() {
+                record_alloc(new_size - layout.size());
             } else {
-                live.saturating_sub(layout.size() - new_size)
-            };
-            LIVE_BYTES.store(adjusted, Ordering::Relaxed);
-            update_peak(adjusted);
+                ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+                LIVE_BYTES.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
         }
         new_ptr
     }
@@ -96,7 +109,7 @@ fn update_peak(live: usize) {
     }
 }
 
-/// Allocation counters collected by the optional testing allocator.
+/// Allocation counters collected by [`CountingAllocator`].
 #[cfg(feature = "testing")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocationStats {

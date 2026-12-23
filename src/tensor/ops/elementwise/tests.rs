@@ -2,7 +2,7 @@
 //! and gradients.
 
 use super::*;
-use crate::backend::test_devices;
+use crate::backend::for_each_test_device;
 use crate::device::Device;
 use crate::error::Error;
 use crate::shape::Shape;
@@ -133,10 +133,18 @@ fn maximum_and_minimum() {
     assert_eq!(v(&a.maximum(&s).unwrap()), vec![1.0, 5.0, 0.0]);
 }
 
-/// `extremum_backward` is a pure function over already-detached operands,
-/// so unlike the closures it lives inside it can be driven without the
-/// engine exists. Ties and broadcast reduction are the parts worth
-/// pinning down early.
+/// Differentiate `op(a, b)` under the cotangent `g`, one gradient per operand.
+fn extremum_grads(
+    op: fn(&Tensor, &Tensor) -> Result<Tensor>,
+    a: &Tensor,
+    b: &Tensor,
+    g: &Tensor,
+) -> (Tensor, Tensor) {
+    let (a, b) = (a.traced().unwrap(), b.traced().unwrap());
+    let grads = op(&a, &b).unwrap().mul(g).unwrap().backward().unwrap();
+    (grads.wrt_input(&a).unwrap(), grads.wrt_input(&b).unwrap())
+}
+
 #[test]
 fn extremum_backward_splits_ties_and_reduces_broadcasts() {
     let a = t(&[1.0, 3.0, 5.0], [3]);
@@ -144,14 +152,14 @@ fn extremum_backward_splits_ties_and_reduces_broadcasts() {
     let g = t(&[10.0, 10.0, 10.0], [3]);
 
     // b, tie, a wins: the tied element hands each side half the cotangent.
-    let grads = extremum_backward(&g, &a, &b, a.dims(), b.dims(), true).unwrap();
-    assert_eq!(v(grads[0].as_ref().unwrap()), vec![0.0, 5.0, 10.0]);
-    assert_eq!(v(grads[1].as_ref().unwrap()), vec![10.0, 5.0, 0.0]);
+    let (da, db) = extremum_grads(Tensor::maximum, &a, &b, &g);
+    assert_eq!(v(&da), vec![0.0, 5.0, 10.0]);
+    assert_eq!(v(&db), vec![10.0, 5.0, 0.0]);
 
     // `minimum` flips which side wins, tie handling unchanged.
-    let grads = extremum_backward(&g, &a, &b, a.dims(), b.dims(), false).unwrap();
-    assert_eq!(v(grads[0].as_ref().unwrap()), vec![10.0, 5.0, 0.0]);
-    assert_eq!(v(grads[1].as_ref().unwrap()), vec![0.0, 5.0, 10.0]);
+    let (da, db) = extremum_grads(Tensor::minimum, &a, &b, &g);
+    assert_eq!(v(&da), vec![10.0, 5.0, 0.0]);
+    assert_eq!(v(&db), vec![0.0, 5.0, 10.0]);
 
     // A broadcast operand's cotangent comes back at that operand's own
     // shape: max([[1,1],[4,4]], [[2,3],[2,3]]) takes the row in the top
@@ -159,11 +167,11 @@ fn extremum_backward_splits_ties_and_reduces_broadcasts() {
     let col = t(&[1.0, 4.0], [2, 1]);
     let row = t(&[2.0, 3.0], [2]);
     let g = t(&[1.0, 1.0, 1.0, 1.0], [2, 2]);
-    let grads = extremum_backward(&g, &col, &row, col.dims(), row.dims(), true).unwrap();
-    assert_eq!(grads[0].as_ref().unwrap().dims(), &[2, 1]);
-    assert_eq!(v(grads[0].as_ref().unwrap()), vec![0.0, 2.0]);
-    assert_eq!(grads[1].as_ref().unwrap().dims(), &[2]);
-    assert_eq!(v(grads[1].as_ref().unwrap()), vec![1.0, 1.0]);
+    let (dcol, drow) = extremum_grads(Tensor::maximum, &col, &row, &g);
+    assert_eq!(dcol.dims(), &[2, 1]);
+    assert_eq!(v(&dcol), vec![0.0, 2.0]);
+    assert_eq!(drow.dims(), &[2]);
+    assert_eq!(v(&drow), vec![1.0, 1.0]);
 }
 
 #[test]
@@ -757,9 +765,7 @@ fn softplus_and_elu_keep_small_values(device: Device) {
 
 #[test]
 fn softplus_and_elu_keep_small_values_everywhere() {
-    for device in test_devices() {
-        softplus_and_elu_keep_small_values(device);
-    }
+    for_each_test_device(softplus_and_elu_keep_small_values);
 }
 
 /// The slope alone may underflow where the slope times the cotangent does not.
@@ -776,7 +782,7 @@ fn softplus_and_elu_backpropagate_tiny_slopes() {
     let got = grad(&x, 1e308, &Tensor::softplus);
     assert!((got / want - 1.0).abs() < 1e-9, "{got} vs {want}");
 
-    for device in test_devices() {
+    for_each_test_device(|device| {
         for dtype in [DType::F16, DType::BF16] {
             let x = t(&[-16.5], [1]).to_dtype(dtype).unwrap();
             let Ok(x) = x.to_device(&device) else {
@@ -794,7 +800,7 @@ fn softplus_and_elu_backpropagate_tiny_slopes() {
                 "elu {dtype} {device}: {got}"
             );
         }
-    }
+    });
 }
 
 // ------------------------------------------------------------------
@@ -849,16 +855,14 @@ fn cumsum_everywhere(device: Device) {
 
 #[test]
 fn cumsum_scans_every_axis() {
-    for device in test_devices() {
-        cumsum_everywhere(device);
-    }
+    for_each_test_device(cumsum_everywhere);
 }
 
 /// The running total may pass through values the dtype cannot hold; only the
 /// totals themselves are rounded to it.
 #[test]
 fn reduced_cumsum_rounds_each_total_once() {
-    for device in test_devices() {
+    for_each_test_device(|device| {
         for dtype in [DType::F16, DType::BF16] {
             let on = |data: &[f32]| {
                 let x = t(data, [data.len()]).to_dtype(dtype).unwrap();
@@ -888,7 +892,7 @@ fn reduced_cumsum_rounds_each_total_once() {
             // 1, 4e4 + 1, 8e4 + 1 and 4e4 + 1, each rounded once.
             assert_eq!(got, vec![top, twice, top, 1.0], "{dtype} {device}");
         }
-    }
+    });
 }
 
 #[test]

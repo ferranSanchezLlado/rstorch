@@ -1136,6 +1136,40 @@ fn grad_fused_layer_norm_wrt_input_weight_and_bias() {
 }
 
 #[test]
+fn fused_layer_norm_computes_and_saves_only_what_is_needed() {
+    let x = t(&[1.0, 2.0, 4.0, 0.0, -1.0, 3.0], [2, 3]);
+    let w = t(&[1.0, 2.0, 0.5], [3]);
+    let b = t(&[0.0, 1.0, -1.0], [3]);
+    let g = t(&[1.0, -2.0, 3.0, 0.5, 4.0, 1.0], [2, 3]);
+    let run = |needs: [bool; 3]| {
+        let leaf = |(t, need): (&Tensor, bool)| if need { t.traced().unwrap() } else { t.clone() };
+        let [x, w, b] = [(&x, needs[0]), (&w, needs[1]), (&b, needs[2])].map(leaf);
+        let (out, forward) =
+            crate::backend::launches::during(|| fused_layer_norm(&x, &w, &b, 1e-5).unwrap());
+        let options = crate::BackwardOptions::new().with_cotangent(g.clone());
+        let (grads, backward) =
+            crate::backend::launches::during(|| out.backward_with(&options).unwrap());
+        let fused = |log: &[String]| log.iter().filter(|k| k.starts_with("LayerNorm")).count();
+        // The second scalar asks the forward kernel for its statistics.
+        let saves = forward
+            .iter()
+            .any(|k| k.starts_with("LayerNorm") && k.contains(", "));
+        let grads = [&x, &w, &b].map(|t| grads.wrt_input(t).ok().map(|g| v(&g)));
+        (grads, saves, fused(&backward))
+    };
+    let (full, _, _) = run([true; 3]);
+    for mask in 1..8u8 {
+        let needs = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+        let (grads, saves, input_kernels) = run(needs);
+        for i in 0..3 {
+            assert_eq!(grads[i].as_ref(), full[i].as_ref().filter(|_| needs[i]));
+        }
+        assert_eq!(saves, needs[0] || needs[1], "{needs:?}");
+        assert_eq!(input_kernels, usize::from(needs[0]), "{needs:?}");
+    }
+}
+
+#[test]
 fn fused_layer_norm_preserves_mode_and_parameter_freezing() {
     let x = t(&[0.5, -1.5, 2.0, 0.25, -0.75, 1.25], [2, 3]);
     let mut norm = LayerNorm::new([3], &CPU).unwrap();

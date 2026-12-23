@@ -527,24 +527,30 @@ impl BackendOps for CpuBackend {
         cpu::host::copy_into(src, dst, dst_layout)
     }
     fn full(&self, len: usize, dtype: DType, value: f64) -> Result<Storage> {
-        Ok(cpu::host::full(len, dtype, value))
+        cpu::host::full(len, dtype, value)
     }
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage> {
         Ok(cpu::host::cast(x, to))
     }
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note(op);
         cpu::elementwise::binary(op, lhs, rhs)
     }
     fn binary_scalar(&self, op: BinaryOp, x: View<'_>, scalar: f64) -> Result<Storage> {
         cpu::elementwise::binary_scalar(op, x, scalar)
     }
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note(op);
         cpu::elementwise::unary(op, x)
     }
     fn compare(&self, op: CmpOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         cpu::elementwise::compare(op, lhs, rhs)
     }
     fn where_cond(&self, cond: View<'_>, on_true: View<'_>, on_false: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note("where_cond");
         cpu::elementwise::where_cond(cond, on_true, on_false)
     }
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f64) -> Result<Storage> {
@@ -563,6 +569,8 @@ impl BackendOps for CpuBackend {
         cpu::reduce::arg_reduce(op, x, axis)
     }
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note("matmul");
         cpu::matmul::matmul(lhs, rhs)
     }
     fn index_select(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
@@ -593,28 +601,57 @@ impl BackendOps for CpuBackend {
         cpu::index::arg_sort(x, axis, descending)
     }
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note(op);
         cpu::conv::conv(op, inputs, params)
     }
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
+        #[cfg(test)]
+        launches::note(format_args!("{op:?}{scalars:?}"));
         cpu::fused::fused(op, inputs, scalars)
     }
 }
 
-/// The devices a numerics test should cover: the CPU, plus each accelerator
-/// this build has, unless its `RSTORCH_SKIP_*_TESTS` variable is set.
+/// Run a numerics test on the CPU and on each accelerator this build has,
+/// unless its `RSTORCH_SKIP_*_TESTS` variable is set. Metal runs take the
+/// hardware lane, because other tests there count what crosses the host.
 #[cfg(test)]
-pub(crate) fn test_devices() -> Vec<Device> {
-    #[allow(unused_mut)]
-    let mut devices = vec![Device::Cpu];
+pub(crate) fn for_each_test_device(test: impl Fn(Device)) {
+    test(Device::Cpu);
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_none() {
-        devices.push(Device::Metal(0));
+    if let Some(_lane) = metal::tests::hardware_lane() {
+        test(Device::Metal(0));
     }
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-    if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_none() {
-        devices.push(Device::Wgpu(0));
+    if wgpu::tests::adapter_available() {
+        test(Device::Wgpu(0));
     }
-    devices
+}
+
+/// A record of the CPU kernels one thread launches, so a test can prove that a
+/// kernel did *not* run. Covers the entry points a backward rule may skip.
+#[cfg(test)]
+pub(crate) mod launches {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn note(kernel: impl std::fmt::Debug) {
+        LOG.with_borrow_mut(|log| {
+            if let Some(log) = log {
+                log.push(format!("{kernel:?}").trim_matches('"').to_string());
+            }
+        });
+    }
+
+    /// Run `f`, returning its value and the kernels it launched, in order.
+    pub(crate) fn during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        LOG.set(Some(Vec::new()));
+        let value = f();
+        (value, LOG.take().unwrap_or_default())
+    }
 }
 
 /// The single dispatch point: every tensor op routes

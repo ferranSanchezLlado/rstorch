@@ -33,10 +33,11 @@
 //! module that visits one parameter twice or whose two walks disagree — is
 //! raised before the first [`Param::set`](crate::nn::Param::set), and neither
 //! the model nor any moment buffer or step clock moves. Once that pre-pass has
-//! passed, the only remaining failure is the backend's (an allocation failure
-//! mid-update), and *that* one can leave the update partially applied; it is
-//! reported, not swallowed, but a run must treat it as fatal rather than retry
-//! the step.
+//! passed, two failures remain: the backend's (an allocation failure
+//! mid-update), and a hand-written module whose
+//! [`visit_mut`](crate::nn::Module::visit_mut) changes between the check and the
+//! update. *Those* can leave the update partially applied; they are reported,
+//! not swallowed, but a run must treat them as fatal rather than retry the step.
 //!
 //! # Writing your own optimizer
 //!

@@ -27,7 +27,7 @@
 //! Python-style wrap.
 
 use super::{require_dtype, same_device};
-use crate::autograd::{self, BackwardFn};
+use crate::autograd;
 use crate::backend::{CmpOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -160,17 +160,18 @@ impl Tensor {
         )?;
         let out = Tensor::from_parts(storage, Layout::contiguous(out_dims)?);
 
-        let shape = self.shape().clone();
-        let dtype = self.dtype();
-        let device = self.device();
-        // The index set is a constant of the backward: capture it detached so
-        // the closure never holds a graph.
-        let idx = indices.detach();
-        let backward: BackwardFn = Box::new(move |g| {
-            let grad = index_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
-            Ok(vec![Some(grad)])
-        });
-        Ok(autograd::record(OP, out, &[self], backward))
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let shape = self.shape().clone();
+            let dtype = self.dtype();
+            let device = self.device();
+            // The index set is a constant of the backward: capture it detached so
+            // the closure never holds a graph.
+            let idx = indices.detach();
+            move |_, g| {
+                let grad = index_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
+                Ok(vec![Some(grad)])
+            }
+        }))
     }
 
     /// Gather individual elements along `axis` through a **same-rank**
@@ -243,15 +244,16 @@ impl Tensor {
         )?;
         let out = Tensor::from_parts(storage, Layout::contiguous(indices.shape().clone())?);
 
-        let shape = self.shape().clone();
-        let dtype = self.dtype();
-        let device = self.device();
-        let idx = indices.detach();
-        let backward: BackwardFn = Box::new(move |g| {
-            let grad = scatter_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
-            Ok(vec![Some(grad)])
-        });
-        Ok(autograd::record(OP, out, &[self], backward))
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let shape = self.shape().clone();
+            let dtype = self.dtype();
+            let device = self.device();
+            let idx = indices.detach();
+            move |_, g| {
+                let grad = scatter_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
+                Ok(vec![Some(grad)])
+            }
+        }))
     }
 
     // ---- index and mask builders ----------------------------------------
