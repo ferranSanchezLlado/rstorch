@@ -33,3 +33,11 @@ fn bad_indices_are_reported() {
     }
     workloads::bad_indices_are_reported(&DEVICE);
 }
+
+#[test]
+fn second_order_matches_cpu() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    workloads::second_order_matches_cpu(&DEVICE)
+}
