@@ -1,9 +1,9 @@
 //! Recurrent layers: [`Rnn`], [`Lstm`], [`Gru`] and their single-step cells.
 //!
 //! All six types share one implementation. A [`Weights`] is one direction of
-//! one layer — the four `PyTorch` parameters plus the [`Kind`] of recurrence
-//! they drive — and [`Step::run`] drives it over a sequence. A cell wraps
-//! one `Weights`; a layer wraps a [`Stack`] of them.
+//! one layer — the four `PyTorch` parameters — and a [`Step`] runs the
+//! recurrence they parameterize, named by its [`Kind`], over a sequence. A
+//! cell wraps one `Weights`; a layer wraps a [`Stack`] of them.
 //!
 //! # Where the work goes
 //!
@@ -19,7 +19,7 @@ use crate::nn::{Dropout, Forward, Mode, Module, Param, Visitor, VisitorMut};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
-/// Which recurrence a [`Weights`] drives.
+/// Which recurrence to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Tanh,
@@ -61,7 +61,7 @@ impl State for Tensor {
 }
 
 /// The state of an [`Lstm`] or [`LstmCell`]: the hidden state and the cell
-/// state, which always have the same shape.
+/// state.
 ///
 /// ```
 /// # use rstorch::nn::LstmState;
@@ -86,6 +86,14 @@ impl LstmState {
     pub fn new(h: Tensor, c: Tensor) -> LstmState {
         LstmState { h, c }
     }
+
+    /// The same values with no autograd graph behind them, as
+    /// [`Tensor::detach`]. Call it on a state carried into the next training
+    /// chunk; see [`RecurrentInput`].
+    #[must_use]
+    pub fn detach(&self) -> LstmState {
+        LstmState::new(self.h.detach(), self.c.detach())
+    }
 }
 
 impl State for LstmState {
@@ -101,17 +109,13 @@ impl State for LstmState {
     }
 }
 
-/// The [`Forward`] input of the recurrent layers and cells: the input, the
-/// optional initial state, and the optional sequence lengths.
+/// The [`Forward`] input of the recurrent layers: the sequences, the optional
+/// initial state, and the optional sequence lengths.
 ///
-/// `S` is the state type: a [`Tensor`] for [`Rnn`]/[`Gru`] and their cells, an
-/// [`LstmState`] for the LSTM. It is inferred from the layer the input is
-/// passed to, so it rarely has to be written.
-///
-/// | | `x` | each state tensor |
-/// |---|---|---|
-/// | layer | `[batch, seq, input_size]` | `[num_layers * directions, batch, hidden_size]` |
-/// | cell | `[batch, input_size]` | `[batch, hidden_size]` |
+/// `S` is the state type: a [`Tensor`] for [`Rnn`] and [`Gru`], an
+/// [`LstmState`] for [`Lstm`]. It is inferred from the layer the input is
+/// passed to, so it rarely has to be written. Each state tensor is
+/// `[num_layers * directions, batch, hidden_size]`.
 ///
 /// ```
 /// # use rstorch::nn::{Forward, Gru, Mode, RecurrentInput};
@@ -123,20 +127,48 @@ impl State for LstmState {
 /// let x = Tensor::rand([2, 5, 3], DType::F32, &dev, &mut rng)?;
 ///
 /// // The second sequence is only three steps long.
-/// let input = RecurrentInput::new(x.clone(), None).with_lengths([5, 3]);
+/// let input = RecurrentInput::new(x, None).with_lengths([5, 3]);
 /// let (output, state) = gru.forward(&input, Mode::EVAL)?;
 /// assert_eq!(output.dims(), &[2, 5, 8]);
-///
-/// // Carry the state into the next chunk of the same sequences.
-/// let (_, state) = gru.forward(&RecurrentInput::new(x, Some(state)), Mode::EVAL)?;
 /// assert_eq!(state.dims(), &[1, 2, 8]);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Training on a long sequence in chunks
+///
+/// A state returned under a recording [`Mode`] carries the graph that produced
+/// it. Passed on as it is, the next chunk's backward pass runs through every
+/// earlier chunk again, and each step costs more than the last. Detach the
+/// state between chunks — truncated backpropagation through time — to carry
+/// its value and leave the graph behind:
+///
+/// ```
+/// # use rstorch::nn::{Forward, Lstm, Mode, RecurrentInput};
+/// # use rstorch::optim::Sgd;
+/// # use rstorch::{DType, Device, Rng, Tensor};
+/// # fn main() -> rstorch::Result<()> {
+/// # let dev = Device::Cpu;
+/// # let mut rng = Rng::seed(0);
+/// # let mut optimizer = Sgd::new(0.1);
+/// let mut lstm = Lstm::new(3, 8, &dev, &mut rng)?;
+/// let long = Tensor::rand([2, 20, 3], DType::F32, &dev, &mut rng)?;
+///
+/// let mut state = None;
+/// for chunk in long.chunk(4, 1)? {
+///     let (output, last) = lstm.forward(&RecurrentInput::new(chunk, state), Mode::TRAIN)?;
+///     optimizer.step(&mut lstm, output.mean_all()?.backward()?)?;
+///     state = Some(last.detach());
+/// }
+/// // Nothing is left to differentiate through.
+/// assert!(state.unwrap().h.sum_all()?.backward().is_err());
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RecurrentInput<S = Tensor> {
-    /// The input sequence (or, for a cell, the input at one step).
+    /// The input sequences, `[batch, seq, input_size]`.
     pub x: Tensor,
     /// The initial state; `None` starts from zeros.
     pub state: Option<S>,
@@ -165,9 +197,9 @@ impl<S> RecurrentInput<S> {
     /// the final state is the one at its last real step and the padding
     /// values never matter — in the reverse direction too, which starts at
     /// the last real step. This is what `PyTorch` spells
-    /// `pack_padded_sequence`; the lengths need not be sorted.
-    ///
-    /// Only the layers accept lengths. A cell sees one step, and rejects them.
+    /// `pack_padded_sequence`, except that the lengths need not be sorted and
+    /// may be zero: an empty sequence's output is all zeros and its final
+    /// state is its initial state.
     #[must_use]
     pub fn with_lengths(mut self, lengths: impl Into<Vec<usize>>) -> RecurrentInput<S> {
         self.lengths = Some(lengths.into());
@@ -175,8 +207,8 @@ impl<S> RecurrentInput<S> {
     }
 }
 
-/// The shape of a recurrent layer: sizes, depth, directions, biases, and
-/// dropout. Shared by [`Rnn`], [`Lstm`] and [`Gru`].
+/// The shape of a recurrent layer: sizes, depth, directions, biases, dropout,
+/// and an [`Rnn`]'s nonlinearity. Shared by [`Rnn`], [`Lstm`] and [`Gru`].
 ///
 /// ```
 /// # use rstorch::nn::{Lstm, ModuleExt, RecurrentConfig};
@@ -200,10 +232,11 @@ pub struct RecurrentConfig {
     bidirectional: bool,
     bias: bool,
     dropout: f64,
+    relu: bool,
 }
 
 impl RecurrentConfig {
-    /// One forward layer with biases and no dropout.
+    /// One forward layer with biases, no dropout and, for an [`Rnn`], `tanh`.
     #[must_use]
     pub fn new(input_size: usize, hidden_size: usize) -> RecurrentConfig {
         RecurrentConfig {
@@ -213,6 +246,7 @@ impl RecurrentConfig {
             bidirectional: false,
             bias: true,
             dropout: 0.0,
+            relu: false,
         }
     }
 
@@ -248,6 +282,14 @@ impl RecurrentConfig {
         self
     }
 
+    /// Use `ReLU` instead of `tanh` (default: `tanh`). Only an [`Rnn`] has the
+    /// choice; [`Lstm`] and [`Gru`] reject a config that sets this.
+    #[must_use]
+    pub fn with_relu(mut self) -> RecurrentConfig {
+        self.relu = true;
+        self
+    }
+
     /// The width of the input's feature axis.
     pub fn input_size(&self) -> usize {
         self.input_size
@@ -278,6 +320,11 @@ impl RecurrentConfig {
         self.dropout
     }
 
+    /// Whether an [`Rnn`] uses `ReLU` rather than `tanh`.
+    pub fn relu(&self) -> bool {
+        self.relu
+    }
+
     /// 2 when bidirectional, 1 otherwise.
     fn directions(&self) -> usize {
         1 + usize::from(self.bidirectional)
@@ -288,7 +335,6 @@ impl RecurrentConfig {
 /// (`[gates * hidden, input]`), `weight_hh` (`[gates * hidden, hidden]`),
 /// `bias_ih` and `bias_hh` (`[gates * hidden]`).
 struct Weights {
-    kind: Kind,
     weight_ih: Param,
     weight_hh: Param,
     /// `bias_ih` and `bias_hh`: a layer has both or neither.
@@ -332,7 +378,6 @@ impl Weights {
             Ok(Param::new(Tensor::from_vec(values, dims, device)?))
         };
         Ok(Weights {
-            kind,
             weight_ih: draw(&[rows, input_size])?,
             weight_hh: draw(&[rows, hidden_size])?,
             bias: if bias {
@@ -373,32 +418,19 @@ impl Weights {
     }
 
     /// Project `x` (`[n, input]`) for every step at once, and bind the hidden
-    /// weights for the steps that consume it.
-    fn project(&self, x: &Tensor, mode: Mode) -> Result<(Tensor, Step)> {
-        // Both weights multiply `n` rows in total over the pass, all at once or
-        // step by step. The CPU matmul kernel is about twice as fast over a
-        // row-major right-hand side as over a transposed view, which pays for
-        // materializing the transpose from about 64 rows on, at any width.
-        let materialize = x.dims()[0] > 64;
-        let transposed = |weight: &Param| {
-            let view = weight.get(mode).transpose(0, 1)?;
-            if materialize {
-                view.contiguous()
-            } else {
-                Ok(view)
-            }
-        };
-        let projected = x.matmul(&transposed(&self.weight_ih)?)?;
+    /// weights for the steps of `kind` that consume it.
+    fn project(&self, kind: Kind, x: &Tensor, mode: Mode) -> Result<(Tensor, Step)> {
+        let projected = x.matmul(&self.weight_ih.get(mode).transpose(0, 1)?)?;
         let mut step = Step {
-            kind: self.kind,
-            weight_hh: transposed(&self.weight_hh)?,
+            kind,
+            weight_hh: self.weight_hh.get(mode).transpose(0, 1)?,
             bias_hh: None,
         };
         let Some((bias_ih, bias_hh)) = &self.bias else {
             return Ok((projected, step));
         };
         let mut bias = bias_ih.get(mode);
-        if self.kind == Kind::Gru {
+        if kind == Kind::Gru {
             // The reset gate scales `bias_hh` along with the hidden
             // projection, so it cannot be folded into the input's.
             step.bias_hh = Some(bias_hh.get(mode));
@@ -555,10 +587,18 @@ fn initial_state<S: State>(
         return Ok(vec![Tensor::zeros(dims, x.dtype(), &x.device())?; S::PARTS]);
     };
     let parts = state.parts();
-    match parts.iter().find(|part| part.dims() != dims) {
-        Some(part) => Err(Error::shape_mismatch(op, dims, part.shape())),
-        None => Ok(parts),
+    for part in &parts {
+        if part.dims() != dims {
+            return Err(Error::shape_mismatch(op, dims, part.shape()));
+        }
+        if part.device() != x.device() {
+            return Err(Error::device_mismatch(op, x.device(), part.device()));
+        }
+        if part.dtype() != x.dtype() {
+            return Err(Error::dtype_mismatch(op, x.dtype(), part.dtype()));
+        }
     }
+    Ok(parts)
 }
 
 /// Check that `x` has `rank` axes and `input_size` features.
@@ -581,6 +621,9 @@ fn check_input(op: &'static str, x: &Tensor, rank: usize, input_size: usize) -> 
 /// The stacked, optionally bidirectional layer behind [`Rnn`], [`Lstm`] and
 /// [`Gru`].
 struct Stack {
+    /// `Tanh` for every [`Rnn`]: which of its two nonlinearities to use is the
+    /// config's to say.
+    kind: Kind,
     config: RecurrentConfig,
     /// Layer-major, forward direction before reverse — the order of the
     /// state's leading axis.
@@ -599,6 +642,12 @@ impl Stack {
         if config.num_layers == 0 {
             return Err(Error::invalid_arg(op, "num_layers must be non-zero"));
         }
+        if config.relu && kind != Kind::Tanh {
+            return Err(Error::invalid_arg(
+                op,
+                "only an Rnn can use ReLU as its nonlinearity",
+            ));
+        }
         let mut weights = Vec::new();
         for layer in 0..config.num_layers {
             let input_size = if layer == 0 {
@@ -613,6 +662,7 @@ impl Stack {
         }
         let dropout = Dropout::new(config.dropout, rng)?;
         Ok(Stack {
+            kind,
             config,
             weights,
             dropout,
@@ -666,6 +716,11 @@ impl Stack {
             // it meets a zero cotangent and makes a NaN.
             x = x.masked_fill(&padding.mask, 0.0)?;
         }
+        let kind = if self.config.relu {
+            Kind::Relu
+        } else {
+            self.kind
+        };
         let mut finals: Vec<Vec<Tensor>> = vec![Vec::new(); S::PARTS];
         for (layer, directions) in self.weights.chunks(self.config.directions()).enumerate() {
             if layer > 0 {
@@ -679,7 +734,7 @@ impl Stack {
                     .iter()
                     .map(|part| part.narrow(0, index, 1)?.squeeze(0))
                     .collect::<Result<Vec<_>>>()?;
-                let (projected, step) = weights.project(&flat, mode)?;
+                let (projected, step) = weights.project(kind, &flat, mode)?;
                 let (output, last) =
                     step.run(&projected, seq, state, direction == 1, padding.as_ref())?;
                 outputs.push(output);
@@ -725,6 +780,7 @@ macro_rules! cell {
                 const OP: &str = concat!(stringify!($cell), "::new");
                 let sizes = (input_size, hidden_size);
                 Ok($cell {
+                    kind: $kind,
                     weights: Weights::new(OP, $kind, sizes, true, device, rng)?,
                 })
             }
@@ -752,35 +808,17 @@ macro_rules! cell {
             /// # Errors
             ///
             /// [`Error::RankMismatch`] or [`Error::ShapeMismatch`] if `x` or
-            /// the state has the wrong shape, and whatever the underlying ops
-            /// report for a dtype or device mismatch.
+            /// the state has the wrong shape, [`Error::DeviceMismatch`] or
+            /// [`Error::DTypeMismatch`] if the state disagrees with `x`, and
+            /// whatever the underlying ops report if `x` disagrees with the
+            /// parameters.
             pub fn step(&self, x: &Tensor, state: Option<&$state>, mode: Mode) -> Result<$state> {
                 const OP: &str = concat!(stringify!($cell), "::step");
                 check_input(OP, x, 2, self.input_size())?;
                 let dims = [x.dims()[0], self.hidden_size()];
                 let state = initial_state(OP, state, &dims, x)?;
-                let (projected, step) = self.weights.project(x, mode)?;
+                let (projected, step) = self.weights.project(self.kind, x, mode)?;
                 Ok(State::from_parts(step.apply(&projected, &state)?))
-            }
-        }
-
-        impl Forward<RecurrentInput<$state>> for $cell {
-            type Output = $state;
-
-            #[doc = concat!("[`step`](", stringify!($cell), "::step) over the input's `x` and `state`.")]
-            ///
-            /// # Errors
-            ///
-            #[doc = concat!("As [`step`](", stringify!($cell), "::step), and [`Error::InvalidArg`] if the")]
-            /// input carries sequence lengths, which one step has no use for.
-            fn forward(&mut self, input: &RecurrentInput<$state>, mode: Mode) -> Result<$state> {
-                if input.lengths.is_some() {
-                    return Err(Error::invalid_arg(
-                        concat!(stringify!($cell), "::forward"),
-                        "a cell runs a single step and takes no sequence lengths",
-                    ));
-                }
-                self.step(&input.x, input.state.as_ref(), mode)
             }
         }
 
@@ -798,9 +836,10 @@ macro_rules! cell {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(
                     f,
-                    concat!(stringify!($cell), "({} -> {})"),
+                    concat!(stringify!($cell), "({} -> {}{})"),
                     self.input_size(),
-                    self.hidden_size()
+                    self.hidden_size(),
+                    if self.kind == Kind::Relu { ", relu" } else { "" }
                 )
             }
         }
@@ -833,8 +872,9 @@ macro_rules! layer {
             /// # Errors
             ///
             /// [`Error::InvalidArg`] if a size or the layer count is zero, a
-            /// weight's element count overflows `usize`, or the dropout
-            /// probability is outside `[0, 1)`.
+            /// weight's element count overflows `usize`, the dropout
+            /// probability is outside `[0, 1)`, or an [`Lstm`] or [`Gru`] is
+            /// asked for [`ReLU`](RecurrentConfig::with_relu).
             pub fn from_config(
                 config: RecurrentConfig,
                 device: &Device,
@@ -864,8 +904,10 @@ macro_rules! layer {
             /// [`Error::RankMismatch`] or [`Error::ShapeMismatch`] if the
             /// input or the initial state has the wrong shape,
             /// [`Error::InvalidArg`] for an empty sequence axis or lengths
-            /// that do not describe the batch, and whatever the underlying ops
-            /// report for a dtype or device mismatch.
+            /// that do not describe the batch, [`Error::DeviceMismatch`] or
+            /// [`Error::DTypeMismatch`] if the state disagrees with the input,
+            /// and whatever the underlying ops report if the input disagrees
+            /// with the parameters.
             fn forward(
                 &mut self,
                 input: &RecurrentInput<$state>,
@@ -891,7 +933,7 @@ macro_rules! layer {
                 let config = self.config();
                 write!(
                     f,
-                    concat!(stringify!($layer), "({} -> {}, layers={}{})"),
+                    concat!(stringify!($layer), "({} -> {}, layers={}{}{})"),
                     config.input_size,
                     config.hidden_size,
                     config.num_layers,
@@ -899,7 +941,8 @@ macro_rules! layer {
                         ", bidirectional"
                     } else {
                         ""
-                    }
+                    },
+                    if config.relu { ", relu" } else { "" }
                 )
             }
         }
@@ -926,6 +969,7 @@ macro_rules! layer {
 /// # }
 /// ```
 pub struct RnnCell {
+    kind: Kind,
     weights: Weights,
 }
 
@@ -935,8 +979,13 @@ impl RnnCell {
     /// Use `ReLU` instead of `tanh`.
     #[must_use]
     pub fn with_relu(mut self) -> RnnCell {
-        self.weights.kind = Kind::Relu;
+        self.kind = Kind::Relu;
         self
+    }
+
+    /// Whether this cell uses `ReLU` rather than `tanh`.
+    pub fn relu(&self) -> bool {
+        self.kind == Kind::Relu
     }
 }
 
@@ -967,6 +1016,7 @@ impl RnnCell {
 /// # }
 /// ```
 pub struct LstmCell {
+    kind: Kind,
     weights: Weights,
 }
 
@@ -1001,6 +1051,7 @@ cell!(LstmCell, Kind::Lstm, LstmState);
 /// # }
 /// ```
 pub struct GruCell {
+    kind: Kind,
     weights: Weights,
 }
 
@@ -1038,12 +1089,11 @@ pub struct Rnn {
 layer!(Rnn, Kind::Tanh, Tensor);
 
 impl Rnn {
-    /// Use `ReLU` instead of `tanh` in every layer.
+    /// Use `ReLU` instead of `tanh` in every layer: shorthand for building from
+    /// a config with [`RecurrentConfig::with_relu`].
     #[must_use]
     pub fn with_relu(mut self) -> Rnn {
-        for weights in &mut self.stack.weights {
-            weights.kind = Kind::Relu;
-        }
+        self.stack.config = self.stack.config.with_relu();
         self
     }
 }

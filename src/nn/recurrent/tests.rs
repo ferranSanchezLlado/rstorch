@@ -289,12 +289,51 @@ fn invalid_arguments_are_rejected() {
         assert!(matches!(run(input), Error::InvalidArg { .. }));
     }
 
-    let mut cell = GruCell::new(3, 4, &CPU, &mut rng).unwrap();
-    let input = RecurrentInput::new(randn([2, 3], 0), None).with_lengths([1, 1]);
+    // A state that disagrees with the input is named as the layer's own error.
+    let state = Tensor::zeros([1, 2, 4], DType::F64, &CPU).unwrap();
     assert!(matches!(
-        cell.forward(&input, Mode::EVAL),
-        Err(Error::InvalidArg { .. })
+        run(RecurrentInput::new(x, Some(state))),
+        Error::DTypeMismatch {
+            op: "Gru::forward",
+            expected: DType::F32,
+            got: DType::F64,
+        }
     ));
+
+    // Only an Rnn has a choice of nonlinearity.
+    let config = RecurrentConfig::new(3, 4).with_relu();
+    invalid(Gru::from_config(config.clone(), &CPU, &mut rng));
+    assert!(Lstm::from_config(config, &CPU, &mut rng).is_err());
+}
+
+#[test]
+fn a_relu_rnn_is_rebuilt_from_its_config() {
+    let mut rng = Rng::seed(13);
+    let config = RecurrentConfig::new(3, 4).with_num_layers(2);
+    let mut rnn = Rnn::from_config(config, &CPU, &mut rng)
+        .unwrap()
+        .with_relu();
+    assert_eq!(format!("{rnn:?}"), "Rnn(3 -> 4, layers=2, relu)");
+
+    let mut copy = Rnn::from_config(rnn.config().clone(), &CPU, &mut rng).unwrap();
+    copy.load_state_dict(&rnn.state_dict().unwrap()).unwrap();
+    let input = RecurrentInput::new(randn([2, 5, 3], 14), None);
+    let expected = rnn.forward(&input, Mode::EVAL).unwrap().0;
+    assert_close(&copy.forward(&input, Mode::EVAL).unwrap().0, &expected);
+}
+
+#[test]
+fn an_empty_sequence_keeps_its_initial_state() {
+    let config = RecurrentConfig::new(3, 4).with_bidirectional(true);
+    let mut gru = Gru::from_config(config, &CPU, &mut Rng::seed(15)).unwrap();
+    let initial = randn([2, 2, 4], 16);
+    let input =
+        RecurrentInput::new(randn([2, 5, 3], 17), Some(initial.clone())).with_lengths([5, 0]);
+    let (output, state) = gru.forward(&input, Mode::EVAL).unwrap();
+    let second = |t: &Tensor, axis| t.narrow(axis, 1, 1).unwrap();
+    assert_close(&second(&state, 1), &second(&initial, 1));
+    let output = second(&output, 0);
+    assert_close(&output, &output.zeros_like().unwrap());
 }
 
 #[test]
