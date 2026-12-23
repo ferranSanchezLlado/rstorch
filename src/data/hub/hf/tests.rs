@@ -162,13 +162,12 @@ impl Scratch {
             .cache(DatasetHub::new(&self.0))
     }
 
-    /// The files next to where `file` would be, relative names only.
-    fn siblings(&self, repo: &HfRepo, file: &str) -> Vec<String> {
-        let path = repo.path(file).unwrap();
-        fs::read_dir(path.parent().unwrap())
+    /// The temporary files, of any download.
+    fn staged(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.0.join("huggingface/.staging"))
             .into_iter()
             .flatten()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap().path())
             .collect()
     }
 }
@@ -216,10 +215,7 @@ fn a_small_file_downloads_once_and_is_then_served_from_the_cache() {
         2,
         "a cache hit must stay off the network"
     );
-    assert_eq!(
-        scratch.siblings(&repo, "sub dir/config.json"),
-        ["config.json"]
-    );
+    assert!(scratch.staged().is_empty());
 }
 
 #[test]
@@ -278,7 +274,7 @@ fn an_interrupted_download_resumes_where_it_stopped() {
         let error = repo.get("model.safetensors").unwrap_err();
         assert!(matches!(error, Error::Data { .. }), "{error:?}");
         assert!(!repo.path("model.safetensors").unwrap().exists());
-        assert_eq!(scratch.siblings(&repo, "model.safetensors").len(), 1);
+        assert_eq!(scratch.staged().len(), 1);
     }
 
     let mut first = None;
@@ -291,19 +287,21 @@ fn an_interrupted_download_resumes_where_it_stopped() {
     assert!(first.unwrap() > 120_000);
     let offsets: Vec<usize> = storage.requests().iter().map(Request::offset).collect();
     assert_eq!(offsets, [0, 70_000, 120_000]);
-    assert_eq!(
-        scratch.siblings(&repo, "model.safetensors"),
-        ["model.safetensors"]
-    );
+    assert!(scratch.staged().is_empty());
 }
 
 /// Writes `bytes` where a download of `file` would have left them: parked, or
-/// under the temporary name of a process that was killed.
+/// in the working file of a process that was killed.
 fn leave_behind(repo: &HfRepo, file: &str, digest: &str, killed: bool, bytes: &[u8]) -> PathBuf {
-    let suffix = if killed { "tmp-0123" } else { "partial" };
+    let digest = Digest::Sha256(digest.to_string());
     let path = repo.path(file).unwrap();
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let left = path.with_file_name(format!(".{file}.{digest}.{suffix}"));
+    let staging = Staging::new(repo.cache.root(), &path, Some(&digest));
+    fs::create_dir_all(&staging.dir).unwrap();
+    let left = if killed {
+        staging.own
+    } else {
+        staging.parked.unwrap()
+    };
     fs::write(&left, bytes).unwrap();
     left
 }
@@ -328,7 +326,7 @@ fn a_killed_download_is_resumed_from_its_temporary_file() {
     assert_eq!(fs::read(repo.get("m.bin").unwrap()).unwrap(), weights());
     let offsets: Vec<usize> = storage.requests().iter().map(Request::offset).collect();
     assert_eq!(offsets, [5000, 5010]);
-    assert_eq!(scratch.siblings(&repo, "m.bin"), ["m.bin"]);
+    assert!(scratch.staged().is_empty());
 }
 
 /// Damage in what an earlier download left must not fail every later one.
@@ -468,6 +466,135 @@ fn a_finishing_download_never_installs_the_file_of_another() {
     assert_eq!(fs::read(&path).unwrap(), weights());
 }
 
+/// Repository files can have any name, including ones that look like a
+/// temporary file of a download, and stay cached whatever happens around them.
+#[test]
+fn cached_files_are_never_mistaken_for_temporary_ones() {
+    let scratch = Scratch::new("lookalike");
+    let digest = sha256_hex(weights());
+    let etag = format!("\"{digest}\"");
+    let server = Server::start(move |request| {
+        if request.path.ends_with("m.bin") {
+            reply_to(request, &[("ETag", &etag)], weights())
+        } else {
+            reply_to(request, &[], b"precious")
+        }
+    });
+    let repo = scratch.repo(&server);
+    let lookalikes = [
+        format!(".m.bin.{digest}.partial"),
+        format!(".m.bin.{digest}.tmp-0123456789abcdef"),
+        ".config.json.tmp-0123456789abcdef".to_string(),
+        ".staging/0123.partial".to_string(),
+    ];
+    let long_ago = SystemTime::now() - 2 * ABANDONED_AFTER;
+    for name in &lookalikes {
+        let path = repo.get(name).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(long_ago).unwrap();
+    }
+    repo.get("m.bin").unwrap();
+    repo.get("config.json").unwrap();
+    for name in &lookalikes {
+        let path = repo.path(name).unwrap();
+        assert_eq!(
+            fs::read(path).ok().as_deref(),
+            Some(&b"precious"[..]),
+            "{name}"
+        );
+    }
+}
+
+/// A server need not describe the file to a `HEAD`, only to the `GET`.
+#[test]
+fn a_digest_that_only_the_get_response_carries_is_checked() {
+    // `printf '{}' | git hash-object --stdin`, and as SHA-256.
+    let git = "\"9e26dfeeb6e641a33dae4961196235bdb965b21b\"";
+    let sha = format!("\"{}\"", sha256_hex(b"{}"));
+    let storage = Server::start(|request| {
+        let body = if request.path.contains("good") {
+            b"{}"
+        } else {
+            b"[]"
+        };
+        reply_to(
+            request,
+            &[("ETag", &format!("\"{}\"", "ab".repeat(32)))],
+            body,
+        )
+    });
+    let blob = storage.url.clone();
+    let server = Server::start(move |request| {
+        let good = request.path.contains("good");
+        if request.method == "HEAD" {
+            return reply("200 OK", &[], 2, b"");
+        }
+        if request.path.contains("lfs") {
+            let location = format!("{blob}/{}", if good { "good" } else { "bad" });
+            let headers = [("Location", location.as_str()), ("X-Linked-Etag", &sha)];
+            return reply("302 Found", &headers, 0, b"");
+        }
+        let tag = if request.path.contains("weak") {
+            format!("W/{git}")
+        } else {
+            git.to_string()
+        };
+        reply_to(request, &[("ETag", &tag)], if good { b"{}" } else { b"[]" })
+    });
+    let scratch = Scratch::new("get-digest");
+    let repo = scratch.repo(&server);
+    for kind in ["git", "weak", "lfs"] {
+        let path = repo.get(&format!("{kind}-good")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"{}", "{kind}");
+        let bad = format!("{kind}-bad");
+        let error = repo.get(&bad).map_err(|error| error.to_string());
+        assert!(
+            error.as_ref().is_err_and(|e| e.contains("expected")),
+            "{kind}: {error:?}"
+        );
+        assert!(!repo.path(&bad).unwrap().exists(), "{kind}");
+    }
+}
+
+/// On a file system that ignores case these are one path, and on others two.
+/// Either way nobody is handed the contents of the other file.
+#[test]
+fn names_that_differ_only_in_case_are_never_confused() {
+    let server = Server::start(|request| reply_to(request, &[], request.path.as_bytes()));
+    for (case, first, second) in [
+        ("file", ("main", "VEC1"), ("main", "vec1")),
+        ("directory", ("main", "Sub/x"), ("main", "sub/x")),
+        ("revision", ("Dev", "x"), ("dev", "x")),
+    ] {
+        let scratch = Scratch::new(&format!("case-{case}"));
+        let get = |(revision, file): (&str, &str)| {
+            let repo = scratch.repo(&server).revision(revision);
+            repo.get(file).map(|path| fs::read_to_string(path).unwrap())
+        };
+        let expected = |(revision, file)| format!("/owner/name/resolve/{revision}/{file}");
+        assert_eq!(get(first).unwrap(), expected(first));
+        let ignores_case = scratch
+            .repo(&server)
+            .revision(second.0)
+            .path(second.1)
+            .unwrap()
+            .exists();
+        match get(second) {
+            Ok(contents) => assert_eq!(contents, expected(second), "{case}"),
+            Err(error) => {
+                assert!(ignores_case, "{case}: {error}");
+                let error = error.to_string();
+                for name in [first, second] {
+                    let differing = if case == "revision" { name.0 } else { name.1 };
+                    let component = differing.split('/').next().unwrap();
+                    assert!(error.contains(&format!("`{component}`")), "{error}");
+                }
+            }
+        }
+        assert_eq!(get(first).unwrap(), expected(first), "{case}");
+    }
+}
+
 /// Two transfers of one digest, one of which carries other bytes.
 #[test]
 fn a_download_that_goes_wrong_does_not_damage_an_installed_file() {
@@ -487,22 +614,29 @@ fn a_download_that_goes_wrong_does_not_damage_an_installed_file() {
     let error = bad.join().unwrap().unwrap_err().to_string();
     assert!(error.contains("SHA-256"), "{error}");
     assert_eq!(fs::read(&path).unwrap(), weights());
-    assert_eq!(scratch.siblings(&repo, "m.bin"), ["m.bin"]);
+    assert!(scratch.staged().is_empty());
 }
 
+/// The two files have the same contents, and so the same digest, but clearing up
+/// after one must not take the other's temporary files away.
 #[test]
-fn many_downloads_of_one_file_all_succeed() {
+fn many_downloads_of_two_equal_files_all_succeed() {
     let scratch = Scratch::new("many");
     let (hub, _storage) = lfs_server(weights(), &sha256_hex(weights()), &[]);
     let repo = scratch.repo(&hub);
     for _ in 0..5 {
-        let downloads: Vec<_> = (0..8).map(|_| get_in_background(&repo)).collect();
-        for download in downloads {
-            let path = download.join().unwrap().unwrap();
-            assert_eq!(fs::read(path).unwrap(), weights());
+        std::thread::scope(|scope| {
+            for file in ["m.bin", "n.bin"].repeat(4) {
+                let repo = &repo;
+                scope.spawn(move || {
+                    assert_eq!(fs::read(repo.get(file).unwrap()).unwrap(), weights());
+                });
+            }
+        });
+        assert!(scratch.staged().is_empty());
+        for file in ["m.bin", "n.bin"] {
+            fs::remove_file(repo.path(file).unwrap()).unwrap();
         }
-        fs::remove_file(repo.path("m.bin").unwrap()).unwrap();
-        assert!(scratch.siblings(&repo, "m.bin").is_empty());
     }
 }
 
@@ -542,7 +676,8 @@ fn a_wrong_hash_is_rejected_and_not_resumed_from() {
     let repo = scratch.repo(&hub);
     let error = repo.get("m.bin").unwrap_err().to_string();
     assert!(error.contains("SHA-256"), "{error}");
-    assert!(scratch.siblings(&repo, "m.bin").is_empty());
+    assert!(!repo.path("m.bin").unwrap().exists());
+    assert!(scratch.staged().is_empty());
 }
 
 /// Without a digest the size is the only check, so it has to catch a body that
@@ -557,7 +692,8 @@ fn a_body_of_the_wrong_size_is_rejected_and_leaves_nothing_behind() {
         });
         let repo = scratch.repo(&server);
         assert!(matches!(repo.get("c.json"), Err(Error::Data { .. })));
-        assert!(scratch.siblings(&repo, "c.json").is_empty());
+        assert!(!repo.path("c.json").unwrap().exists());
+        assert!(scratch.staged().is_empty());
     }
 }
 
@@ -580,7 +716,7 @@ fn a_file_outside_lfs_is_checked_by_its_git_object_id_and_always_requested() {
     assert!(error.contains("git object id"), "{error}");
     let error = repo.get("empty").unwrap_err().to_string();
     assert!(error.contains("longer than the announced 0"), "{error}");
-    assert_eq!(scratch.siblings(&repo, "good"), ["good"]);
+    assert!(scratch.staged().is_empty());
 }
 
 /// An alias, or `http://` for a Hub that insists on HTTPS.

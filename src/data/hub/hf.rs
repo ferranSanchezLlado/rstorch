@@ -31,17 +31,17 @@
 //!
 //! # Interrupted and concurrent downloads
 //!
-//! Every download writes to a temporary file of its own next to the
-//! destination, checks it, and renames it into place, so a file at the final
-//! path is always complete however many processes fetch it at once.
+//! Every download writes to a temporary file of its own in
+//! `<root>/huggingface/.staging`, checks it, and renames it into place, so a
+//! file at the final path is always complete however many processes fetch it at
+//! once. No cached file is ever in that directory, whatever its name.
 //!
 //! For a large file (one the Hub stores in LFS, which is where it publishes a
-//! SHA-256) the temporary names carry that digest, and the next
-//! [`get`](HfRepo::get) continues from what an interrupted one left, even one
-//! that was killed. Small files start over.
+//! SHA-256) the next [`get`](HfRepo::get) continues from what an interrupted
+//! one left, even one that was killed. Small files start over.
 
 use super::DatasetHub;
-use super::sha::Sha;
+use super::sha::{Sha, sha256_hex};
 use crate::error::{Error, Result};
 use std::fs;
 use std::hash::{BuildHasher as _, RandomState};
@@ -235,8 +235,10 @@ impl HfRepo {
     /// # Errors
     ///
     /// [`Error::Data`] for a malformed name (see [`path`](Self::path)), an
-    /// HTTP or connection failure, or a body with the wrong size or hash, and
-    /// [`Error::Io`] if the cache cannot be written. After an interrupted
+    /// HTTP or connection failure, or a body with the wrong size or hash. Also
+    /// if the cache's file system ignores case, as is usual on macOS and
+    /// Windows, and already holds a file or revision whose name differs only
+    /// in that: the two would share one path. [`Error::Io`] if the cache cannot be written. After an interrupted
     /// download, calling `get` again resumes it.
     pub fn get(&self, file: &str) -> Result<PathBuf> {
         self.get_with_progress(file, |_, _| {})
@@ -257,6 +259,7 @@ impl HfRepo {
         mut progress: impl FnMut(u64, u64),
     ) -> Result<PathBuf> {
         let path = self.path(file)?;
+        self.check_case(file)?;
         if path.is_file() {
             return Ok(path);
         }
@@ -265,14 +268,63 @@ impl HfRepo {
             fs::create_dir_all(dir)?;
         }
 
-        let staging = Staging::new(&path, &remote);
+        let staging = Staging::new(self.cache.root(), &path, remote.digest.as_ref());
+        fs::create_dir_all(&staging.dir)?;
         staging.resume(remote.size);
         if let Err(error) = self.stage(&remote, &staging.own, &mut progress) {
             staging.abandon();
             return Err(error);
         }
+        // Again, for what other downloads have installed in the meantime.
+        if let Err(error) = self.check_case(file) {
+            staging.abandon();
+            return Err(error);
+        }
         staging.install(&path)?;
         Ok(path)
+    }
+
+    /// Rejects a `file` whose path is taken by one that differs only in case,
+    /// on a file system that does not tell them apart. Without this one would
+    /// be served as the other.
+    fn check_case(&self, file: &str) -> Result<()> {
+        let revision = percent_encode(&self.revision);
+        // The path without its file and revision: the repository's directory,
+        // whose name the Hub itself does not distinguish by case.
+        let path = self.path(file)?;
+        let depth = file.split('/').count() + 1;
+        let mut dir = path
+            .ancestors()
+            .nth(depth)
+            .unwrap_or(Path::new(""))
+            .to_path_buf();
+        for name in std::iter::once(revision.as_str()).chain(file.split('/')) {
+            let next = dir.join(name);
+            if !next.exists() {
+                break;
+            }
+            let entries: Vec<String> = fs::read_dir(&dir)?
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            // Only a name that differs in case is a clash. Some file systems
+            // also list a name in another Unicode form than it was given.
+            if !entries.iter().any(|entry| entry == name)
+                && let Some(taken) = entries
+                    .iter()
+                    .find(|entry| entry.to_lowercase() == name.to_lowercase())
+            {
+                return Err(Error::data(format!(
+                    "`{}/{file}` cannot be cached: `{name}` and the existing `{taken}` differ \
+                     only in case, which the file system of {} ignores; use another cache \
+                     directory for one of them",
+                    self.id,
+                    dir.display()
+                )));
+            }
+            dir = next;
+        }
+        Ok(())
     }
 
     /// Asks the endpoint for the size and digest of `file`.
@@ -356,13 +408,9 @@ impl HfRepo {
         remote: &Remote,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Option<String>> {
-        let Remote {
-            label,
-            size,
-            digest,
-            ..
-        } = remote;
+        let Remote { label, size, .. } = remote;
         let size = *size;
+        let mut digest = remote.digest.clone();
         let mut buffer = vec![0u8; 64 * 1024];
         let mut hasher = Digest::hasher(digest.as_ref(), size);
         let mut done = 0u64;
@@ -379,7 +427,10 @@ impl HfRepo {
         // Nothing to ask for if a SHA-256 is about to vouch for what is there.
         // Otherwise even an empty file is requested, not taken on trust.
         if done < size || !matches!(digest, Some(Digest::Sha256(_))) {
-            let response = self.send("GET", &remote.url, label, done)?.response;
+            let answer = self.send("GET", &remote.url, label, done)?;
+            // Some servers only describe the file when it is really asked for.
+            digest = digest.or(answer.digest);
+            let response = answer.response;
             if response.status() == 206 {
                 let expected = format!("bytes {done}-");
                 if !response
@@ -507,9 +558,9 @@ impl HfRepo {
                     size = size.or_else(|| header("Content-Length")?.parse().ok());
                 }
                 digest = digest.or_else(|| {
-                    header("X-Linked-Etag")
-                        .or_else(|| header("ETag"))
-                        .and_then(Digest::from_etag)
+                    ["X-Linked-Etag", "ETag"]
+                        .into_iter()
+                        .find_map(|name| Digest::from_etag(header(name)?))
                 });
             }
             if !redirected {
@@ -578,6 +629,7 @@ struct Answer {
 }
 
 /// The lowercase hex hash the Hub publishes for a file's contents.
+#[derive(Clone)]
 enum Digest {
     /// Of an LFS file.
     Sha256(String),
@@ -587,9 +639,13 @@ enum Digest {
 }
 
 impl Digest {
-    /// The digest in an `ETag` that is one, told apart by its length.
+    /// The digest in an `ETag` that is one, told apart by its length. A weak
+    /// tag counts: a proxy weakens one because it may compress the body, which
+    /// requests here rule out.
     fn from_etag(etag: &str) -> Option<Digest> {
-        let hex = etag.trim().trim_matches('"').to_ascii_lowercase();
+        let etag = etag.trim();
+        let etag = etag.strip_prefix("W/").unwrap_or(etag);
+        let hex = etag.trim_matches('"').to_ascii_lowercase();
         if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
@@ -613,7 +669,7 @@ impl Digest {
     }
 }
 
-/// The temporary files of one download, all siblings of its destination.
+/// The temporary files of one download, in a directory that holds nothing else.
 ///
 /// No two downloads ever write to the same file. Each works on a randomly named
 /// one of its [`own`](Self::own), and takes over what others left behind either
@@ -621,8 +677,11 @@ impl Digest {
 /// only one claimant can win, or by *copying* a file whose writer may still be
 /// alive.
 struct Staging {
+    /// Apart from the cached files, which can have any name, but in the same
+    /// cache, so that moving a file there is a rename.
     dir: PathBuf,
-    /// What the names of all temporary files for these contents start with.
+    /// What the names of all temporary files for this destination and these
+    /// contents start with.
     prefix: String,
     own: PathBuf,
     /// Where an interrupted download leaves its file for the next one. `None`
@@ -632,25 +691,23 @@ struct Staging {
 }
 
 impl Staging {
-    fn new(path: &Path, remote: &Remote) -> Staging {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let (stem, parked) = match &remote.digest {
-            Some(Digest::Sha256(hex)) => {
-                let stem = format!(".{name}.{hex}");
-                let parked = path.with_file_name(format!("{stem}.partial"));
-                (stem, Some(parked))
-            }
-            _ => (format!(".{name}"), None),
+    fn new(root: &Path, path: &Path, digest: Option<&Digest>) -> Staging {
+        let dir = root.join("huggingface").join(".staging");
+        let destination = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+        let sha256 = match digest {
+            Some(Digest::Sha256(hex)) => Some(hex.as_str()),
+            _ => None,
         };
-        let prefix = format!("{stem}.tmp-");
+        let key = sha256_hex(format!("{destination}\n{}", sha256.unwrap_or("")).as_bytes());
+        let prefix = format!("{key}.tmp-");
         // Random and not the process id, which containers that share a cache
         // volume have in common.
         let unique = RandomState::new().hash_one(SystemTime::now());
         Staging {
-            dir: path.parent().unwrap_or(Path::new("")).to_path_buf(),
-            own: path.with_file_name(format!("{prefix}{unique:016x}")),
+            own: dir.join(format!("{prefix}{unique:016x}")),
+            parked: sha256.map(|_| dir.join(format!("{key}.partial"))),
             prefix,
-            parked,
+            dir,
         }
     }
 
