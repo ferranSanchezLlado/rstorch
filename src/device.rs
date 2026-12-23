@@ -115,10 +115,11 @@ impl Device {
     ///
     /// A deferred failure can arrive after an optimizer step has already used
     /// the invalid values. Metal and CUDA report it once. On WGPU it stays with
-    /// every parameter the step updated, and each read of them names the
-    /// failed operation again until good values are loaded in their place.
-    /// Reading the loss before the step keeps a bad batch out of the model on
-    /// every device.
+    /// everything the step updated, and each read names the failed operation
+    /// again. To recover, restore the model *and* the optimizer (`load_state`,
+    /// or a new one): momentum and Adam's moments came from the same gradient,
+    /// and would pass the failure back to a restored model at the next step.
+    /// Reading the loss before the step keeps a bad batch out on every device.
     ///
     /// # Examples
     ///

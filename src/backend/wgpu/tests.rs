@@ -457,23 +457,29 @@ fn a_bad_index_is_reported_under_the_operation_name_for_every_dtype() -> Result<
 }
 
 /// A step taken on a bad index leaves the parameters unusable, not merely
-/// unread: every read says so, until good values replace them.
+/// unread: every read says so, until good values replace them. An optimizer's
+/// moments were computed from the same gradient and need replacing too.
 #[test]
-fn a_failed_check_stays_with_the_parameters_it_updated() -> Result<()> {
+fn a_failed_check_stays_with_the_state_it_updated() -> Result<()> {
     use crate::nn::{Embedding, Forward as _, Mode, ModuleExt as _};
+    use crate::optim::{Adam, Sgd};
     if !adapter_available() {
         return Ok(());
     }
     let device = Device::Wgpu(0);
     let mut table = Embedding::new(3, 2, &device, &mut crate::Rng::seed(1))?;
     let good = table.state_dict()?;
-    let ids = crate::Tensor::from_vec(vec![0i64, 7], [2], &device)?;
-    let grads = table.forward(&ids, Mode::TRAIN)?.sum_all()?.backward()?;
-    crate::optim::Sgd::new(0.1).step(&mut table, grads)?;
+    let gradient = |table: &mut Embedding, id: i64| {
+        let ids = crate::Tensor::from_vec(vec![0, id], [2], &device)?;
+        table.forward(&ids, Mode::TRAIN)?.sum_all()?.backward()
+    };
     let read = |table: &Embedding| {
         let state = table.state_dict().unwrap();
         state.get("weight").unwrap().to_vec::<f32>()
     };
+
+    let grads = gradient(&mut table, 7)?;
+    Sgd::new(0.1).step(&mut table, grads)?;
     for _ in 0..2 {
         let error = read(&table).unwrap_err();
         assert_eq!(
@@ -482,6 +488,19 @@ fn a_failed_check_stays_with_the_parameters_it_updated() -> Result<()> {
         );
     }
     table.load_state_dict(&good)?;
+    assert!(read(&table).is_ok());
+
+    let mut adam = Adam::new(0.1);
+    let grads = gradient(&mut table, 7)?;
+    adam.step(&mut table, grads)?;
+    table.load_state_dict(&good)?;
+    let grads = gradient(&mut table, 1)?;
+    adam.step(&mut table, grads)?;
+    assert_eq!(bad_index(read(&table)), 7);
+
+    table.load_state_dict(&good)?;
+    let grads = gradient(&mut table, 1)?;
+    Adam::new(0.1).step(&mut table, grads)?;
     assert!(read(&table).is_ok());
     Ok(())
 }
