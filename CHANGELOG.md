@@ -294,6 +294,16 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   the product, which could overflow `F16` where the scores do not and turn the
   output into NaN. `F32` results change in the last bits, unless `head_dim` is a
   power of four.
+- `F16` and `BF16` gradients are computed in `F32` and rounded once, for the
+  rules that still rounded in between: `recip`, `pow`, `exp`, `sqrt`, `tanh`,
+  `sigmoid`, `gelu`, `erf`, `silu`, `prod`, `softmax`, `max` and `min` with
+  thousands of ties, `cross_entropy`, and `mul`, `div` and `matmul` with
+  broadcast operands. They could be infinite, NaN or zero where the gradient is
+  representable: for `x = 0.003` and an upstream gradient of 0.001 that of
+  `recip` was `-inf` instead of `-111`, and that of `tanh` at `-5` was `0`.
+- `log_softmax`, `cross_entropy`, `silu` and `softmax` over an axis other than
+  the last also compute their `F16` and `BF16` values in `F32`. The loss of a
+  confident prediction used to round to zero.
 
 ## [1.0.0] - 2026-09-07
 

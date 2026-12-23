@@ -64,6 +64,7 @@
 //! and capture them as `Saved`. The extrema `NaN` rule is stated in full on
 //! `route_to_extrema`.
 
+use super::widened;
 use crate::autograd::{BackwardFn, Saved, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
 use crate::device::Device;
@@ -244,8 +245,10 @@ fn route_to_extrema(
 ) -> Result<Tensor> {
     let g_kd = with_axis(g, axis, keepdim)?;
     let out_kd = with_axis(out, axis, keepdim)?;
-    let one = Tensor::ones((), x.dtype(), &x.device())?;
-    let zero = Tensor::zeros((), x.dtype(), &x.device())?;
+    // The winners are counted in the dtype of `g`: it is widened, and `F16`
+    // cannot count past 2048.
+    let one = Tensor::ones((), g.dtype(), &x.device())?;
+    let zero = Tensor::zeros((), g.dtype(), &x.device())?;
     // 1 at every element that ties the extremum, 0 elsewhere.
     let hit = x.eq(&out_kd)?.where_cond(&one, &zero)?;
     let winners = hit.sum_keepdim(axis as isize)?;
@@ -258,7 +261,7 @@ fn route_to_extrema(
     // stays finite, then overwrite the whole line with NaN.
     let starved = winners.eq(&zero)?;
     let share = g_kd.div(&starved.where_cond(&one, &winners)?)?;
-    let nan = Tensor::full((), f64::NAN, x.dtype(), &x.device())?;
+    let nan = Tensor::full((), f64::NAN, g.dtype(), &x.device())?;
     starved.where_cond(&nan, &hit.mul(&share)?)
 }
 
@@ -296,7 +299,10 @@ fn axis_reduce(
             }
             ReduceOp::Max | ReduceOp::Min => {
                 let xd = x.detach();
-                Box::new(move |_, g| Ok(vec![Some(route_to_extrema(g, &xd, &od, axis, keepdim)?)]))
+                Box::new(move |_, g| {
+                    let dx = widened(g, |g| route_to_extrema(g, &xd, &od, axis, keepdim))?;
+                    Ok(vec![Some(dx)])
+                })
             }
             // ∂∏/∂xₖ = ∏_{j≠k} xⱼ. A product is multilinear, so that is finite
             // everywhere — including at a zero, where it is generally *not* zero.
@@ -310,43 +316,41 @@ fn axis_reduce(
             ReduceOp::Prod => {
                 let saved = Saved::input(0, x);
                 Box::new(move |ctx, g| {
-                    let g_kd = with_axis(g, axis, keepdim)?;
-                    let xd = saved.get(ctx);
-                    if ctx.creates_graph() {
-                        // No accelerator has a kernel for this, and a tensor is
-                        // never read back to the host behind the caller's back.
-                        if xd.device() != Device::Cpu {
-                            return Err(Error::unsupported(
-                                "differentiable gradient of prod",
-                                xd.device(),
-                                xd.dtype(),
-                            ));
+                    let dtype = g.dtype();
+                    let dx = widened(g, |g| {
+                        let g_kd = with_axis(g, axis, keepdim)?;
+                        let xd = saved.wide(ctx)?;
+                        if ctx.creates_graph() {
+                            // No accelerator has a kernel for this, and a tensor is
+                            // never read back to the host behind the caller's back.
+                            if xd.device() != Device::Cpu {
+                                return Err(Error::unsupported(
+                                    "differentiable gradient of prod",
+                                    xd.device(),
+                                    dtype,
+                                ));
+                            }
+                            return g_kd.mul(&prod_derivative(&xd, axis, &[])?);
                         }
-                        let wide = xd.dtype().accumulation_dtype();
-                        let others = prod_derivative(&xd.to_dtype(wide)?, axis, &[])?;
-                        let dx = g_kd.to_dtype(wide)?.mul(&others)?;
-                        return Ok(vec![Some(dx.to_dtype(xd.dtype())?)]);
-                    }
-                    let ones = xd.ones_like()?;
-                    let zeros = xd.zeros_like()?;
-                    let is_zero = xd.eq(&zeros)?;
-                    // Zeros replaced by the multiplicative identity: the product
-                    // of this is ∏ over the non-zero elements, and dividing by it
-                    // is always safe.
-                    let safe = is_zero.where_cond(&ones, &xd)?;
-                    let nonzero_prod = reduce_values(op, ReduceOp::Prod, &safe, axis, true)?;
-                    // Counted in the accumulation dtype so a long f16/bf16 line
-                    // cannot round its own zero count.
-                    let wide = xd.to_dtype(xd.dtype().accumulation_dtype())?;
-                    let indicator = is_zero.where_cond(&wide.ones_like()?, &wide.zeros_like()?)?;
-                    let count = reduce_values(op, ReduceOp::Sum, &indicator, axis, true)?;
-                    let exactly_one = count.eq(&count.ones_like()?)?;
-                    let none = count.eq(&count.zeros_like()?)?;
-                    let keep = is_zero.where_cond(
-                        &exactly_one.where_cond(&ones, &zeros)?,
-                        &none.where_cond(&ones, &zeros)?,
-                    )?;
-                    Ok(vec![Some(g_kd.mul(&nonzero_prod)?.div(&safe)?.mul(&keep)?)])
+                        let ones = xd.ones_like()?;
+                        let zeros = xd.zeros_like()?;
+                        let is_zero = xd.eq(&zeros)?;
+                        // Zeros replaced by the multiplicative identity: the product
+                        // of this is ∏ over the non-zero elements, and dividing by it
+                        // is always safe.
+                        let safe = is_zero.where_cond(&ones, &xd)?;
+                        let nonzero_prod = reduce_values(op, ReduceOp::Prod, &safe, axis, true)?;
+                        let indicator = is_zero.where_cond(&ones, &zeros)?;
+                        let count = reduce_values(op, ReduceOp::Sum, &indicator, axis, true)?;
+                        let exactly_one = count.eq(&count.ones_like()?)?;
+                        let none = count.eq(&count.zeros_like()?)?;
+                        let keep = is_zero.where_cond(
+                            &exactly_one.where_cond(&ones, &zeros)?,
+                            &none.where_cond(&ones, &zeros)?,
+                        )?;
+                        g_kd.mul(&nonzero_prod)?.div(&safe)?.mul(&keep)
+                    })?;
+                    Ok(vec![Some(dx)])
                 })
             }
         }
@@ -531,19 +535,17 @@ fn power_of_two(exponent: i64) -> f64 {
 /// Reduce every axis to a rank-0 scalar, one axis at a time from the last to
 /// the first (so the axes still to be reduced keep their indices). A rank-0
 /// input is already the answer.
-fn fold_all_wide(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
+fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
     if !matches!(kind, ReduceOp::Sum) {
         require_non_empty_all(op, x)?;
     }
-    let mut cur = x.to_dtype(x.dtype().accumulation_dtype())?;
-    for axis in (0..x.rank()).rev() {
-        cur = axis_reduce(op, kind, &cur, axis, false)?;
-    }
-    Ok(cur)
-}
-
-fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
-    fold_all_wide(op, kind, x)?.to_dtype(x.dtype())
+    widened(x, |x| {
+        let mut cur = x.clone();
+        for axis in (0..x.rank()).rev() {
+            cur = axis_reduce(op, kind, &cur, axis, false)?;
+        }
+        Ok(cur)
+    })
 }
 
 /// The sum of every element, or their mean, as a rank-0 scalar with one
@@ -554,9 +556,10 @@ pub(crate) fn total_all(op: &'static str, x: &Tensor, mean: bool) -> Result<Tens
     let storage = match dispatch::backend(x.device()).total(x.ready_view()?, mean) {
         Ok(storage) => storage,
         Err(Error::Unsupported { .. }) if x.device() != Device::Cpu => {
-            let sum = fold_all_wide(op, ReduceOp::Sum, x)?;
-            let total = if mean { sum.div_scalar(n)? } else { sum };
-            return total.to_dtype(x.dtype());
+            return widened(x, |x| {
+                let sum = fold_all(op, ReduceOp::Sum, x)?;
+                if mean { sum.div_scalar(n) } else { Ok(sum) }
+            });
         }
         Err(e) => return Err(e.with_op(op)),
     };
@@ -576,14 +579,12 @@ pub(crate) fn total_all(op: &'static str, x: &Tensor, mean: bool) -> Result<Tens
 /// exactly `2(xᵢ − x̄)/(n−1)` — comes out of the engine, not a hand-written
 /// closure).
 ///
-/// The result stays in the accumulation dtype: a squared `f16` deviation
-/// overflows from 256 up, long before the variance or its root need to. The
-/// callers narrow once, at the end.
-fn variance_wide(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+/// The callers run it [`widened`]: a squared `f16` deviation overflows from 256
+/// up, long before the variance or its root need to.
+fn variance(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
     require_float(op, x)?;
     let n = x.dims()[axis];
     require_correction(op, n)?;
-    let x = x.to_dtype(x.dtype().accumulation_dtype())?;
     let deviation = x.sub(&x.mean_keepdim(axis as isize)?)?;
     let squares = deviation.mul(&deviation)?;
     let summed = if keepdim {
@@ -594,18 +595,13 @@ fn variance_wide(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Re
     summed.div_scalar((n - 1) as f64)
 }
 
-/// The whole-tensor variance, same contract as [`variance_wide`].
-fn variance_all_wide(op: &'static str, x: &Tensor) -> Result<Tensor> {
+/// The whole-tensor variance, same contract as [`variance`].
+fn variance_all(op: &'static str, x: &Tensor) -> Result<Tensor> {
     require_float(op, x)?;
     let n = x.num_elements();
     require_correction(op, n)?;
-    let x = x.to_dtype(x.dtype().accumulation_dtype())?;
     let deviation = x.sub(&x.mean_all()?)?;
     total_all(op, &deviation.mul(&deviation)?, false)?.div_scalar((n - 1) as f64)
-}
-
-fn variance_all(op: &'static str, x: &Tensor) -> Result<Tensor> {
-    variance_all_wide(op, x)?.to_dtype(x.dtype())
 }
 
 /// `total^(1/p)`, the outer root of `norm` (over `Σ|x|ᵖ`) and `std` (over the
@@ -980,7 +976,7 @@ impl Tensor {
     pub fn var(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "var";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance_wide(OP, self, ax, false)?.to_dtype(self.dtype())
+        widened(self, |x| variance(OP, x, ax, false))
     }
 
     /// Variance over `axis` (`correction = 1`), keeping the axis at size 1.
@@ -990,7 +986,7 @@ impl Tensor {
     pub fn var_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "var_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance_wide(OP, self, ax, true)?.to_dtype(self.dtype())
+        widened(self, |x| variance(OP, x, ax, true))
     }
 
     /// Variance of every element (`correction = 1`), as a rank-0 scalar.
@@ -999,7 +995,7 @@ impl Tensor {
     /// As [`var`](Tensor::var) (fewer than two elements is
     /// [`Error::InvalidArg`]).
     pub fn var_all(&self) -> Result<Tensor> {
-        variance_all("var_all", self)
+        widened(self, |x| variance_all("var_all", x))
     }
 
     /// Standard deviation over `axis` (`correction = 1`), dropping the axis —
@@ -1011,7 +1007,7 @@ impl Tensor {
     pub fn std(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        root(OP, &variance_wide(OP, self, ax, false)?, 2.0)?.to_dtype(self.dtype())
+        widened(self, |x| root(OP, &variance(OP, x, ax, false)?, 2.0))
     }
 
     /// Standard deviation over `axis` (`correction = 1`), keeping the axis at
@@ -1022,7 +1018,7 @@ impl Tensor {
     pub fn std_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        root(OP, &variance_wide(OP, self, ax, true)?, 2.0)?.to_dtype(self.dtype())
+        widened(self, |x| root(OP, &variance(OP, x, ax, true)?, 2.0))
     }
 
     /// Standard deviation of every element (`correction = 1`), as a rank-0
@@ -1032,7 +1028,7 @@ impl Tensor {
     /// As [`var`](Tensor::var).
     pub fn std_all(&self) -> Result<Tensor> {
         const OP: &str = "std_all";
-        root(OP, &variance_all_wide(OP, self)?, 2.0)?.to_dtype(self.dtype())
+        widened(self, |x| root(OP, &variance_all(OP, x)?, 2.0))
     }
 
     // ---- softmax ---------------------------------------------------------
@@ -1059,12 +1055,18 @@ impl Tensor {
         require_float(OP, self)?;
         require_non_empty(OP, self, ax)?;
         let Some(out) = try_fused_softmax(self, ax)? else {
-            return composed_softmax(OP, self, ax);
+            return widened(self, |x| composed_softmax(OP, x, ax));
         };
         let y = out.clone();
         Ok(record(OP, out, &[self], |_| {
-            let y = Saved::output(&y);
-            move |ctx, g| Ok(vec![Some(softmax_backward(g, &y.get(ctx), ax)?)])
+            let y = Saved::for_wide_output(self, &y);
+            move |ctx, g| {
+                let dx = widened(g, |g| {
+                    let y = y.wide_output(ctx, |x| x.softmax(axis))?;
+                    softmax_backward(g, &y, ax)
+                })?;
+                Ok(vec![Some(dx)])
+            }
         }))
     }
 
@@ -1079,8 +1081,10 @@ impl Tensor {
     pub fn log_softmax(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "log_softmax";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        let (z, _e, denom) = softmax_parts(OP, self, ax)?;
-        z.sub(&denom.ln()?)
+        widened(self, |x| {
+            let (z, _e, denom) = softmax_parts(OP, x, ax)?;
+            z.sub(&denom.ln()?)
+        })
     }
 
     // ---- norm --------------------------------------------------------
@@ -1166,15 +1170,15 @@ impl Tensor {
             }
         };
         // The powers are what outgrow a narrow dtype, not the norm itself.
-        let x = self.to_dtype(self.dtype().accumulation_dtype())?;
-        let norm = if p == 1.0 {
-            reduce_axis(&x.abs()?)?
-        } else if p == 2.0 {
-            root(op, &reduce_axis(&x.mul(&x)?)?, p)?
-        } else {
-            root(op, &reduce_axis(&x.abs()?.pow(p)?)?, p)?
-        };
-        norm.to_dtype(self.dtype())
+        widened(self, |x| {
+            if p == 1.0 {
+                reduce_axis(&x.abs()?)
+            } else if p == 2.0 {
+                root(op, &reduce_axis(&x.mul(x)?)?, p)
+            } else {
+                root(op, &reduce_axis(&x.abs()?.pow(p)?)?, p)
+            }
+        })
     }
 
     // ---- argmax / argmin -------------------------------------------------

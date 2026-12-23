@@ -184,6 +184,7 @@ fn is_wanted(wanted: Option<&HashSet<usize>>, node: &Arc<Node>) -> bool {
 ///
 /// Only the detached value is held, and it can only be read through the
 /// [`BackwardCtx`], which knows whether this walk needs it traced.
+#[derive(Clone)]
 pub(crate) struct Saved {
     value: Tensor,
     /// The input it is, or `None` for the output.
@@ -205,6 +206,37 @@ impl Saved {
             value: value.untraced(),
             input: None,
         }
+    }
+
+    /// Capture what [`wide_output`](Self::wide_output) needs of an op with the
+    /// one input `input`: the output, or the input in a dtype the output was
+    /// rounded to.
+    pub(crate) fn for_wide_output(input: &Tensor, output: &Tensor) -> Saved {
+        if output.dtype().accumulation_dtype() == output.dtype() {
+            Saved::output(output)
+        } else {
+            Saved::input(0, input)
+        }
+    }
+
+    /// The output in the accumulation dtype, without the rounding to a narrow
+    /// one: `tanh(5)` is 1 in `F16`, and the derivative `1 - tanh²` is not 0.
+    /// `f` recomputes it from the input where that is what was captured.
+    pub(crate) fn wide_output(
+        &self,
+        ctx: &BackwardCtx<'_>,
+        f: impl FnOnce(&Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        match self.input {
+            None => Ok(self.get(ctx)),
+            Some(_) => f(&self.wide(ctx)?),
+        }
+    }
+
+    /// [`get`](Self::get) in the accumulation dtype.
+    pub(crate) fn wide(&self, ctx: &BackwardCtx<'_>) -> Result<Tensor> {
+        self.get(ctx)
+            .to_dtype(self.value.dtype().accumulation_dtype())
     }
 
     /// The captured value, traced if and only if the walk creates a graph and

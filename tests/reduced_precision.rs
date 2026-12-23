@@ -9,7 +9,7 @@ use rstorch::nn::{self, Forward, Linear, Mode, ModuleExt};
 use rstorch::optim::{AdamW, Sgd};
 use rstorch::persist::{Envelope, Limits};
 use rstorch::testing::check_grad;
-use rstorch::{DType, Device, Result, Rng, Tensor};
+use rstorch::{BackwardOptions, DType, Device, Result, Rng, Tensor};
 
 static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
 
@@ -627,6 +627,111 @@ fn reduced_statistics_do_not_overflow() {
 fn f16_statistics_do_not_overflow_on_metal() {
     if gpu::available() {
         reduced_statistics_match_f32(&Device::Metal(0), DType::F16).unwrap();
+    }
+}
+
+/// Gradients that `F16` can hold, of rules whose steps leave its range or round
+/// the answer away. `BF16` has the range but fewer digits.
+fn gradients_survive_their_intermediate_steps(device: &Device, dtype: DType) -> Result<()> {
+    type Op = fn(&Tensor) -> Result<Tensor>;
+    /// A name, the operation, its input, the cotangent, and the gradient.
+    type Case = (&'static str, Op, &'static [f64], f64, &'static [f64]);
+    let cases: [Case; 13] = [
+        ("recip", |x| x.recip(), &[0.003], 1e-3, &[-111.11]),
+        ("pow -1", |x| x.pow(-1.0), &[0.003], 1e-3, &[-111.11]),
+        ("pow 3", |x| x.pow(3.0), &[300.0], 1e-3, &[270.0]),
+        (
+            "prod",
+            |x| x.prod(0),
+            &[-300.0, -40.0, -12.0],
+            1.0,
+            &[480.0, 3600.0, 12000.0],
+        ),
+        ("exp", |x| x.exp(), &[-20.0], 1e4, &[2.0612e-5]),
+        ("exp", |x| x.exp(), &[12.0], 1e-3, &[162.75]),
+        ("sqrt", |x| x.sqrt(), &[0.25], 5e4, &[5e4]),
+        ("tanh", |x| x.tanh(), &[-5.0], 1.0, &[1.8158e-4]),
+        ("sigmoid", |x| x.sigmoid(), &[9.0], 1.0, &[1.2338e-4]),
+        ("gelu", |x| x.gelu(), &[-4.0], 1e3, &[-0.50366]),
+        // Both elements round to 0 and 1.
+        (
+            "softmax",
+            |x| x.softmax(-1)?.narrow(-1, 0, 1),
+            &[0.0, -9.0],
+            64.0,
+            &[7.8965e-3, -7.8965e-3],
+        ),
+        (
+            "softmax, outer axis",
+            |x| x.unsqueeze(1)?.softmax(0)?.narrow(0, 0, 1),
+            &[0.0, -9.0],
+            64.0,
+            &[7.8965e-3, -7.8965e-3],
+        ),
+        // The terms of the sum leave the range, but not the sum.
+        (
+            "mul",
+            |x| {
+                let factors = Tensor::from_vec(vec![3e4f32, -3e4, 1.0], [3], &x.device())?;
+                x.mul(&factors.to_dtype(x.dtype())?)
+            },
+            &[1.0],
+            4.0,
+            &[4.0],
+        ),
+    ];
+    let tolerance = if dtype == DType::F16 { 5e-3 } else { 3e-2 };
+    for (name, op, x, cotangent, want) in cases {
+        let x = Tensor::from_vec(x.iter().map(|&x| x as f32).collect(), [x.len()], device)?;
+        let x = x.to_dtype(dtype)?.traced()?;
+        let y = op(&x)?;
+        let options = BackwardOptions::new().with_cotangent(y.detach().full_like(cotangent)?);
+        for create_graph in [false, true] {
+            if create_graph && name == "prod" && *device != Device::Cpu {
+                continue;
+            }
+            let options = options.clone().with_create_graph(create_graph);
+            let gradient = y.backward_with(&options)?.wrt_input(&x)?;
+            assert_eq!(gradient.dtype(), dtype, "{name}");
+            let got = gradient.to_dtype(DType::F32)?.to_vec::<f32>()?;
+            for (&got, want) in got.iter().zip(want) {
+                assert!(
+                    (f64::from(got) - want).abs() <= tolerance * want.abs(),
+                    "{name}, {dtype} on {device}, create_graph {create_graph}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    // More tied winners than the dtype can count.
+    let x = Tensor::ones([70_000], dtype, device)?.traced()?;
+    let gradient = x.max(0)?.mul_scalar(100.0)?.backward()?.wrt_input(&x)?;
+    let share = f64::from(gradient.to_dtype(DType::F32)?.to_vec::<f32>()?[0]);
+    assert!((share * 700.0 - 1.0).abs() <= tolerance, "{dtype}: {share}");
+
+    // A confident prediction is not a perfect one.
+    let logits = Tensor::from_vec(vec![9.0f32, 0.0], [1, 2], device)?;
+    let logits = logits.to_dtype(dtype)?.traced()?;
+    let loss = logits.cross_entropy(&Tensor::zeros([1], DType::I64, device)?)?;
+    assert!((loss.item()? / 1.2340e-4 - 1.0).abs() <= tolerance);
+    let gradient = loss.backward()?.wrt_input(&logits)?;
+    let gradient = gradient.to_dtype(DType::F32)?.to_vec::<f32>()?;
+    assert!((f64::from(gradient[0]) / -1.2339e-4 - 1.0).abs() <= tolerance);
+    Ok(())
+}
+
+#[test]
+fn reduced_gradients_survive_their_intermediate_steps() {
+    for dtype in [DType::F16, DType::BF16] {
+        gradients_survive_their_intermediate_steps(&Device::Cpu, dtype).unwrap();
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn f16_gradients_survive_their_intermediate_steps_on_metal() {
+    if gpu::available() {
+        gradients_survive_their_intermediate_steps(&Device::Metal(0), DType::F16).unwrap();
     }
 }
 

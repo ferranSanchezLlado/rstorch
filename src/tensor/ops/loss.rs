@@ -51,7 +51,7 @@
 //! the residual), so a backward pass that creates a graph has to be told how:
 //! that is what the rules passed to `BackwardCtx::attach` say.
 
-use super::{require_dtype, same_device, same_dtype};
+use super::{require_dtype, same_device, same_dtype, widened};
 use crate::autograd::{self, BackwardCtx};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
@@ -109,10 +109,10 @@ fn check_targets(op: &'static str, logits: &Tensor, targets: &Tensor, rows: usiz
     }
 }
 
-/// Everything the `cross_entropy` backward needs, all of it detached: the
-/// log-probabilities the forward already computed, the bounds-safe labels,
-/// the float keep-mask (`None` when no row is ignored), the divisor, and the
-/// class count.
+/// Everything the `cross_entropy` backward needs, all of it detached and in the
+/// accumulation dtype: the log-probabilities the forward already computed, the
+/// bounds-safe labels, the float keep-mask (`None` when no row is ignored), the
+/// divisor, and the class count.
 #[derive(Clone)]
 struct CrossEntropyBackward {
     logp: Tensor,
@@ -123,12 +123,14 @@ struct CrossEntropyBackward {
 }
 
 /// The log-probabilities as a backward rule should read them: with a gradient
-/// back to the logits, which are input 0, when a graph is being created.
-fn attached_log_softmax(ctx: &BackwardCtx<'_>, logp: &Tensor) -> Tensor {
+/// back to the logits, which are input 0 and have the dtype `dtype`, when a
+/// graph is being created.
+fn attached_log_softmax(ctx: &BackwardCtx<'_>, logp: &Tensor, dtype: DType) -> Tensor {
     let saved = logp.clone();
     ctx.attach("log_softmax", logp, &[0], move |ctx, c| {
-        let p = attached_log_softmax(ctx, &saved).exp()?;
-        Ok(vec![Some(c.sub(&p.mul(&c.sum_keepdim(1)?)?)?)])
+        let p = attached_log_softmax(ctx, &saved, dtype).exp()?;
+        let dx = c.sub(&p.mul(&c.sum_keepdim(1)?)?)?;
+        Ok(vec![Some(dx.to_dtype(dtype)?)])
     })
 }
 
@@ -138,41 +140,23 @@ impl CrossEntropyBackward {
     /// broadcasts over the whole matrix.
     fn grad(&self, g: &Tensor) -> Result<Tensor> {
         let device = self.logp.device();
-        // onehot[r][c] == (safe[r] == c), in the logits' float dtype.
+        // onehot[r][c] == (safe[r] == c), in the dtype of the probabilities.
         let all = Tensor::index_range(self.classes, &device)?.reshape([1, self.classes])?;
         let onehot = self.safe.eq(&all)?.to_dtype(self.logp.dtype())?;
         let d = self.logp.exp()?.sub(&onehot)?;
-        let output_dtype = d.dtype();
-        let d = if d.dtype() != self.divisor.dtype() {
-            d.to_dtype(self.divisor.dtype())?
-        } else {
-            d
-        };
         let d = match &self.keep {
             Some(k) => d.mul(k)?,
             None => d,
         };
-        let g = if g.dtype() != d.dtype() {
-            g.to_dtype(d.dtype())?
-        } else {
-            g.clone()
-        };
-        let grad = d.div(&self.divisor)?.mul(&g)?;
-        if grad.dtype() == output_dtype {
-            Ok(grad)
-        } else {
-            grad.to_dtype(output_dtype)
-        }
+        widened(g, |g| d.div(&self.divisor)?.mul(g))
     }
 }
 
 /// `2·(pred − target)/n · g`, the cotangent of `mse_loss`'s prediction (the
 /// target's is its negation). `scale` is `2/n`, and `diff` is in the
-/// accumulation dtype; the product is narrowed once, to `g`'s.
+/// accumulation dtype.
 fn mse_grad(diff: &Tensor, scale: f64, g: &Tensor) -> Result<Tensor> {
-    diff.mul_scalar(scale)?
-        .mul(&g.to_dtype(diff.dtype())?)?
-        .to_dtype(g.dtype())
+    widened(g, |g| diff.mul_scalar(scale)?.mul(g))
 }
 
 /// The shared body of the two `cross_entropy` spellings; `ignore_index` is
@@ -190,7 +174,13 @@ fn cross_entropy_impl(
 
     // The forward runs on a *detached* input so this composition records no
     // graph of its own — the fused node recorded at the end is the only one.
-    let logp = logits.detach().log_softmax(1)?;
+    // It is wide throughout: a confident row has a loss, and a gradient, that
+    // round to nothing where its probability rounds to one.
+    let accumulation_dtype = dtype.accumulation_dtype();
+    let logp = logits
+        .detach()
+        .to_dtype(accumulation_dtype)?
+        .log_softmax(1)?;
     let labels = targets.detach().reshape([rows, 1])?;
 
     // `keep[r]` is false exactly on an ignored row; `safe` replaces its
@@ -212,13 +202,6 @@ fn cross_entropy_impl(
     // came from `targets`, not from an index the user handed to `gather`, so
     // the error is re-labelled with the loss method the caller used.
     let nll = logp.gather(1, &safe).map_err(|e| e.with_op(op))?.neg()?;
-    let accumulation_dtype = dtype.accumulation_dtype();
-    let reduced = accumulation_dtype != dtype;
-    let nll = if reduced {
-        nll.to_dtype(accumulation_dtype)?
-    } else {
-        nll
-    };
     let (nll, divisor, backward_keep) = match &keep {
         Some(k) => {
             let zero = Tensor::zeros((), accumulation_dtype, &device)?;
@@ -234,8 +217,7 @@ fn cross_entropy_impl(
             None,
         ),
     };
-    let out = nll.sum_all()?.div(&divisor)?;
-    let out = if reduced { out.to_dtype(dtype)? } else { out };
+    let out = nll.sum_all()?.div(&divisor)?.to_dtype(dtype)?;
 
     let bwd = CrossEntropyBackward {
         logp,
@@ -247,7 +229,7 @@ fn cross_entropy_impl(
     Ok(autograd::record(op, out, &[logits], |_| {
         move |ctx, g| {
             let grad = if ctx.creates_graph() {
-                let logp = attached_log_softmax(ctx, &bwd.logp);
+                let logp = attached_log_softmax(ctx, &bwd.logp, dtype);
                 CrossEntropyBackward {
                     logp,
                     ..bwd.clone()

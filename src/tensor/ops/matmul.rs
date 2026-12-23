@@ -40,7 +40,7 @@
 //! capture rule is satisfied trivially and no `Arc` cycle
 //! through the output node can form.
 
-use super::{same_device, same_dtype};
+use super::{gradient_from, same_device, same_dtype};
 use crate::autograd::{Saved, record};
 use crate::backend::dispatch;
 use crate::error::{Error, Result};
@@ -150,15 +150,23 @@ impl Tensor {
                 // `sum_to` folds the batch axes this operand did not have (or
                 // held at 1) back down, which is the transpose of the forward
                 // broadcast.
+                let broadcast_from = |dims| {
+                    let [batch, operand] = [g.dims(), dims].map(|d: &[usize]| &d[..d.len() - 2]);
+                    (batch != operand).then_some(dims)
+                };
                 let da = match &b {
                     Some(b) => ctx.grad(0, || {
-                        g.matmul(&b.get(ctx).transpose(-2, -1)?)?.sum_to(&a_dims)
+                        gradient_from(g, &b.get(ctx), broadcast_from(&a_dims), |g, b| {
+                            g.matmul(&b.transpose(-2, -1)?)
+                        })
                     })?,
                     None => None,
                 };
                 let db = match &a {
                     Some(a) => ctx.grad(1, || {
-                        a.get(ctx).transpose(-2, -1)?.matmul(g)?.sum_to(&b_dims)
+                        gradient_from(g, &a.get(ctx), broadcast_from(&b_dims), |g, a| {
+                            a.transpose(-2, -1)?.matmul(g)
+                        })
                     })?,
                     None => None,
                 };

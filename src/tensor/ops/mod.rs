@@ -6,6 +6,18 @@
 //! is a structured [`Error`](crate::Error) naming the public method. Each
 //! family calls these rather than re-deriving them, so the wording of "wrong
 //! device" is written in exactly one place.
+//!
+//! # Reduced precision
+//!
+//! So does the rule for `F16` and `BF16`: an operation computes in the
+//! accumulation dtype (`F32` for them) and rounds its result to its own dtype
+//! once. A step in between that is rounded, or that leaves the narrow range,
+//! must not cost a result that is representable. A single kernel does that by
+//! itself. What takes more than one goes through [`widened`], forward and
+//! backward alike, and a backward rule reads its operands with
+//! [`Saved::wide`](crate::autograd::Saved::wide) and its output with
+//! [`Saved::wide_output`](crate::autograd::Saved::wide_output). All of it is
+//! recorded like any other op, and none of it does anything for `F32` or `F64`.
 
 use crate::dtype::DType;
 use crate::error::{Error, Result};
@@ -19,6 +31,34 @@ pub(crate) mod matmul;
 pub(crate) mod reduce;
 pub(crate) mod shape;
 pub(crate) mod sugar;
+
+/// `f` of `x` in the accumulation dtype, narrowed back to the dtype of `x`. In a
+/// backward rule `x` is the cotangent, whose dtype all gradients of an op with
+/// operands of one dtype have.
+pub(crate) fn widened(x: &Tensor, f: impl FnOnce(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
+    let dtype = x.dtype();
+    let wide = dtype.accumulation_dtype();
+    if wide == dtype {
+        return f(x);
+    }
+    f(&x.to_dtype(wide)?)?.to_dtype(dtype)
+}
+
+/// The gradient that `f`, a single kernel call, makes of the cotangent `g` and the
+/// saved operand `other`, summed back to the shape `broadcast_from` if the
+/// operand it is for was broadcast. Only the sum needs terms that are not
+/// rounded yet, so only it is worth widening for.
+pub(crate) fn gradient_from(
+    g: &Tensor,
+    other: &Tensor,
+    broadcast_from: Option<&[usize]>,
+    f: impl FnOnce(&Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    match broadcast_from {
+        None => f(g, other),
+        Some(dims) => widened(g, |g| f(g, &other.to_dtype(g.dtype())?)?.sum_to(dims)),
+    }
+}
 
 /// Both operands must live on the same device; there are no implicit
 /// transfers. `expected` is `lhs`'s device — the op adopts the first operand's
