@@ -85,7 +85,7 @@ fn main() -> Result<()> {
         ));
         // Gradient transforms consume and return the one linear `Grads`; the
         // optimizer then consumes it, so stale gradients cannot be reused.
-        let grads = loss.backward()?.clip_norm(1.0)?;
+        let grads = loss.into_backward()?.clip_norm(1.0)?;
         optimizer.step(&mut model, grads)?;
 
         if step == 0 || (step + 1) % 25 == 0 || step + 1 == steps {

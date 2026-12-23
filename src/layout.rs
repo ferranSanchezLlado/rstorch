@@ -18,6 +18,25 @@
 use crate::error::{Error, Result};
 use crate::shape::Shape;
 
+/// Refuse a shape whose non-zero axes multiply past `usize::MAX`.
+///
+/// Zero-sized axes are left out of the product on purpose. They would make the
+/// element count zero, but strides and kernels multiply subsets of the axes, and
+/// those can still overflow. Bounding the product of the rest bounds every such
+/// subset, whatever the order of the axes.
+fn check_extent(shape: &Shape) -> Result<()> {
+    shape
+        .dims()
+        .iter()
+        .filter(|&&dim| dim != 0)
+        .try_fold(1usize, |product, &dim| product.checked_mul(dim))
+        .map(|_| ())
+        .ok_or_else(|| Error::InvalidArg {
+            op: "layout",
+            msg: format!("the non-zero axes of shape {shape} overflow usize"),
+        })
+}
+
 /// A strided view description: shape + per-axis element strides + start
 /// offset into the storage buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,13 +49,14 @@ pub(crate) struct Layout {
 impl Layout {
     /// The canonical contiguous (row-major, offset 0) layout for `shape`.
     ///
-    /// Errors with [`crate::Error::InvalidArg`] if the element count
-    /// overflows `usize`. Together with [`Layout::from_parts`] — which every
+    /// Errors with [`crate::Error::InvalidArg`] if the shape's non-zero axes
+    /// multiply past `usize`. Together with [`Layout::from_parts`] — which every
     /// other constructor here, including `broadcast_to`, routes through — these
     /// are the crate's overflow validation points, so no `Layout` can exist
     /// whose dims disagree with its own element count.
     pub(crate) fn contiguous(shape: impl Into<Shape>) -> Result<Layout> {
         let shape = shape.into();
+        check_extent(&shape)?;
         let rank = shape.rank();
         let mut strides = vec![0usize; rank];
         // Row-major: innermost axis has unit stride; each axis stride is the
@@ -44,10 +64,7 @@ impl Layout {
         let mut stride = 1usize;
         for (idx, &dim) in shape.dims().iter().enumerate().rev() {
             strides[idx] = stride;
-            stride = stride.checked_mul(dim).ok_or_else(|| Error::InvalidArg {
-                op: "layout",
-                msg: format!("element count of shape {shape} overflows usize"),
-            })?;
+            stride *= dim;
         }
         Ok(Layout {
             shape,
@@ -76,12 +93,7 @@ impl Layout {
         // dims are. Without this, `[usize::MAX, usize::MAX]` would produce a
         // layout reporting those dims with a wrapped `num_elements`, which then
         // disagrees with itself everywhere downstream.
-        if shape.checked_num_elements().is_none() {
-            return Err(Error::InvalidArg {
-                op: "layout",
-                msg: format!("element count of shape {shape} overflows usize"),
-            });
-        }
+        check_extent(&shape)?;
         let layout = Layout {
             shape,
             strides,
