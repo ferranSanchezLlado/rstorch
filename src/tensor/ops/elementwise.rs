@@ -48,6 +48,11 @@ use crate::tensor::Tensor;
 /// second term of the exact-GELU derivative.
 const INV_SQRT_2PI: f64 = 0.5 * std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::FRAC_1_SQRT_2;
 
+/// The coefficient of `x³` in the `tanh` approximation of GELU.
+const GELU_TANH_CUBIC: f64 = 0.044715;
+/// `2·√(2/π)`, the scale inside it once `tanh` is written as a sigmoid.
+const GELU_TANH_SCALE: f64 = 4.0 * INV_SQRT_2PI;
+
 // ---------------------------------------------------------------------------
 // Shared plumbing
 // ---------------------------------------------------------------------------
@@ -206,6 +211,18 @@ fn compare_forward(op: &'static str, kind: CmpOp, lhs: &Tensor, rhs: &Tensor) ->
 /// The density of the standard normal distribution at `x`.
 fn normal_pdf(x: &Tensor) -> Result<Tensor> {
     x.mul(x)?.mul_scalar(-0.5)?.exp()?.mul_scalar(INV_SQRT_2PI)
+}
+
+/// The factor of [`Tensor::gelu_tanh`] beside `x`, for an `x` in its
+/// accumulation dtype. `(1 + tanh(u))/2` is `σ(2u)`, which does not cancel for
+/// a negative `u`.
+fn gelu_tanh_gate(x: &Tensor) -> Result<Tensor> {
+    x.mul(x)?
+        .mul_scalar(GELU_TANH_CUBIC)?
+        .add_scalar(1.0)?
+        .mul(x)?
+        .mul_scalar(GELU_TANH_SCALE)?
+        .sigmoid()
 }
 
 /// One side of the `maximum`/`minimum` backward: the cotangent where this
@@ -513,7 +530,8 @@ impl Tensor {
     }
 
     /// **Exact** Gaussian error linear unit, `0.5·x·(1 + erf(x/√2))` — not the
-    /// tanh approximation (the familiar-semantics contract).
+    /// tanh approximation (the familiar-semantics contract), which is
+    /// [`gelu_tanh`](Tensor::gelu_tanh).
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
@@ -862,6 +880,50 @@ impl Tensor {
     }
 
     // ---- composed activations ---------------------------------------------
+
+    /// The `tanh` approximation of [`gelu`](Tensor::gelu),
+    /// `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`: GPT-2's activation, which
+    /// `PyTorch` spells `gelu(approximate="tanh")` and Hugging Face `gelu_new`.
+    ///
+    /// It differs from the exact form by up to about `5e-4`, so use the one a
+    /// set of weights was trained with.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
+    ///
+    /// ```
+    /// # use rstorch::{Device, Tensor};
+    /// let x = Tensor::from_vec(vec![-1.0f32, 0.0, 1.0], [3], &Device::Cpu)?;
+    /// let y = x.gelu_tanh()?.to_vec::<f32>()?;
+    /// assert!((y[0] + 0.158_808).abs() < 1e-5 && (y[2] - 0.841_192).abs() < 1e-5);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn gelu_tanh(&self) -> Result<Tensor> {
+        const OP: &str = "gelu_tanh";
+        // Wide throughout, because `x³` overflows `F16` from `|x| = 41`.
+        let wide = self.dtype().accumulation_dtype();
+        let x = self.detach().to_dtype(wide)?;
+        let out = gelu_tanh_gate(&x)
+            .and_then(|gate| x.mul(&gate)?.to_dtype(self.dtype()))
+            .map_err(|e| e.with_op(OP))?;
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| {
+                // d/dx [x·σ(u)] = σ(u) + x·u′·σ(u)·(1 - σ(u)). The second term
+                // vanishes long before the bound, which keeps `x²` finite.
+                let x = x.get(ctx).to_dtype(wide)?.clamp(-100.0, 100.0)?;
+                let gate = gelu_tanh_gate(&x)?;
+                let du = x
+                    .mul(&x)?
+                    .mul_scalar(3.0 * GELU_TANH_CUBIC)?
+                    .add_scalar(1.0)?
+                    .mul_scalar(GELU_TANH_SCALE)?;
+                let slope = gate.sub(&gate.mul(&gate)?)?.mul(&du)?.mul(&x)?.add(&gate)?;
+                let dx = slope.mul(&g.to_dtype(wide)?)?;
+                Ok(vec![Some(dx.to_dtype(g.dtype())?)])
+            }
+        }))
+    }
 
     /// SiLU / swish: `x · σ(x)`. Composed from
     /// [`sigmoid`](Tensor::sigmoid) and [`mul`](Tensor::mul), so it inherits

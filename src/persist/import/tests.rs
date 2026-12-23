@@ -579,6 +579,72 @@ fn a_map_runs_once_per_tensor_it_sees() {
     assert_eq!(joined, A.map(|v| v + offset));
 }
 
+/// Names are settled before any tensor exists, whatever the order of the rules.
+#[test]
+fn name_closures_run_before_any_map() {
+    let dir = Dir::new("closures");
+    let path = dir.save(
+        "m.safetensors",
+        &[
+            ("a", &tensor(&A, &[3, 2])),
+            ("b", &tensor(&[1.0, 2.0], &[2])),
+            ("stat", &tensor(&[1.0], &[1])),
+            ("extra", &tensor(&[1.0], &[1])),
+        ],
+    );
+    let log = std::sync::Mutex::new(Vec::new());
+    let note = |what: &str, name: &str| log.lock().unwrap().push(format!("{what} {name}"));
+    let note = &note;
+    let map = |what: &'static str| {
+        move |name: &str, t: Tensor| {
+            note(what, name);
+            Ok(t)
+        }
+    };
+    // The predicate would not match if it ran after the first map.
+    let mapped = || log.lock().unwrap().iter().any(|line| line.contains("map"));
+    let mapped = &mapped;
+    let mut model = model();
+    WeightImporter::new(path)
+        .map(map("map1"))
+        .transpose(|name| {
+            note("transpose", name);
+            name == "a" && !mapped()
+        })
+        .rename(|name| {
+            note("rename", name);
+            name.to_owned()
+        })
+        .map(map("map2"))
+        .split(0, |name| {
+            note("split", name);
+            None
+        })
+        .ignore(|name| {
+            note("ignore", name);
+            name == "extra"
+        })
+        .load_into(&mut model, &LoadOptions::strict())
+        .unwrap();
+    assert_eq!(values(&model, "a"), [1.0, 3.0, 5.0, 2.0, 4.0, 6.0]);
+
+    let log = log.lock().unwrap();
+    let (names, maps) = log.split_at(4 * 4);
+    let expected = ["transpose", "rename", "split", "ignore"]
+        .map(|rule| ["a", "b", "extra", "stat"].map(|name| format!("{rule} {name}")));
+    for (rule, expected) in names.chunks(4).zip(expected) {
+        let mut rule = rule.to_vec();
+        rule.sort();
+        assert_eq!(rule, expected);
+    }
+    // Once for each needed tensor, in the order of the rules.
+    assert_eq!(maps.len(), 2 * 3);
+    for name in ["a", "b", "stat"] {
+        let maps: Vec<_> = maps.iter().filter(|line| line.ends_with(name)).collect();
+        assert_eq!(maps, [&format!("map1 {name}"), &format!("map2 {name}")]);
+    }
+}
+
 #[test]
 fn duplicate_yields_to_a_tensor_the_file_already_has() {
     let dir = Dir::new("duplicate");
@@ -636,8 +702,6 @@ fn a_mismatch_stops_the_load_early() {
     let path = complete(&dir);
     let strict = LoadOptions::strict();
 
-    // Reading `a` would fail in the split, so hearing about `stat` instead
-    // shows that headers are checked before any tensor is read.
     let wide = HostTensor::from_tensor(&tensor(&[1.0], &[1]))
         .unwrap()
         .cast_float(DType::F64)
@@ -649,11 +713,51 @@ fn a_mismatch_stops_the_load_early() {
         "bad.safetensors",
         &[("a", &tensor(&A, &[2, 3])), ("b", &b), ("stat", &wide)],
     );
-    let importer =
-        WeightImporter::new(bad).split(0, |name| (name == "a").then(|| vec![("a".to_owned(), 1)]));
+    fails(
+        &WeightImporter::new(&bad).transpose(|name| name == "stat"),
+        &strict,
+        "cannot import tensor `stat`: WeightImporter::transpose",
+    );
+    let importer = WeightImporter::new(&bad);
     fails(&importer, &strict, "cannot import tensor `stat`");
     fails(&importer, &strict, "convert it with `cast_floats`");
-    fails(&importer.cast_floats(), &strict, "cannot import tensor `a`");
+    importer
+        .cast_floats()
+        .load_into(&mut model(), &strict)
+        .unwrap();
+
+    // The shapes that a transpose or a split will give are checked as well, and
+    // so is whether they are possible. `tests/allocations.rs` shows that no data
+    // is read for that.
+    let row = tensor(&[1.0; 2], &[1, 2]);
+    let stat = tensor(&[1.0], &[1]);
+    let bad = dir.save(
+        "derived.safetensors",
+        &[("a", &tensor(&A, &[2, 3])), ("b", &row), ("stat", &stat)],
+    );
+    fails(
+        &WeightImporter::new(&bad).transpose(|name| name == "b"),
+        &strict,
+        "cannot import tensor `b`: persistence: shape mismatch: it is [2, 1]",
+    );
+    for (axis, lengths, expected) in [
+        (-1, [1, 1], "shape mismatch: it is [1, 1]"),
+        (-1, [1, 2], "split sizes sum to 3, but axis 1 has length 2"),
+        (
+            0,
+            [usize::MAX, 1],
+            "split sizes sum to more than usize::MAX",
+        ),
+        (2, [1, 1], "invalid axis 2"),
+    ] {
+        let split = WeightImporter::new(&bad).split(axis, move |name| {
+            let names = ["b", "stat2"].into_iter().zip(lengths);
+            (name == "b").then(|| names.map(|(name, n)| (name.to_owned(), n)).collect())
+        });
+        let options = LoadOptions::strict().allow_unexpected();
+        fails(&split, &options, "cannot import tensor `b`");
+        fails(&split, &options, expected);
+    }
 
     // With a map the shape is only known once a tensor is made, and the first
     // bad one ends the load.

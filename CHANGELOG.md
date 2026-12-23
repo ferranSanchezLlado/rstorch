@@ -112,6 +112,23 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   to the prelude, may need a qualified call such as `MyModel::freeze(&mut model)`.
 - `Error::missing_grad` builds `Error::MissingGrad`, for optimizers written
   outside the crate.
+- `Tensor::gelu_tanh` and the `nn::GeluTanh` layer: the `tanh` approximation of
+  GELU that GPT-2 uses, PyTorch's `gelu(approximate="tanh")`.
+- `TransformerConfig` options for attention biases, an output layer that is tied
+  to the token embedding or has no bias, the activation (`models::Activation`),
+  and dropout on the embeddings, the attention weights and the residual
+  branches. The defaults are the model of 1.0.0, and such a model is still saved
+  as a file 1.0.0 can load. A checkpoint of any other is refused by 1.0.0 with
+  "unsupported transformer config version 2".
+- `DecoderTransformer::load_gpt2` loads GPT-2 as Hugging Face Transformers
+  publishes it, from a directory with its `config.json` and `model.safetensors`,
+  and `load_gpt2_from_hub` (feature `hub`) downloads the two first. Any size of
+  GPT-2, distilgpt2 and fine-tuned models load. A config that cannot be
+  represented exactly, or a tensor that is missing or left over, is an error.
+  An output layer that differs from the embedding is kept, as Transformers does.
+  See `examples/gpt2.rs`.
+- `DecoderTransformer::reseed_dropout` starts new dropout masks, which a loaded
+  model needs for them to differ between runs.
 
 ### Changed
 
@@ -141,7 +158,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy
   the whole cached prefix in every layer for each token.
-- Loading a model checkpoint makes one fewer copy of every tensor.
+- Loading a model checkpoint makes one fewer copy of every tensor, and
+  `DecoderTransformer::load_checkpoint` no longer draws random weights first.
 - Backward computes only the gradients that are used. An op with an untraced
   input (the data entering the first layer, a frozen weight) no longer runs the
   kernel for that input's gradient, nor keeps alive an operand only that
@@ -228,6 +246,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `Grads::norm` and `clip_norm` handle every finite gradient. Squares that
   overflow or underflow `f32` used to give an infinite or zero norm, and a clip
   factor below the range of `f32` cleared the gradients.
+- `Tensor::split` returns `Error::InvalidArg` for sizes whose sum overflows
+  `usize` instead of panicking in debug builds.
 - `tril` and `triu` no longer overflow on diagonals far outside the matrix;
   `tril(isize::MAX)` keeps every element.
 - `DecoderTransformer::load_checkpoint` checks the stored configuration against

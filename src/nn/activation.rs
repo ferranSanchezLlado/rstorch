@@ -1,4 +1,4 @@
-//! Activation layers: [`Relu`] and [`Gelu`].
+//! Activation layers: [`Relu`], [`Gelu`] and [`GeluTanh`].
 //!
 //! These are unit structs, not functions, for one reason: [`Sequential`] stores
 //! `Forward + Module` values, so an activation has to *be* a layer to sit in a
@@ -51,7 +51,7 @@ impl Forward for Relu {
 ///
 /// Exact, not the `tanh` approximation: the distinction is asserted in the
 /// numerics suite, and this layer is a thin wrapper over the same op, so it
-/// inherits it.
+/// inherits it. [`GeluTanh`] is the approximation.
 ///
 /// ```
 /// use rstorch::nn::{Forward, Gelu, Mode};
@@ -74,6 +74,32 @@ impl Forward for Gelu {
     /// Whatever [`Tensor::gelu`] reports (a dtype without a kernel).
     fn forward(&mut self, x: &Tensor, _mode: Mode) -> Result<Tensor> {
         x.gelu()
+    }
+}
+
+/// The `tanh` approximation of [`Gelu`] as a layer ([`Tensor::gelu_tanh`]),
+/// which GPT-2 uses.
+///
+/// ```
+/// use rstorch::nn::{Forward, GeluTanh, Mode};
+/// # use rstorch::{Device, Tensor};
+/// let x = Tensor::from_vec(vec![0.0f32], [1], &Device::Cpu)?;
+/// assert_eq!(GeluTanh.forward(&x, Mode::EVAL)?.to_vec::<f32>()?, vec![0.0]);
+/// # Ok::<(), rstorch::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, rstorch::Module)]
+pub struct GeluTanh;
+
+impl Forward for GeluTanh {
+    type Output = Tensor;
+
+    /// [`Tensor::gelu_tanh`], ignoring `mode` (see [`Relu::forward`]).
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`Tensor::gelu_tanh`] reports (a dtype without a kernel).
+    fn forward(&mut self, x: &Tensor, _mode: Mode) -> Result<Tensor> {
+        x.gelu_tanh()
     }
 }
 
@@ -104,12 +130,16 @@ mod tests {
     }
 
     #[test]
-    fn gelu_matches_the_op_it_wraps() {
+    fn the_gelus_match_the_ops_they_wrap() {
         let x = t(&[-2.0, -0.5, 0.0, 0.5, 2.0]);
         let mut act = Gelu;
         assert_eq!(
             v(&act.forward(&x, Mode::EVAL).unwrap()),
             v(&x.gelu().unwrap())
+        );
+        assert_eq!(
+            v(&GeluTanh.forward(&x, Mode::EVAL).unwrap()),
+            v(&x.gelu_tanh().unwrap())
         );
     }
 

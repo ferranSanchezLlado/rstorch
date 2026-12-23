@@ -171,6 +171,306 @@ fn an_imported_cast_holds_one_copy_of_each_side() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Weights are moved from the file into place: at the peak there is one copy of
+/// the file's data, and one more of the largest tensor, or two if a rule had to
+/// work on it.
+#[test]
+fn an_import_holds_little_more_than_the_file() {
+    #[derive(Module)]
+    struct Weights {
+        table: Param,
+        turned: Param,
+        left: Param,
+        right: Param,
+    }
+
+    let _serial = serial();
+    const SIDE: usize = 512;
+    const UNIT: usize = SIDE * SIDE * 4;
+    let shape = |rows: usize, columns: usize| {
+        // One element that is broadcast, so that the model takes no memory.
+        let one = Tensor::zeros([1, 1], DType::F32, &Device::Cpu).unwrap();
+        one.broadcast_to([rows, columns]).unwrap()
+    };
+    let name = format!("rstorch-import-file-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    // How many units the untouched, the transposed and the split tensor have.
+    for (table, turned, split, extra) in [(4, 1, 1, 4), (1, 4, 1, 8), (1, 1, 4, 8)] {
+        let tensors = [
+            ("table", shape(table * SIDE, SIDE)),
+            ("turned", shape(turned * SIDE, SIDE)),
+            ("fused", shape(split * SIDE, SIDE)),
+        ]
+        .map(|(name, t)| (name.to_string(), HostTensor::from_tensor(&t).unwrap()));
+        save_safetensors(&path, &tensors.into(), &Limits::default()).unwrap();
+        let half = split * SIDE / 2;
+        let mut model = Weights {
+            table: Param::new(shape(table * SIDE, SIDE)),
+            turned: Param::new(shape(SIDE, turned * SIDE)),
+            left: Param::new(shape(half, SIDE)),
+            right: Param::new(shape(half, SIDE)),
+        };
+        let importer = WeightImporter::new(&path)
+            .transpose(|name| name == "turned")
+            .split(0, |name| {
+                let halves = ["left", "right"].map(|part| (part.to_string(), half));
+                (name == "fused").then(|| halves.to_vec())
+            });
+        let options = LoadOptions::strict();
+        let peak = peak_of(|| importer.load_into(&mut model, &options).unwrap());
+        let bound = (table + turned + split + extra) * UNIT;
+        eprintln!("{peak} bytes at peak for a bound of {bound}");
+        assert!(peak < bound + HARNESS_NOISE, "{peak} bytes at peak");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Neither a map nor a chain of them makes an import hold every value a tensor
+/// went through.
+#[test]
+fn a_mapped_import_does_not_hold_what_the_maps_went_through() {
+    #[derive(Module)]
+    struct One {
+        weight: Param,
+    }
+
+    let _serial = serial();
+    const BYTES: usize = 4 << 20;
+    let weight = Tensor::zeros([1024, 1024], DType::F32, &Device::Cpu).unwrap();
+    let tensors = [(
+        "weight".to_string(),
+        HostTensor::from_tensor(&weight).unwrap(),
+    )];
+    let name = format!("rstorch-import-map-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    save_safetensors(&path, &tensors.into(), &Limits::default()).unwrap();
+    // The first parallel kernel of a process starts the thread pool, whose
+    // stacks would otherwise be charged to whichever import ran first.
+    drop(weight.add_scalar(1.0).unwrap());
+    let mut model = One {
+        weight: Param::new(weight),
+    };
+    for maps in [1, 2, 5] {
+        let importer = (0..maps).fold(WeightImporter::new(&path), |importer, _| {
+            importer.map(|_, tensor| tensor.add_scalar(1.0))
+        });
+        let options = LoadOptions::strict();
+        let peak = peak_of(|| importer.load_into(&mut model, &options).unwrap());
+        // The value and two more copies of it, as for any other rule.
+        assert!(
+            peak < 3 * BYTES + HARNESS_NOISE,
+            "{maps} maps: {peak} bytes"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A step that the shape in the header rules out fails before the tensor is
+/// read.
+#[test]
+fn an_impossible_import_step_is_refused_from_the_header() {
+    #[derive(Module)]
+    struct One {
+        weight: Param,
+    }
+
+    let _serial = serial();
+    const ELEMENTS: usize = 1 << 20;
+    let weight = Tensor::zeros([ELEMENTS], DType::F32, &Device::Cpu).unwrap();
+    let tensors = [(
+        "weight".to_string(),
+        HostTensor::from_tensor(&weight).unwrap(),
+    )];
+    let name = format!("rstorch-import-step-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    save_safetensors(&path, &tensors.into(), &Limits::default()).unwrap();
+    let mut model = One {
+        weight: Param::new(weight),
+    };
+    let split = |first: usize, second: usize| {
+        WeightImporter::new(&path)
+            .split(0, move |_| {
+                Some(vec![
+                    ("weight".to_string(), first),
+                    ("rest".to_string(), second),
+                ])
+            })
+            .ignore(|name| name == "rest")
+    };
+    for importer in [
+        split(ELEMENTS, 1),
+        split(usize::MAX, 1),
+        WeightImporter::new(&path).transpose(|_| true),
+    ] {
+        let options = LoadOptions::strict();
+        let peak = peak_of(|| importer.load_into(&mut model, &options).unwrap_err());
+        assert!(peak < HARNESS_NOISE, "{peak} bytes");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// The tensors of a GPT-2 file, all zeros.
+fn gpt2_tensors(
+    [vocab, positions, width, hidden]: [usize; 4],
+    dtype: DType,
+) -> std::collections::BTreeMap<String, HostTensor> {
+    [
+        ("wte.weight", vec![vocab, width]),
+        ("wpe.weight", vec![positions, width]),
+        ("h.0.ln_1.weight", vec![width]),
+        ("h.0.ln_1.bias", vec![width]),
+        ("h.0.attn.c_attn.weight", vec![width, 3 * width]),
+        ("h.0.attn.c_attn.bias", vec![3 * width]),
+        ("h.0.attn.c_proj.weight", vec![width, width]),
+        ("h.0.attn.c_proj.bias", vec![width]),
+        ("h.0.ln_2.weight", vec![width]),
+        ("h.0.ln_2.bias", vec![width]),
+        ("h.0.mlp.c_fc.weight", vec![width, hidden]),
+        ("h.0.mlp.c_fc.bias", vec![hidden]),
+        ("h.0.mlp.c_proj.weight", vec![hidden, width]),
+        ("h.0.mlp.c_proj.bias", vec![width]),
+        ("ln_f.weight", vec![width]),
+        ("ln_f.bias", vec![width]),
+    ]
+    .into_iter()
+    .map(|(name, dims)| {
+        let bytes = vec![0; dims.iter().product::<usize>() * dtype.size_in_bytes()];
+        let tensor = HostTensor::from_bytes(dtype, dims, bytes).unwrap();
+        (name.to_string(), tensor)
+    })
+    .collect()
+}
+
+/// A GPT-2 file that cannot be loaded is refused by its header, before its
+/// tables are compared or a model is built for it.
+#[test]
+fn a_gpt2_file_is_refused_before_its_tensors_are_read() {
+    let _serial = serial();
+    let name = format!("rstorch-gpt2-refused-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    const LARGE: usize = 1 << 20; // 4 MiB of F32
+
+    let small = [16, 4, 4, 8];
+    let mut wrong_output = gpt2_tensors(small, DType::F32);
+    let output = HostTensor::from_bytes(DType::F32, vec![LARGE], vec![0; 4 * LARGE]).unwrap();
+    wrong_output.insert("lm_head.weight".to_string(), output);
+    let wide = [LARGE / 4, 4, 4, 8];
+    let mut incomplete = gpt2_tensors(wide, DType::F32);
+    let table = incomplete["wte.weight"].clone();
+    incomplete.insert("lm_head.weight".to_string(), table);
+    let mut complete = incomplete.clone();
+    incomplete.remove("ln_f.bias").unwrap();
+    let boolean = [16, 4, 1, LARGE];
+
+    for (shape, tensors, mention) in [
+        (small, wrong_output, "`output.weight` shape mismatch"),
+        (wide, incomplete, "missing tensor `final_norm.bias`"),
+        (boolean, gpt2_tensors(boolean, DType::Bool), "dtype bool"),
+    ] {
+        let peak = gpt2_load_peak(&dir, shape, &tensors, Some(mention));
+        assert!(peak < 1 << 20, "{mention}: {peak} bytes");
+    }
+
+    // Comparing two large tables does not take a copy of either: a file with
+    // one needs no more memory than a file without.
+    let with_copy = gpt2_load_peak(&dir, wide, &complete, None);
+    complete.remove("lm_head.weight");
+    let without = gpt2_load_peak(&dir, wide, &complete, None);
+    assert!(
+        with_copy < without + HARNESS_NOISE,
+        "{with_copy} bytes with a copy of the table, {without} without"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The peak of loading `tensors` as a one-layer GPT-2, which has to fail with
+/// an error that mentions `refused`, if given.
+fn gpt2_load_peak(
+    dir: &std::path::Path,
+    [vocab, positions, width, hidden]: [usize; 4],
+    tensors: &std::collections::BTreeMap<String, HostTensor>,
+    refused: Option<&str>,
+) -> usize {
+    let config = format!(
+        r#"{{"vocab_size": {vocab}, "n_positions": {positions}, "n_embd": {width},
+            "n_inner": {hidden}, "n_head": 1, "n_layer": 1}}"#
+    );
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    save_safetensors(dir.join("model.safetensors"), tensors, &Limits::default()).unwrap();
+    let mut error = None;
+    let peak = peak_of(|| {
+        let loaded = DecoderTransformer::load_gpt2(dir, &Device::Cpu, &Limits::default());
+        loaded.map_err(|e| error = Some(e.to_string())).ok()
+    });
+    match (refused, error) {
+        (Some(mention), Some(error)) => assert!(error.contains(mention), "{mention}: {error}"),
+        (None, None) => {}
+        (refused, error) => panic!("expected {refused:?}, got {error:?}"),
+    }
+    peak
+}
+
+/// The sizes in a GPT-2 config are only believed once the file backs them, so
+/// a small file cannot make the loader allocate for a large model.
+#[test]
+fn an_oversized_gpt2_config_is_refused_without_building_the_model() {
+    let _serial = serial();
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gpt2/base");
+    let name = format!("rstorch-gpt2-oversized-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        format!("{fixture}/model.safetensors"),
+        dir.join("model.safetensors"),
+    )
+    .unwrap();
+    let honest = std::fs::read_to_string(format!("{fixture}/config.json")).unwrap();
+    const MAX: usize = usize::MAX;
+    for (name, changes) in [
+        ("layers", vec![("n_layer", "2", 20_000)]),
+        ("thin", vec![("n_layer", "2", 20_000), ("n_embd", "16", 2)]),
+        ("all layers", vec![("n_layer", "2", MAX)]),
+        ("feed-forward", vec![("n_inner", "null", 100_000_000)]),
+        ("all feed-forward", vec![("n_inner", "null", MAX)]),
+        ("vocabulary", vec![("vocab_size", "64", MAX)]),
+        ("positions", vec![("n_positions", "32", MAX)]),
+        ("width", vec![("n_embd", "16", MAX - 1)]),
+        (
+            "everything",
+            vec![
+                ("n_layer", "2", MAX),
+                ("n_embd", "16", MAX - 1),
+                ("n_inner", "null", MAX),
+                ("vocab_size", "64", MAX),
+                ("n_positions", "32", MAX),
+            ],
+        ),
+    ] {
+        let mut config = honest.clone();
+        for (field, from, to) in changes {
+            let line = format!("\"{field}\": {from},");
+            // The last field has no comma.
+            let line = if config.contains(&line) {
+                line
+            } else {
+                line.replace(',', "")
+            };
+            assert!(config.contains(&line), "{field}");
+            config = config.replace(&line, &line.replace(from, &to.to_string()));
+        }
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let mut refused = false;
+        let peak = peak_of(|| {
+            let limits = Limits::default();
+            refused = DecoderTransformer::load_gpt2(&dir, &Device::Cpu, &limits).is_err();
+        });
+        assert!(refused, "{name}");
+        assert!(peak < 1 << 20, "{name}: {peak} bytes for a 43 KB file");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Ceilings: what an op may allocate, and what a training step may hold
 // ---------------------------------------------------------------------------

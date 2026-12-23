@@ -17,6 +17,7 @@ use safetensors::tensor::{Metadata, SafeTensors, TensorInfo, TensorView};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 /// Turn a [`safetensors`] error into a persistence error without leaking the
@@ -325,17 +326,28 @@ impl TensorFile {
 
     /// Read one tensor's data.
     pub(crate) fn read(&mut self, name: &str) -> Result<HostTensor> {
-        let info = self
-            .metadata
-            .info(name)
-            .ok_or_else(|| Error::persistence(format!("tensor `{name}` is not in the file")))?;
+        let shape = self.info(name)?.shape.clone();
+        let all = 0..shape.iter().product();
+        let (dtype, _, bytes) = self.read_elements(name, all)?.into_parts();
+        HostTensor::from_bytes(dtype, shape, bytes)
+    }
+
+    /// Read the elements `range` of one tensor, counted in row-major order.
+    pub(crate) fn read_elements(&mut self, name: &str, range: Range<usize>) -> Result<HostTensor> {
+        let info = self.info(name)?;
         let dtype = from_st_dtype(info.dtype)?;
-        let (start, end) = info.data_offsets;
-        let mut bytes = vec![0u8; end - start];
+        let start = info.data_offsets.0 + range.start * dtype.size_in_bytes();
+        let mut bytes = vec![0u8; range.len() * dtype.size_in_bytes()];
         self.file
             .seek(SeekFrom::Start(self.data_start + start as u64))?;
         self.file.read_exact(&mut bytes)?;
-        HostTensor::from_bytes(dtype, info.shape.clone(), bytes)
+        HostTensor::from_bytes(dtype, vec![range.len()], bytes)
+    }
+
+    fn info(&self, name: &str) -> Result<&TensorInfo> {
+        self.metadata
+            .info(name)
+            .ok_or_else(|| Error::persistence(format!("tensor `{name}` is not in the file")))
     }
 }
 

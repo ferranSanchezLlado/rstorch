@@ -799,6 +799,18 @@ fn grad_broadcast_to_sums_the_expanded_axes() {
     .unwrap();
 }
 
+/// The sum of the sizes must not wrap around to the axis length.
+#[test]
+fn split_sizes_that_overflow_are_refused() {
+    let x = Tensor::zeros([4], DType::F32, &CPU).unwrap();
+    for sizes in [&[usize::MAX, 5][..], &[usize::MAX, 1], &[3], &[]] {
+        assert!(matches!(
+            x.split(sizes, 0),
+            Err(Error::InvalidArg { op: "split", .. })
+        ));
+    }
+}
+
 #[test]
 fn grad_cat_splits_the_cotangent_per_input() {
     let a = iota([2, 2]);

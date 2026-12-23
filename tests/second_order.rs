@@ -60,6 +60,7 @@ fn elementwise_unary() {
         &[
             ("relu", |x| x[0].relu()?.mul(&x[0])),
             ("gelu", |x| x[0].gelu()),
+            ("gelu_tanh", |x| x[0].gelu_tanh()),
             ("exp", |x| x[0].exp()),
             ("tanh", |x| x[0].tanh()),
             ("sigmoid", |x| x[0].sigmoid()),
