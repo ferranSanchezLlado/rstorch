@@ -38,6 +38,16 @@ const GROUPS: usize = 32;
 /// Elements all partial weight gradients may take together.
 const GROUPS_LEN: usize = 1 << 21;
 
+/// `out_channels · out_w` up to which the generic forward loops win; see
+/// [`pays_off`].
+pub(super) const FORWARD_WIDTH: usize = 12;
+
+/// [`FORWARD_WIDTH`] for the input gradient.
+pub(super) const INPUT_GRAD_WIDTH: usize = 8;
+
+/// [`FORWARD_WIDTH`] for the weight gradient.
+pub(super) const WEIGHT_GRAD_WIDTH: usize = 4;
+
 /// The output columns for which one kernel column reads inside the image, and
 /// the input columns they read: `first`, `first + step`, ….
 struct Span {
@@ -235,6 +245,16 @@ fn is_pointwise(geo: &Conv2dGeometry) -> bool {
         && (geo.out_h, geo.out_w) == (geo.in_h, geo.in_w)
         && geo.source_h(0, 0) == Some(0)
         && geo.source_w(0, 0) == Some(0)
+}
+
+/// Whether a matrix product beats the generic loops.
+///
+/// Unfolding copies one run of `out_w` elements at a time, for about the price
+/// of a handful of the loops' multiply-adds however short the run is, and the
+/// loops do `out_channels · out_w` of those per run. The limits are measured
+/// break-even points. A pointwise convolution copies nothing and always wins.
+pub(super) fn pays_off(geo: &Conv2dGeometry, limit: usize) -> bool {
+    is_pointwise(geo) || geo.out_channels * geo.out_w > limit
 }
 
 /// Whether any window reaches into the zero padding.

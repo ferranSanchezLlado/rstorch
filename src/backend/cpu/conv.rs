@@ -22,8 +22,10 @@
 //! # Kernels
 //!
 //! F32 and F64 convolutions and their gradients run as matrix products
-//! ([`im2col`]). The generic loops below serve every other dtype, pooling, and
-//! as the reference those products are tested against.
+//! ([`im2col`]), except into so few output channels and columns that unfolding
+//! costs more than the products save. The generic loops below serve those, every
+//! other dtype and pooling, and are the reference the products are tested
+//! against.
 //!
 //! # Semantics (PyTorch-familiar)
 //!
@@ -101,13 +103,15 @@ pub(crate) fn conv(op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Re
             )?;
             require_same_dtype("conv2d", input, weight)?;
             let (a, b) = (cpu_storage(input), cpu_storage(weight));
-            if let Some(Some(out)) = dispatch_real!(input.dtype(), E => {
-                let weight = dense(E::slice(b), weight.layout());
-                im2col_applies(&weight, &geo).then(|| {
-                    let input = dense(E::slice(a), input.layout());
-                    E::storage(im2col::forward(&input, &weight, &geo))
+            if im2col::pays_off(&geo, im2col::FORWARD_WIDTH)
+                && let Some(Some(out)) = dispatch_real!(input.dtype(), E => {
+                    let weight = dense(E::slice(b), weight.layout());
+                    im2col_applies(&weight, &geo).then(|| {
+                        let input = dense(E::slice(a), input.layout());
+                        E::storage(im2col::forward(&input, &weight, &geo))
+                    })
                 })
-            }) {
+            {
                 return Ok(out);
             }
             dispatch_numeric!(input.dtype(), "conv2d", input.device(), E => {
@@ -210,11 +214,13 @@ pub(crate) fn conv2d_input_grad(
     expect_dims(geo.op, weight.layout(), geo.weight_dims())?;
     require_same_dtype(geo.op, grad, weight)?;
     let (a, b) = (cpu_storage(grad), cpu_storage(weight));
-    if let Some(out) = dispatch_real!(grad.dtype(), E => {
-        let grad = dense(E::slice(a), grad.layout());
-        let weight = dense(E::slice(b), weight.layout());
-        E::storage(im2col::input_grad(&grad, &weight, geo))
-    }) {
+    if im2col::pays_off(geo, im2col::INPUT_GRAD_WIDTH)
+        && let Some(out) = dispatch_real!(grad.dtype(), E => {
+            let grad = dense(E::slice(a), grad.layout());
+            let weight = dense(E::slice(b), weight.layout());
+            E::storage(im2col::input_grad(&grad, &weight, geo))
+        })
+    {
         return Ok(out);
     }
     dispatch_numeric!(grad.dtype(), geo.op, grad.device(), E => {
@@ -240,13 +246,15 @@ pub(crate) fn conv2d_weight_grad(
     expect_dims(geo.op, input.layout(), geo.input_dims())?;
     require_same_dtype(geo.op, grad, input)?;
     let (a, b) = (cpu_storage(grad), cpu_storage(input));
-    if let Some(Some(out)) = dispatch_real!(grad.dtype(), E => {
-        let grad = dense(E::slice(a), grad.layout());
-        im2col_applies(&grad, geo).then(|| {
-            let input = dense(E::slice(b), input.layout());
-            E::storage(im2col::weight_grad(&grad, &input, geo))
+    if im2col::pays_off(geo, im2col::WEIGHT_GRAD_WIDTH)
+        && let Some(Some(out)) = dispatch_real!(grad.dtype(), E => {
+            let grad = dense(E::slice(a), grad.layout());
+            im2col_applies(&grad, geo).then(|| {
+                let input = dense(E::slice(b), input.layout());
+                E::storage(im2col::weight_grad(&grad, &input, geo))
+            })
         })
-    }) {
+    {
         return Ok(out);
     }
     dispatch_numeric!(grad.dtype(), geo.op, grad.device(), E => {

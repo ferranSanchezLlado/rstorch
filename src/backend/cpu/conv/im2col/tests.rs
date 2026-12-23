@@ -244,15 +244,20 @@ fn strided_operands_match_their_contiguous_copies() {
 #[test]
 fn padding_never_meets_an_infinite_factor() {
     let p = params((1, 2), (1, 1), (0, 1), (1, 1));
-    let (il, wl) = (dense([1, 1, 1, 2]), dense([1, 1, 1, 2]));
-    let input = f32_storage(vec![1.0, 1.0]);
+    let (il, wl) = (dense([1, 1, 1, 14]), dense([1, 1, 1, 2]));
+    let geo = Conv2dGeometry::conv2d("conv2d", il.dims(), wl.dims(), &p).unwrap();
+    assert!(pays_off(&geo, FORWARD_WIDTH) && pays_off(&geo, WEIGHT_GRAD_WIDTH));
+    let input = f32_storage(vec![1.0; 14]);
     let weight = f32_storage(vec![f32::INFINITY, 1.0]);
     let views = [View::new(&input, &il), View::new(&weight, &wl)];
     let out = conv(ConvOp::Conv2d, &views, &p).unwrap();
-    assert_eq!(as_f32(&out), [1.0, f32::INFINITY, f32::INFINITY]);
+    assert_eq!(as_f32(&out)[0], 1.0);
+    assert_eq!(as_f32(&out)[1..], [f32::INFINITY; 14]);
 
-    let gl = dense([1, 1, 1, 3]);
-    let grad = f32_storage(vec![f32::INFINITY, 0.0, 0.0]);
+    let gl = dense(geo.output_dims());
+    let mut grad = vec![0.0; 15];
+    grad[0] = f32::INFINITY;
+    let grad = f32_storage(grad);
     let views = [
         View::new(&grad, &gl),
         View::new(&input, &il),
