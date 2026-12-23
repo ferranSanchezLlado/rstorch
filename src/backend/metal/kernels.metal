@@ -487,11 +487,15 @@ kernel void gather_bool(device const uchar* x [[buffer(0)]],device const long* i
 // no barriers and any axis length. Ties keep the left run first, which is what
 // makes the sort stable. NaN orders above every number.
 struct SortParams { ulong offset, stride; uint len, axis_len, out_stride, rank, axis, width, descending; };
-#define ARG_SORT_KERNEL(TYPE, NAME) \
-static bool sorts_before(TYPE a, TYPE b, bool descending) { \
-    if (descending) { TYPE swap = a; a = b; b = swap; } \
-    return !value_nan(a) && (value_nan(b) || a < b); \
-} \
+// An integer that orders like the float with these bits. Comparing the floats
+// themselves would tie every F32 subnormal with zero, which the GPU flushes.
+static int float_sort_key(int bits) {
+    int size = bits & 0x7fffffff;
+    if (size > 0x7f800000) return 0x7fffffff;
+    return bits < 0 ? -size : size;
+}
+#define F16_SORT_KEY(x) float_sort_key(as_type<int>(float(x)))
+#define ARG_SORT_KERNEL(TYPE, KEY, NAME, TO_KEY) \
 kernel void arg_sort_##NAME(device const TYPE* x [[buffer(0)]], device const long* from [[buffer(1)]], \
     device long* to [[buffer(2)]], constant ulong* dims [[buffer(3)]], constant ulong* strides [[buffer(4)]], \
     constant SortParams& p [[buffer(5)]], uint gid [[thread_position_in_grid]]) { \
@@ -508,20 +512,20 @@ kernel void arg_sort_##NAME(device const TYPE* x [[buffer(0)]], device const lon
     uint lo = left ? mid : start, hi = left ? end : mid, first = lo; \
     /* The first pass has nothing to read yet: position i holds element i. */ \
     long self = p.width == 1 ? long(pos) : from[line + pos * p.out_stride]; \
-    TYPE key = x[base + ulong(self) * p.stride]; \
+    KEY key = TO_KEY(x[base + ulong(self) * p.stride]); \
     while (lo < hi) { \
         uint at = lo + (hi - lo) / 2; \
         long other = p.width == 1 ? long(at) : from[line + at * p.out_stride]; \
-        TYPE value = x[base + ulong(other) * p.stride]; \
-        bool ahead = left ? sorts_before(value, key, p.descending) : !sorts_before(key, value, p.descending); \
+        KEY value = TO_KEY(x[base + ulong(other) * p.stride]); \
+        bool ahead = value == key ? !left : (value < key) != bool(p.descending); \
         if (ahead) lo = at + 1; else hi = at; \
     } \
     uint rank = left ? pos : pos - (mid - start); \
     to[line + (rank + lo - first) * p.out_stride] = self; \
 }
-ARG_SORT_KERNEL(half, f16)
-ARG_SORT_KERNEL(float, f32)
-ARG_SORT_KERNEL(long, i64)
+ARG_SORT_KERNEL(half, int, f16, F16_SORT_KEY)
+ARG_SORT_KERNEL(int, int, f32, float_sort_key)
+ARG_SORT_KERNEL(long, long, i64, IDENTITY_I64)
 
 struct ConvParams { ulong n, ci, h, w, co, kh, kw, oh, ow, sh, sw, ph, pw, dh, dw; };
 static bool source_pos(ulong out,ulong window,ulong stride,ulong dilation,ulong pad,ulong size,thread ulong& pos){ulong raw=out*stride+window*dilation;if(raw<pad)return false;pos=raw-pad;return pos<size;}

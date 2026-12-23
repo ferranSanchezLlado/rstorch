@@ -1466,3 +1466,37 @@ fn selecting_from_an_empty_axis_is_a_bounds_error() {
     let after = Tensor::ones([2], DType::F32, &METAL).unwrap();
     assert_eq!(after.to_vec::<f32>().unwrap(), [1.0, 1.0]);
 }
+
+/// Metal compares F32 subnormals as zero, which would make them ties.
+#[test]
+fn sorting_orders_subnormals_like_the_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    let values = vec![
+        3e-41f32,
+        1e-41,
+        -1e-41,
+        2e-41,
+        0.0,
+        -0.0,
+        1e-45,
+        -1e-45,
+        f32::NAN,
+        -f32::NAN,
+        1e-38,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        f32::MIN,
+    ];
+    let halves: Vec<half::f16> = (0..40u16)
+        .map(|i| half::f16::from_bits((i * 13 % 40) | ((i & 1) << 15)))
+        .collect();
+    for down in [false, true] {
+        let run = |device: &Device| {
+            let x = Tensor::from_vec(values.clone(), [values.len()], device).unwrap();
+            let h = Tensor::from_vec(halves.clone(), [halves.len()], device).unwrap();
+            [x, h].map(|x| x.sort(0, down).unwrap().1.to_vec::<i64>().unwrap())
+        };
+        assert_eq!(run(&Device::Cpu), run(&METAL), "descending {down}");
+    }
+}
