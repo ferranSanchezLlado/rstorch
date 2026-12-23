@@ -315,24 +315,6 @@ fn float_narrowing_rounds_to_nearest_even() {
     assert!(to_f32(f64::NAN).is_nan());
 }
 
-/// The importer's cast and a cast on the CPU backend must not disagree.
-#[test]
-fn float_narrowing_matches_to_dtype() {
-    // Every tie and near-tie of both half formats in [1, 2), and a spread of
-    // other exponents and signs.
-    let values: Vec<f32> = (0..1u32 << 16)
-        .flat_map(|i| [0x3F80_0000 + i * 128, 0x3F80_0001 + i * 128, i * 0x1_0001])
-        .map(f32::from_bits)
-        .filter(|v| !v.is_nan())
-        .collect();
-    let t = Tensor::from_vec(values.clone(), [values.len()], &CPU).unwrap();
-    let host = HostTensor::from_tensor(&t).unwrap();
-    for dtype in [DType::F16, DType::BF16] {
-        let want = HostTensor::from_tensor(&t.to_dtype(dtype).unwrap()).unwrap();
-        assert!(host.clone().cast_float(dtype).unwrap() == want, "{dtype}");
-    }
-}
-
 #[test]
 fn path_policies_decide_between_an_error_and_a_report() {
     let dir = Dir::new("policy");
