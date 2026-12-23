@@ -2,6 +2,7 @@
 
 use crate::autograd::Grads;
 use crate::backend::{FusedOp, dispatch};
+use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::nn::{Module, Param};
@@ -107,6 +108,10 @@ impl Rule for SgdRule {
         )
     }
 
+    fn start(&self, _weights: &Tensor) -> Result<Velocity> {
+        Ok(None)
+    }
+
     /// The formula in [`Sgd`]'s docs.
     ///
     /// A backend with a fused `SgdStep` kernel runs it in one pass; where there
@@ -114,24 +119,30 @@ impl Rule for SgdRule {
     /// which is the definition the two agree on. `weights` and `grad` arrive
     /// already widened to the accumulation dtype, and the value returned is
     /// narrowed back by the caller.
-    fn update(&self, update: Update<'_, Self>) -> Result<(Tensor, Velocity)> {
+    fn update(&self, update: Update<'_, Self>) -> Result<Tensor> {
         let Update {
             hyper,
             lr,
             weights,
             grad,
-            previous,
+            buffers,
             clock: _,
         } = update;
-        let previous_velocity = previous.cloned().flatten();
         let momentum = hyper.effective_momentum(weights.dtype());
         let scalars = [lr, momentum, hyper.weight_decay];
+        if weights.device() == Device::Cpu
+            && momentum != 0.0
+            && let Some(velocity) = buffers
+        {
+            let state = &mut [velocity];
+            return engine::step_on_cpu(FusedOp::SgdStep, &weights, &grad, state, &scalars);
+        }
         // Keep backend views in a short scope. The fallback below moves
         // `grad`; no view may keep that borrow alive across the match.
         let fused = {
             let mut inputs = vec![weights.ready_view()?, grad.ready_view()?];
             if momentum != 0.0
-                && let Some(velocity) = &previous_velocity
+                && let Some(velocity) = &*buffers
             {
                 inputs.push(velocity.ready_view()?);
             }
@@ -147,12 +158,11 @@ impl Rule for SgdRule {
                     &weights,
                 )?;
                 let next = outputs.remove(0);
-                let velocity = if momentum == 0.0 {
-                    previous_velocity
-                } else {
-                    Some(outputs.remove(0))
-                };
-                Ok((next, velocity))
+                // Without momentum an older velocity stays as it is.
+                if momentum != 0.0 {
+                    *buffers = Some(outputs.remove(0));
+                }
+                Ok(next)
             }
             Err(Error::Unsupported { .. }) => {
                 let mut g = grad;
@@ -165,18 +175,16 @@ impl Rule for SgdRule {
                     // PyTorch's initialization: the first velocity *is* the
                     // gradient, so a momentum run and a plain run take the same
                     // first step.
-                    match &previous_velocity {
+                    match &*buffers {
                         Some(previous) => previous.mul_scalar(momentum)?.add(&g)?,
                         None => g,
                     }
                 };
-                let velocity = if momentum == 0.0 {
-                    previous_velocity
-                } else {
-                    Some(direction.clone())
-                };
                 let next = weights.sub(&direction.mul_scalar(lr)?)?;
-                Ok((next, velocity))
+                if momentum != 0.0 {
+                    *buffers = Some(direction);
+                }
+                Ok(next)
             }
             Err(error) => Err(error),
         }

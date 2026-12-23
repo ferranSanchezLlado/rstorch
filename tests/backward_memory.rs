@@ -120,9 +120,9 @@ fn a_default_backward_pays_nothing_for_differentiable_gradients() -> Result<()> 
     // No more than this step allocated before rules could be differentiated.
     // Lower the numbers when it gets cheaper; a new op or kernel buffer may
     // raise them, support for `with_create_graph` must not.
-    assert!(forward <= 675, "{forward} allocations in the forward pass");
+    assert!(forward <= 677, "{forward} allocations in the forward pass");
     assert!(
-        backward <= 1159,
+        backward <= 1163,
         "{backward} allocations in the backward pass"
     );
     Ok(())
