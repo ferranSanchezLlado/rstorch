@@ -706,8 +706,8 @@ impl Tensor {
     /// # Errors
     /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty
     /// axis (see the module docs), [`Error::Unsupported`] on a dtype without
-    /// arithmetic or on a device whose backend has no kernel for it. The CPU
-    /// and, for float dtypes, WGPU have one.
+    /// arithmetic or on a device whose backend has no kernel for it: CUDA has
+    /// none, and WGPU has one for float dtypes only.
     ///
     /// # Gradient
     /// `∂∏/∂xᵢ = ∏_{j≠i} xⱼ`, the leave-one-out product — finite everywhere,

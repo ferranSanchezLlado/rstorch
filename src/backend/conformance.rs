@@ -472,33 +472,23 @@ pub(crate) fn run(candidate: &dyn BackendOps, device: Device) -> Report {
                 (_, Err(e)) => report
                     .failures
                     .push(format!("{}: {device} backend failed: {e}", case.name)),
-                (Ok(want), Ok(got)) => {
-                    let known = known_divergence(device, &case.name);
-                    match compare_all(&want, &got, case.tol) {
-                        Ok(()) if known => report.failures.push(format!(
-                            "{}: matches now; delete it from `known_divergence`",
-                            case.name
-                        )),
-                        Ok(()) => report.matched.push(case.name),
-                        Err(diff) if known => {
-                            eprintln!("known divergence on {device}: {}: {diff}", case.name);
-                        }
-                        Err(diff) => report.failures.push(format!("{}: {diff}", case.name)),
-                    }
-                }
+                (Ok(want), Ok(got)) => match compare_all(&want, &got, case.tol) {
+                    Ok(()) => report.matched.push(case.name),
+                    Err(diff) => report.failures.push(format!("{}: {diff}", case.name)),
+                },
             },
         }
     }
     report
 }
 
-/// The ops an accelerator may have no kernel for yet.
+/// The ops no CUDA kernel exists for.
 ///
 /// Not a contract and not a capability declaration: a hole, written down.
-/// A backend without them returns [`Error::Unsupported`], so every row naming
-/// one would otherwise land in `Report::skipped` and fail its lane test, which
-/// requires that set to be empty. WGPU is not held to this list: it declares
-/// what it has in `wgpu_supports`.
+/// CUDA implements none of these and returns [`Error::Unsupported`], so every
+/// row naming one would otherwise land in `Report::skipped` and fail its lane
+/// test, which requires that set to be empty. Metal and WGPU have most of them
+/// and state what they lack in their own arms.
 ///
 /// This list *is* the record of that hole — it is the only place the crate
 /// admits it, so it is deliberately one explicit list of named variants rather
@@ -607,18 +597,15 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     if matches!(device, Device::Wgpu(_)) {
         return !wgpu_supports(device, case);
     }
-    // Tier two. Gated on the candidate being an accelerator: the CPU reference
-    // implements every one of these, so the self-check must keep comparing
-    // them for real and would go blind the moment this list covered it too.
-    if !matches!(device, Device::Cpu) && has_no_accelerator_kernel(&case.call) {
-        return true;
-    }
+    // Metal has a kernel for all of tier two but the pair the op layer composes
+    // on accelerators; beyond that only its dtype rule applies.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if matches!(device, Device::Metal(_)) {
-        return case
-            .operands
-            .iter()
-            .any(|operand| matches!(operand.host.dtype(), DType::BF16 | DType::F64))
+        return matches!(case.call, Call::Unary(UnaryOp::Softplus | UnaryOp::Expm1))
+            || case
+                .operands
+                .iter()
+                .any(|operand| matches!(operand.host.dtype(), DType::BF16 | DType::F64))
             || matches!(
                 case.call,
                 Call::Full {
@@ -626,6 +613,12 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
                     ..
                 } | Call::Cast(DType::BF16 | DType::F64)
             );
+    }
+    // Tier two. Gated on the candidate being an accelerator: the CPU reference
+    // implements every one of these, so the self-check must keep comparing
+    // them for real and would go blind the moment this list covered it too.
+    if !matches!(device, Device::Cpu) && has_no_accelerator_kernel(&case.call) {
+        return true;
     }
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     if matches!(device, Device::Cuda(_)) {
@@ -682,23 +675,6 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
         (_, Some(dtype)) => float_supported(dtype),
         (_, None) => false,
     }
-}
-
-/// Rows a backend is known to answer **wrongly**: defects with a test waiting
-/// for the fix. A row that starts matching fails the lane until its entry here
-/// is deleted.
-fn known_divergence(device: Device, name: &str) -> bool {
-    // Metal's contiguous last-axis scatter kernel is chosen without checking
-    // that the index grid has as many rows as the destination, and wraps
-    // around the grid for the rest.
-    device.to_string().starts_with("metal")
-        && matches!(
-            name,
-            "scatter_add.f16.small_grid.axis1"
-                | "scatter_add.f32.small_grid.axis1"
-                | "scatter_add.f16.empty_grid"
-                | "scatter_add.f32.empty_grid"
-        )
 }
 
 /// Run the suite against the backend registered for `device`.
