@@ -27,6 +27,35 @@ HERE = Path(__file__).parent
 CONTEXT = 32
 
 
+# Fields without influence on the logits.
+ACCEPTED = [
+    {"is_decoder": False},
+    {"is_causal": True},
+    {"use_cache": False},
+    {"reorder_and_upcast_attn": True, "attn_implementation": "eager"},
+    {"summary_type": "mean", "summary_use_proj": False, "summary_first_dropout": 0.9},
+    {"n_ctx": 16},
+    {"n_inner": 64},
+    {"per_layer_config": {}, "pruned_heads": {}, "quantization_config": None},
+    {"layer_norm_eps": 0.5, "hidden_act": "relu", "position_embedding_type": "relative_key"},
+    {"activation_function": "gelu_pytorch_tanh"},
+    {
+        "hidden_size": 16,
+        "num_attention_heads": 2,
+        "num_hidden_layers": 2,
+        "max_position_embeddings": 32,
+    },
+]
+# Fields with one that DecoderTransformer cannot represent.
+REFUSED = [
+    {"is_causal": False},
+    {"scale_attn_weights": False},
+    {"scale_attn_by_inverse_layer_idx": True},
+    {"layer_norm_epsilon": 0.5},
+    {"activation_function": "relu"},
+]
+
+
 def save(tensors, path):
     tensors = {name: tensor.detach().contiguous().clone() for name, tensor in tensors.items()}
     save_file(tensors, path, metadata={"format": "pt"})
@@ -62,8 +91,24 @@ def tiny():
         best = last.topk(2).values
         assert (best[:, 0] - best[:, 1]).min() > 1e-3, "a tie that rounding could flip"
         greedy = torch.cat([greedy, last.argmax(-1, keepdim=True)], 1)
+    # What Transformers computes from the same weights if the config says
+    # something else, which `variants` in tests/gpt2.rs repeats.
+    def variant(**fields):
+        changed = GPT2Config(**{**config.to_dict(), **fields})
+        other = GPT2LMHeadModel.from_pretrained(HERE / "lm_head", config=changed).eval()
+        with torch.no_grad():
+            return other(tokens[:1]).logits
+
+    first = logits[:1]
+    for fields in ACCEPTED:
+        assert (variant(**fields) - first).abs().max() < 1e-5, fields
+    for fields in REFUSED:
+        assert (variant(**fields) - first).abs().max() > 1e-2, fields
+
     save(
         {
+            "four_heads": variant(num_attention_heads=4),
+            "exact_gelu": variant(activation_function="gelu"),
             "tokens": tokens,
             "logits": logits,
             "greedy": greedy,

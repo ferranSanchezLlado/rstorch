@@ -322,44 +322,65 @@ impl<'a> WeightImporter<'a> {
         Ok(report)
     }
 
-    /// The shapes of the tensors the rules make, by name, from the headers
-    /// alone. For a caller that has to know them before it builds a model.
-    pub(crate) fn shapes(&self, limits: &Limits) -> Result<BTreeMap<String, Vec<usize>>> {
+    /// The dtype and shape of every tensor the rules make, by name, from the
+    /// headers alone. For a caller without `map` rules that has to know them
+    /// before it builds a model.
+    pub(crate) fn schema(&self, limits: &Limits) -> Result<BTreeMap<String, (DType, Vec<usize>)>> {
         let plan = self.resolve(limits)?;
-        let shape = |(name, &id): (&String, &usize)| {
-            let dims = plan.dims(id)?.ok_or_else(|| {
-                let source = &plan.sources[root(&plan.nodes, id)];
-                let shape = &source.info.shape;
-                source.blame(Error::persistence(format!(
-                    "`{name}` cannot be made from its shape, {shape:?}"
-                )))
-            })?;
-            Ok((name.clone(), dims))
+        let describe = |id: usize| {
+            let dtype = from_st_dtype(plan.sources[root(&plan.nodes, id)].info.dtype)?;
+            let dims = plan.dims(id)?;
+            let dims = dims.ok_or_else(|| Error::persistence("its shape depends on a map"))?;
+            Ok((dtype, dims))
         };
-        plan.names.iter().map(shape).collect()
+        let entry = |(name, &id): (&String, &usize)| match describe(id) {
+            Ok(described) => Ok((name.clone(), described)),
+            Err(e) => Err(plan.sources[root(&plan.nodes, id)].blame(e)),
+        };
+        plan.names.iter().map(entry).collect()
     }
 
-    /// The tensor that ends up as `name`, or `None` if there is none or a rule
-    /// does more to it than rename it.
-    pub(crate) fn read(&self, name: &str, limits: &Limits) -> Result<Option<HostTensor>> {
+    /// Whether the tensors that end up as `a` and `b`, which no rule may do
+    /// more to than rename, load into an `F32` model as equal values. They are
+    /// compared a piece at a time, so their size does not matter.
+    pub(crate) fn same_f32_values(&self, a: &str, b: &str, limits: &Limits) -> Result<bool> {
+        const PIECE: usize = 1 << 16;
         let plan = self.resolve(limits)?;
-        let Some((&id, source)) = plan
-            .names
-            .get(name)
-            .and_then(|id| Some((id, plan.sources.get(*id)?)))
-        else {
-            return Ok(None);
+        let open = |name: &str| {
+            let id = plan.names.get(name).filter(|id| **id < plan.sources.len());
+            let &id = id.ok_or_else(|| {
+                Error::persistence(format!("no tensor in the file is `{name}` as it is"))
+            })?;
+            let mut files = plan.files.iter();
+            let (path, _) = files
+                .find(|(_, ids)| ids.contains(&id))
+                .expect("every source is in a file");
+            let file = TensorFile::open(path, limits).map_err(|e| at_path(path, e))?;
+            Ok::<_, Error>((file, &plan.sources[id]))
         };
-        let holds_it = |(_, ids): &&(PathBuf, Range<usize>)| ids.contains(&id);
-        let (path, _) = plan
-            .files
-            .iter()
-            .find(holds_it)
-            .expect("every source has a file");
-        let host = TensorFile::open(path, limits)
-            .and_then(|mut file| file.read(&source.name))
-            .map_err(|e| source.blame(e))?;
-        Ok(Some(host))
+        let ((mut a_file, a), (mut b_file, b)) = (open(a)?, open(b)?);
+        if a.info.shape != b.info.shape {
+            return Ok(false);
+        }
+        let read = |file: &mut TensorFile, source: &Source, range| {
+            file.read_elements(&source.name, range)
+                .and_then(|host| host.cast_float(DType::F32))
+                .map_err(|e| source.blame(e))
+        };
+        fn values(host: &HostTensor) -> impl Iterator<Item = f32> {
+            let elements = host.bytes().as_chunks::<4>().0;
+            elements.iter().map(|&bytes| f32::from_le_bytes(bytes))
+        }
+        let count: usize = a.info.shape.iter().product();
+        for start in (0..count).step_by(PIECE) {
+            let range = start..count.min(start + PIECE);
+            let a = read(&mut a_file, a, range.clone())?;
+            let b = read(&mut b_file, b, range)?;
+            if !values(&a).eq(values(&b)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Run the rules over the names in the headers.

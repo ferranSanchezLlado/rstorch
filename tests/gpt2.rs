@@ -174,6 +174,14 @@ fn every_tensor_must_be_accounted_for() {
         error()
     );
 
+    // Only the mask of a layer the model has may be left over.
+    for name in ["unexpected.attn.bias", "h.2.attn.bias"] {
+        tensors = complete.clone();
+        let mask = HostTensor::from_bytes(DType::I64, vec![5], vec![0; 40]).unwrap();
+        tensors.insert(name.to_string(), mask);
+        scratch.write("model.safetensors", &tensors);
+        assert!(error().contains("unexpected tensor"), "{}", error());
+    }
     scratch.write("model.safetensors", &complete);
     load().unwrap();
 
@@ -207,6 +215,130 @@ fn every_tensor_must_be_accounted_for() {
         assert_ne!(changed, config);
         std::fs::write(scratch.0.join("config.json"), changed).unwrap();
         assert!(error().contains(mention), "{other}: {}", error());
+    }
+}
+
+/// Other configs for the same weights, with what Transformers computes then. The
+/// lists are those of `generate.py`, which checks that the fields taken for
+/// irrelevant are, and that the refused ones are not.
+#[test]
+fn config_variants_match_transformers_or_are_refused() {
+    let scratch = Scratch::new("variants");
+    let weights = read(format!("{FIXTURES}/lm_head/model.safetensors"));
+    scratch.write("model.safetensors", &weights);
+    let honest = std::fs::read_to_string(scratch.0.join("config.json")).unwrap();
+    // The last field with a name counts, here as in Python.
+    let load_with = |fields: &str| {
+        let end = honest.rfind('}').unwrap();
+        let config = format!("{},{fields}}}", honest[..end].trim_end());
+        std::fs::write(scratch.0.join("config.json"), config).unwrap();
+        load(&scratch.0, &CPU)
+    };
+    let expected = read(format!("{FIXTURES}/expected.safetensors"));
+    let expected = |name: &str| expected[name].to_tensor(&CPU).unwrap();
+    let tokens = expected("tokens").narrow(0, 0, 1).unwrap();
+    let first = expected("logits").narrow(0, 0, 1).unwrap();
+    let (four_heads, exact_gelu) = (expected("four_heads"), expected("exact_gelu"));
+
+    for (fields, want) in [
+        (r#""num_attention_heads": 4"#, &four_heads),
+        (r#""num_attention_heads": 4, "n_head": 2"#, &four_heads),
+        (r#""activation_function": "gelu""#, &exact_gelu),
+        (r#""is_decoder": false"#, &first),
+        (r#""is_causal": true"#, &first),
+        (r#""use_cache": false"#, &first),
+        (r#""reorder_and_upcast_attn": true"#, &first),
+        (
+            r#""summary_type": "mean", "summary_use_proj": false, "summary_first_dropout": 0.9"#,
+            &first,
+        ),
+        (r#""n_ctx": 16"#, &first),
+        (r#""n_inner": 64"#, &first),
+        (
+            r#""per_layer_config": {}, "pruned_heads": {}, "quantization_config": null"#,
+            &first,
+        ),
+        (
+            r#""layer_norm_eps": 0.5, "hidden_act": "relu",
+               "position_embedding_type": "relative_key""#,
+            &first,
+        ),
+        (r#""activation_function": "gelu_pytorch_tanh""#, &first),
+        (
+            r#""hidden_size": 16, "num_attention_heads": 2, "num_hidden_layers": 2,
+               "max_position_embeddings": 32"#,
+            &first,
+        ),
+    ] {
+        let logits = load_with(fields)
+            .and_then(|mut model| model.logits(&tokens, Mode::EVAL))
+            .unwrap();
+        assert_close(&logits, want, 1e-5, fields);
+    }
+    for (fields, mention) in [
+        (r#""is_causal": false"#, "`is_causal` is false"),
+        (r#""scale_attn_weights": false"#, "`scale_attn_weights`"),
+        (
+            r#""scale_attn_by_inverse_layer_idx": true"#,
+            "`scale_attn_by_inverse_layer_idx`",
+        ),
+        (r#""layer_norm_epsilon": 0.5"#, "`layer_norm_epsilon`"),
+        (r#""activation_function": "relu""#, "`activation_function`"),
+        (r#""add_cross_attention": true"#, "`add_cross_attention`"),
+        (r#""num_hidden_layers": 1"#, "unexpected tensor `blocks.1."),
+        (r#""hidden_size": 8"#, "cannot import tensor"),
+    ] {
+        let error = load_with(fields).err().expect(fields).to_string();
+        assert!(error.contains(mention), "{fields}: {error}");
+    }
+}
+
+/// Transformers compares values after it has loaded them into the model's
+/// dtype, so neither another dtype nor the sign of a zero unties a copy.
+#[test]
+fn a_copy_of_the_table_in_another_dtype_is_tied() {
+    let scratch = Scratch::new("copies");
+    let mut tensors = read(format!("{FIXTURES}/lm_head/model.safetensors"));
+    let table = "transformer.wte.weight";
+    // Values that F16 represents, with a zero among them.
+    let half = tensors[table].to_tensor(&CPU).unwrap();
+    let half = half.to_dtype(DType::F16).unwrap().to_dtype(DType::F32);
+    let mut values = half.unwrap().to_vec::<f32>().unwrap();
+    values[5] = 0.0;
+    let host = |values: &[f32], dtype| {
+        let tensor = Tensor::from_vec(values.to_vec(), [64, 16], &CPU).unwrap();
+        HostTensor::from_tensor(&tensor.to_dtype(dtype).unwrap()).unwrap()
+    };
+    tensors.insert(table.to_string(), host(&values, DType::F32));
+    let mut load_with = |output| {
+        tensors.insert("lm_head.weight".to_string(), output);
+        scratch.write("model.safetensors", &tensors);
+        load(&scratch.0, &CPU).unwrap()
+    };
+
+    let mut signed = values.clone();
+    signed[5] = -0.0;
+    for output in [
+        host(&values, DType::F32),
+        host(&values, DType::F64),
+        host(&values, DType::F16),
+        host(&signed, DType::F32),
+        host(&signed, DType::F64),
+    ] {
+        let context = format!("{}", output.dtype());
+        let model = load_with(output);
+        assert!(model.config().tied_output(), "{context}");
+        assert_eq!(model.num_params(), 8128, "{context}");
+    }
+    // One value apart is not a copy, wherever it is.
+    for index in [0, values.len() - 1] {
+        let mut other = values.clone();
+        other[index] += 0.25;
+        for dtype in [DType::F32, DType::F64] {
+            let model = load_with(host(&other, dtype));
+            assert!(!model.config().tied_output(), "{index} {dtype}");
+            assert_eq!(model.num_params(), 9152);
+        }
     }
 }
 

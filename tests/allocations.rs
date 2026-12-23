@@ -306,6 +306,108 @@ fn an_impossible_import_step_is_refused_from_the_header() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// The tensors of a GPT-2 file, all zeros.
+fn gpt2_tensors(
+    [vocab, positions, width, hidden]: [usize; 4],
+    dtype: DType,
+) -> std::collections::BTreeMap<String, HostTensor> {
+    [
+        ("wte.weight", vec![vocab, width]),
+        ("wpe.weight", vec![positions, width]),
+        ("h.0.ln_1.weight", vec![width]),
+        ("h.0.ln_1.bias", vec![width]),
+        ("h.0.attn.c_attn.weight", vec![width, 3 * width]),
+        ("h.0.attn.c_attn.bias", vec![3 * width]),
+        ("h.0.attn.c_proj.weight", vec![width, width]),
+        ("h.0.attn.c_proj.bias", vec![width]),
+        ("h.0.ln_2.weight", vec![width]),
+        ("h.0.ln_2.bias", vec![width]),
+        ("h.0.mlp.c_fc.weight", vec![width, hidden]),
+        ("h.0.mlp.c_fc.bias", vec![hidden]),
+        ("h.0.mlp.c_proj.weight", vec![hidden, width]),
+        ("h.0.mlp.c_proj.bias", vec![width]),
+        ("ln_f.weight", vec![width]),
+        ("ln_f.bias", vec![width]),
+    ]
+    .into_iter()
+    .map(|(name, dims)| {
+        let bytes = vec![0; dims.iter().product::<usize>() * dtype.size_in_bytes()];
+        let tensor = HostTensor::from_bytes(dtype, dims, bytes).unwrap();
+        (name.to_string(), tensor)
+    })
+    .collect()
+}
+
+/// A GPT-2 file that cannot be loaded is refused by its header, before its
+/// tables are compared or a model is built for it.
+#[test]
+fn a_gpt2_file_is_refused_before_its_tensors_are_read() {
+    let _serial = serial();
+    let name = format!("rstorch-gpt2-refused-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    const LARGE: usize = 1 << 20; // 4 MiB of F32
+
+    let small = [16, 4, 4, 8];
+    let mut wrong_output = gpt2_tensors(small, DType::F32);
+    let output = HostTensor::from_bytes(DType::F32, vec![LARGE], vec![0; 4 * LARGE]).unwrap();
+    wrong_output.insert("lm_head.weight".to_string(), output);
+    let wide = [LARGE / 4, 4, 4, 8];
+    let mut incomplete = gpt2_tensors(wide, DType::F32);
+    let table = incomplete["wte.weight"].clone();
+    incomplete.insert("lm_head.weight".to_string(), table);
+    let mut complete = incomplete.clone();
+    incomplete.remove("ln_f.bias").unwrap();
+    let boolean = [16, 4, 1, LARGE];
+
+    for (shape, tensors, mention) in [
+        (small, wrong_output, "`output.weight` shape mismatch"),
+        (wide, incomplete, "missing tensor `final_norm.bias`"),
+        (boolean, gpt2_tensors(boolean, DType::Bool), "dtype bool"),
+    ] {
+        let peak = gpt2_load_peak(&dir, shape, &tensors, Some(mention));
+        assert!(peak < 1 << 20, "{mention}: {peak} bytes");
+    }
+
+    // Comparing two large tables does not take a copy of either: a file with
+    // one needs no more memory than a file without.
+    let with_copy = gpt2_load_peak(&dir, wide, &complete, None);
+    complete.remove("lm_head.weight");
+    let without = gpt2_load_peak(&dir, wide, &complete, None);
+    assert!(
+        with_copy < without + HARNESS_NOISE,
+        "{with_copy} bytes with a copy of the table, {without} without"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The peak of loading `tensors` as a one-layer GPT-2, which has to fail with
+/// an error that mentions `refused`, if given.
+fn gpt2_load_peak(
+    dir: &std::path::Path,
+    [vocab, positions, width, hidden]: [usize; 4],
+    tensors: &std::collections::BTreeMap<String, HostTensor>,
+    refused: Option<&str>,
+) -> usize {
+    let config = format!(
+        r#"{{"vocab_size": {vocab}, "n_positions": {positions}, "n_embd": {width},
+            "n_inner": {hidden}, "n_head": 1, "n_layer": 1}}"#
+    );
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    save_safetensors(dir.join("model.safetensors"), tensors, &Limits::default()).unwrap();
+    let mut error = None;
+    let peak = peak_of(|| {
+        let loaded = DecoderTransformer::load_gpt2(dir, &Device::Cpu, &Limits::default());
+        loaded.map_err(|e| error = Some(e.to_string())).ok()
+    });
+    match (refused, error) {
+        (Some(mention), Some(error)) => assert!(error.contains(mention), "{mention}: {error}"),
+        (None, None) => {}
+        (refused, error) => panic!("expected {refused:?}, got {error:?}"),
+    }
+    peak
+}
+
 /// The sizes in a GPT-2 config are only believed once the file backs them, so
 /// a small file cannot make the loader allocate for a large model.
 #[test]

@@ -1,5 +1,6 @@
 //! Loading GPT-2 as Hugging Face Transformers publishes it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -8,6 +9,7 @@ use serde_json::Value;
 #[cfg(feature = "hub")]
 use crate::data::hub::HfRepo;
 use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::models::transformer::{Activation, DecoderTransformer, TransformerConfig};
 use crate::nn::LayerNorm;
@@ -26,7 +28,7 @@ impl DecoderTransformer {
     ///
     /// The model computes in `F32`, whatever float dtype the file has. Its
     /// output layer is tied to the token embedding, unless the config says
-    /// otherwise or the file has an `lm_head.weight` that differs from the
+    /// otherwise or the file has an `lm_head.weight` with other values than the
     /// embedding, which is what Transformers does too.
     ///
     /// The dropout probabilities are those of the config, 0.1 in the original
@@ -43,12 +45,12 @@ impl DecoderTransformer {
     ///
     /// [`Error::Persistence`] if a file is missing or malformed, exceeds
     /// `limits`, or the config describes a model this type cannot represent
-    /// exactly, such as another `model_type`. Every tensor must be accounted
-    /// for: one that is missing, has another shape than the config implies, or
-    /// has no place in the model is an error too, except for the attention mask
-    /// some files include. All of that is checked before the model is built, so
-    /// a config cannot ask for more memory than the file backs. Allocation
-    /// errors on `device` propagate.
+    /// exactly, such as another `model_type` or attention that is not causal.
+    /// Every tensor must be accounted for: one that is missing, has another
+    /// shape than the config implies, is not a float, or has no place in the
+    /// model is an error too, except for the causal masks some files include.
+    /// All of that is checked before any tensor is read or the model is built.
+    /// Allocation errors on `device` propagate.
     ///
     /// # Examples
     ///
@@ -89,23 +91,28 @@ impl DecoderTransformer {
             .and_then(|json| parse_config(&json))
             .map_err(|error| in_file(&config, error))?;
         let importer = importer(&weights, &config);
+
+        // The header has to account for the whole model before any tensor is
+        // read or allocated: until then, neither the sizes in the config nor
+        // the tensors in the file mean anything.
+        let schema = importer.schema(limits)?;
+        // The file of a tied model may have the output weight all the same.
+        let has_output = schema.contains_key("output.weight");
+        let stored = config
+            .clone()
+            .with_tied_output(config.tied_output() && !has_output);
+        check_schema(&stored, &schema).map_err(|error| in_file(&weights, error))?;
+
         // Transformers ties only what is equal: a model may have been given
         // another output layer without its config saying so.
         if config.tied_output()
-            && let Some(output) = importer.read("output.weight", limits)?
-            && importer.read("token_embedding.weight", limits)? != Some(output)
+            && has_output
+            && !importer.same_f32_values("output.weight", "token_embedding.weight", limits)?
         {
-            config = config.with_tied_output(false);
+            config = stored;
         }
         let tied = config.tied_output();
         let importer = importer.ignore(move |path| tied && path == "output.weight");
-
-        // Only now is it known that the file backs the sizes in the config.
-        let shapes = importer.shapes(limits)?;
-        let shapes = shapes.iter().map(|(path, dims)| (path.as_str(), &dims[..]));
-        config
-            .check_shapes(&shapes.collect())
-            .map_err(|error| in_file(&weights, error))?;
         let mut model = Self::placeholder(config, device)?;
         importer.load_into(&mut model, &LoadOptions::strict().with_limits(*limits))?;
         Ok(model)
@@ -157,15 +164,32 @@ fn in_file(path: &Path, error: Error) -> Error {
     }
 }
 
+/// Check that a file with these tensors holds exactly the model of `config`, in
+/// any float dtypes.
+fn check_schema(
+    config: &TransformerConfig,
+    schema: &BTreeMap<String, (DType, Vec<usize>)>,
+) -> Result<()> {
+    let shapes = schema
+        .iter()
+        .map(|(path, (_, dims))| (path.as_str(), &dims[..]));
+    config.check_shapes(&shapes.collect())?;
+    match schema.iter().find(|(_, (dtype, _))| !dtype.is_float()) {
+        Some((path, (dtype, _))) => Err(Error::persistence(format!(
+            "tensor `{path}` has dtype {dtype}, which is not a float"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The rules that turn the tensors of a GPT-2 file into this crate's.
 fn importer(weights: &Path, config: &TransformerConfig) -> WeightImporter<'static> {
-    let width = config.embed_dim();
+    let (width, layers) = (config.embed_dim(), config.num_layers());
     WeightImporter::new(weights)
         // `GPT2LMHeadModel` saves its tensors under this prefix; the original
         // files are of the `GPT2Model` inside it.
         .strip_prefix("transformer.")
-        // The causal mask.
-        .ignore(|name| name.ends_with(".attn.bias") || name.ends_with(".attn.masked_bias"))
+        .ignore(move |name| is_mask(name, layers))
         .transpose(|name| name.contains(".c_") && name.ends_with(".weight"))
         .split(0, move |name| {
             let (block, leaf) = name.split_once("c_attn.")?;
@@ -174,6 +198,16 @@ fn importer(weights: &Path, config: &TransformerConfig) -> WeightImporter<'stati
         })
         .rename(parameter_path)
         .cast_floats()
+}
+
+/// Whether `name` is the causal mask of one of the `layers` layers, or the value
+/// it fills with. Old versions of Transformers saved these constants.
+fn is_mask(name: &str, layers: usize) -> bool {
+    name.strip_prefix("h.")
+        .and_then(|name| name.split_once('.'))
+        .filter(|(_, leaf)| ["attn.bias", "attn.masked_bias"].contains(leaf))
+        .and_then(|(layer, _)| Some((layer, layer.parse::<usize>().ok()?)))
+        .is_some_and(|(text, layer)| layer < layers && text == layer.to_string())
 }
 
 /// This crate's path for the GPT-2 parameter `name`, whose `c_attn` is already
@@ -201,6 +235,11 @@ fn parameter_path(name: &str) -> String {
 ///
 /// Absent options have the defaults of `GPT2Config`. The dimensions have
 /// defaults there as well, but a file without them is not a GPT-2 config.
+///
+/// Every field that changes what `GPT2LMHeadModel` computes is either
+/// represented or refused here. The others are not looked at: most describe the
+/// tokenizer, generation or other heads (`summary_*`), and
+/// `reorder_and_upcast_attn` only changes the rounding of low precisions.
 fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
     let json: Value =
         serde_json::from_slice(json).map_err(|e| Error::persistence_with("not JSON", e))?;
@@ -210,12 +249,11 @@ fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
             "`{name}` is {value}, which DecoderTransformer cannot represent"
         ))
     };
-    let size = |name: &str| match field::<usize>(&json, name)? {
+    let required = |name: &str| match field::<usize>(&json, name)? {
         Some(0) => Err(unsupported(name)),
-        size => Ok(size),
+        Some(size) => Ok(size),
+        None => Err(Error::persistence(format!("no `{name}`"))),
     };
-    let required =
-        |name: &str| size(name)?.ok_or_else(|| Error::persistence(format!("no `{name}`")));
     let dropout = |name: &str| {
         let p = field(&json, name)?.unwrap_or(0.1);
         if (0.0..1.0).contains(&p) {
@@ -229,11 +267,24 @@ fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
         return Err(unsupported("model_type"));
     }
     for (name, supported) in [
+        ("is_causal", true),
         ("scale_attn_weights", true),
         ("scale_attn_by_inverse_layer_idx", false),
         ("add_cross_attention", false),
     ] {
         if field(&json, name)?.is_some_and(|value: bool| value != supported) {
+            return Err(unsupported(name));
+        }
+    }
+    // Each of these changes some layers or how the weights are stored. Some
+    // versions of Transformers write them empty.
+    for name in ["per_layer_config", "pruned_heads", "quantization_config"] {
+        let empty = match &json[name] {
+            Value::Null => true,
+            Value::Object(entries) => entries.is_empty(),
+            _ => false,
+        };
+        if !empty {
             return Err(unsupported(name));
         }
     }
@@ -248,22 +299,30 @@ fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
         Some(_) => return Err(unsupported(ACTIVATION)),
     };
 
-    let (width, heads) = (required("n_embd")?, required("n_head")?);
+    // `GPT2Config` has a second name for four dimensions. It assigns them after
+    // the first ones, so where a file has both, the second wins.
+    let present =
+        |names: [&'static str; 2]| names.into_iter().find(|name| json.get(name).is_some());
+    let [width_name, heads_name, layers_name] = [
+        ["hidden_size", "n_embd"],
+        ["num_attention_heads", "n_head"],
+        ["num_hidden_layers", "n_layer"],
+    ]
+    .map(|names| present(names).unwrap_or(names[1]));
+    // `n_ctx` was once the length of the causal mask, always the same number.
+    let positions = present(["max_position_embeddings", "n_positions"]).unwrap_or("n_ctx");
+    let (width, heads) = (required(width_name)?, required(heads_name)?);
     if !width.is_multiple_of(heads) {
         return Err(Error::persistence(format!(
-            "`n_head` is {heads}, which does not divide `n_embd`, {width}"
+            "`{heads_name}` is {heads}, which does not divide `{width_name}`, {width}"
         )));
     }
-    let positions = match size("n_ctx")? {
-        Some(positions) if json["n_positions"].is_null() => positions,
-        _ => required("n_positions")?,
-    };
     let config = TransformerConfig::new(
         required("vocab_size")?,
-        positions,
+        required(positions)?,
         width,
         heads,
-        required("n_layer")?,
+        required(layers_name)?,
     )
     .with_attention_bias(true)
     .with_tied_output(field(&json, "tie_word_embeddings")?.unwrap_or(true))
@@ -272,16 +331,22 @@ fn parse_config(json: &[u8]) -> Result<TransformerConfig> {
     .with_embedding_dropout(dropout("embd_pdrop")?)
     .with_attention_dropout(dropout("attn_pdrop")?)
     .with_residual_dropout(dropout("resid_pdrop")?);
-    Ok(match size("n_inner")? {
-        Some(hidden) => config.with_feed_forward_dim(hidden),
-        None => config,
-    })
+    // The one field for which `GPT2Config` has `null` as a value.
+    if json["n_inner"].is_null() {
+        return Ok(config);
+    }
+    Ok(config.with_feed_forward_dim(required("n_inner")?))
 }
 
-/// The value of `name`, or `None` if it is absent or `null`.
+/// The value of `name`, or `None` if it is absent. A `null` is a value: what
+/// Transformers makes of one depends on the field and the version.
 fn field<T: DeserializeOwned>(json: &Value, name: &str) -> Result<Option<T>> {
-    serde_json::from_value(json[name].clone())
-        .map_err(|e| Error::persistence_with(format!("`{name}` is {}", json[name]), e))
+    let Some(value) = json.get(name) else {
+        return Ok(None);
+    };
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|e| Error::persistence_with(format!("`{name}` is {value}"), e))
 }
 
 #[cfg(test)]
@@ -331,6 +396,48 @@ mod tests {
         assert_eq!(parse(&null).unwrap().feed_forward_dim(), 4 * 768);
     }
 
+    /// `GPT2Config` reads these after the names they stand for.
+    #[test]
+    fn the_second_name_of_a_dimension_wins() {
+        let both = GPT2.replace(
+            r#""n_ctx": 1024"#,
+            r#""hidden_size": 64, "num_attention_heads": 8, "num_hidden_layers": 3,
+               "max_position_embeddings": 100"#,
+        );
+        let only = ["n_embd", "n_head", "n_layer", "n_positions"]
+            .iter()
+            .fold(both.clone(), |json, name| {
+                json.replace(&format!("\"{name}\""), "\"unrelated\"")
+            });
+        for json in [both, only] {
+            let config = parse(&json).unwrap();
+            let expected = TransformerConfig::new(50257, 100, 64, 8, 3);
+            assert_eq!(config.max_seq_len(), expected.max_seq_len());
+            assert_eq!(config.embed_dim(), expected.embed_dim());
+            assert_eq!(config.num_heads(), expected.num_heads());
+            assert_eq!(config.num_layers(), expected.num_layers());
+            assert_eq!(config.feed_forward_dim(), 4 * 64);
+        }
+    }
+
+    #[test]
+    fn only_the_masks_of_real_layers_are_ignored() {
+        for (name, expected) in [
+            ("h.0.attn.bias", true),
+            ("h.11.attn.masked_bias", true),
+            ("h.12.attn.bias", false),
+            ("h.01.attn.bias", false),
+            ("h.+1.attn.bias", false),
+            ("h.x.attn.bias", false),
+            ("h.0.attn.c_attn.bias", false),
+            ("h.0.other.attn.bias", false),
+            ("unexpected.attn.bias", false),
+            ("attn.bias", false),
+        ] {
+            assert_eq!(is_mask(name, 12), expected, "{name}");
+        }
+    }
+
     #[test]
     fn a_config_that_cannot_be_represented_is_refused() {
         for (from, to, mention) in [
@@ -366,6 +473,38 @@ mod tests {
                 r#""n_ctx""#,
                 r#""add_cross_attention": true, "n_ctx""#,
                 "cross_attention",
+            ),
+            (r#""n_ctx""#, r#""is_causal": false, "n_ctx""#, "is_causal"),
+            (r#""n_ctx""#, r#""is_causal": null, "n_ctx""#, "is_causal"),
+            (
+                r#""n_ctx""#,
+                r#""scale_attn_weights": null, "n_ctx""#,
+                "scale_attn_weights",
+            ),
+            (
+                r#""n_ctx""#,
+                r#""hidden_size": null, "n_ctx""#,
+                "hidden_size",
+            ),
+            (
+                r#""n_ctx""#,
+                r#""num_attention_heads": 5, "n_ctx""#,
+                "`num_attention_heads` is 5",
+            ),
+            (
+                r#""n_ctx""#,
+                r#""per_layer_config": {"0": {"n_head": 4}}, "n_ctx""#,
+                "per_layer_config",
+            ),
+            (
+                r#""n_ctx""#,
+                r#""pruned_heads": {"0": [1]}, "n_ctx""#,
+                "pruned_heads",
+            ),
+            (
+                r#""n_ctx""#,
+                r#""quantization_config": {"load_in_8bit": true}, "n_ctx""#,
+                "quantization_config",
             ),
             ("{", "", "JSON"),
         ] {
