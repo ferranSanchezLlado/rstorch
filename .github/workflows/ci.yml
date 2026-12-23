@@ -342,6 +342,9 @@ jobs:
           cargo +stable test --features metal --lib backend::metal:: -- --nocapture \
             | tee "$RUNNER_TEMP/metal-lib.log"
           grep -qE 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/metal-lib.log"
+      # The only lane that links Accelerate: elsewhere the feature is a no-op.
+      - name: Test the CPU backend on Accelerate
+        run: cargo +stable test --features accelerate --lib backend::cpu
 
   ct20-macos-boundary:
     name: CT20 wrong-device boundary (macOS)
