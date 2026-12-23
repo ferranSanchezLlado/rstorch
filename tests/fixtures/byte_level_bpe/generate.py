@@ -100,9 +100,12 @@ def main():
         show_progress=False,
     )
     tokenizer.train_from_iterator(CORPUS.splitlines(keepends=True), trainer)
-    # Overlapping tokens, and one matched in an earlier pass than the others.
-    tokenizer.add_special_tokens(["<|a|>", "<|a|>>", "<é|世>"])
+    # Overlapping tokens, the longer one first; then ordinary ones: one matched
+    # in the same pass, one in a later pass, and one the vocabulary already has.
+    tokenizer.add_special_tokens(["<|a|>>", "<|a|>", "<é|世>"])
     tokenizer.add_tokens([AddedToken("|>b", normalized=False), AddedToken("<|a|b|>", normalized=True)])
+    assert tokenizer.token_to_id("he") is not None
+    tokenizer.add_tokens([AddedToken("he", normalized=True)])
     tokenizer.save(str(folder / "tokenizer.json"))
     write_golden(tokenizer, CASES + [random_text(rng) for _ in range(150)], folder / "golden.json")
 

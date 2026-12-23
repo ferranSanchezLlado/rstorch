@@ -13,8 +13,17 @@
       "special": true
     },
     {
+      "id": 257,
+      "content": "he",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": true,
+      "special": false
+    },
+    {
       "id": 580,
-      "content": "<|a|>",
+      "content": "<|a|>>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,
@@ -23,7 +32,7 @@
     },
     {
       "id": 581,
-      "content": "<|a|>>",
+      "content": "<|a|>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,

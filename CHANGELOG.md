@@ -11,10 +11,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   JSON file, or rebuilt with `CharTokenizer::from_chars` and
   `BpeTokenizer::from_merges`, so a trained text model can be restored without
   its corpus.
-- `text::ByteLevelBpe` loads GPT-2's `vocab.json` and `merges.txt`, or a
-  byte-level BPE `tokenizer.json`, and produces the same ids as Hugging Face
-  `tokenizers`. Files using an unsupported component are rejected by name. This
-  adds one dependency-free crate, `unicode-general-category`.
+- `ByteLevelBpe` (in `text` and the prelude) loads GPT-2's `vocab.json` and
+  `merges.txt`, or a byte-level BPE `tokenizer.json`, and produces the same ids
+  as Hugging Face `tokenizers`. Files that would be numbered differently, or use
+  an unsupported component, are rejected with the reason. This adds one crate
+  without dependencies, `unicode-general-category`.
 
 ### Changed
 
@@ -23,6 +24,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   several seconds. `encode` no longer scans the text once per merge when the
   vocabulary has more than 64 of them: on English text it is about 2x faster
   with 65 merges and 5x with 256. Merges and ids are unchanged.
+- The minimum `serde_json` is 1.0.157. Tokenizer files are parsed into
+  `serde_json::Value`, which a crafted file could use to overflow the stack in
+  earlier releases (RUSTSEC-2026-0650).
 
 ## [1.0.0] - 2026-09-07
 

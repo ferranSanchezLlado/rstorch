@@ -1,7 +1,7 @@
 //! Byte-level BPE as used by GPT-2, read from its published files.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -9,8 +9,9 @@ use serde_json::{Map, Value};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use super::Tokenizer;
+use super::matcher::Matcher;
 use super::merge::{self, Merges};
-use super::tokenizer::{read_json, unknown_id, utf8};
+use super::tokenizer::{read_file, read_json, unknown_id, utf8};
 use crate::{Error, Result};
 
 /// The token GPT-2 separates documents with: its only special token, and both
@@ -21,17 +22,21 @@ const END_OF_TEXT: &str = "<|endoftext|>";
 ///
 /// Text is split into words with GPT-2's pattern, and each word's UTF-8 bytes
 /// are merged by rank. Ids come from the vocabulary file and match Hugging Face
-/// `tokenizers` exactly. Every string is representable, so there is no `unk`
-/// token.
+/// `tokenizers` exactly. The vocabulary must have a token for each of the 256
+/// bytes, so every string is representable and there is no `unk` token.
 ///
-/// Special tokens such as `<|endoftext|>` are matched whole wherever they occur
+/// The pattern distinguishes letters from numbers by Unicode general category.
+/// As in current `tokenizers` releases those are the categories of Unicode 16;
+/// characters assigned later count as neither.
+///
+/// Added tokens such as `<|endoftext|>` are matched whole wherever they occur
 /// in the text. Strip them from untrusted input if it must not be able to end a
 /// document.
 ///
 /// Like GPT-2 itself, this tokenizer has no boundary tokens to add: `encode`
 /// ignores `add_special_tokens`. [`bos_id`](Tokenizer::bos_id) and
-/// [`eos_id`](Tokenizer::eos_id) both report `<|endoftext|>` when the
-/// vocabulary has it as a special token.
+/// [`eos_id`](Tokenizer::eos_id) both report `<|endoftext|>` when it is a
+/// special token of the vocabulary.
 ///
 /// Since `encode` never adds tokens, `decode` never drops any: special tokens
 /// decode to their own text.
@@ -50,21 +55,26 @@ const END_OF_TEXT: &str = "<|endoftext|>";
 /// ```
 #[derive(Debug, Clone)]
 pub struct ByteLevelBpe {
+    /// Id of every token, as the vocabulary spells it.
+    ids: HashMap<String, usize>,
     /// Byte content of every token, indexed by id.
     token_bytes: Vec<Vec<u8>>,
-    /// The token of each single byte, where the vocabulary has one.
-    byte_ids: Vec<Option<usize>>,
+    /// The token of each single byte.
+    byte_ids: Vec<usize>,
     merges: Merges,
-    /// Tokens matched whole in the text. Those of the first group are matched
-    /// before those of the second.
-    added: [Vec<(String, usize)>; 2],
+    /// Finds added tokens in the text: first those that Hugging Face matches
+    /// before normalizing it, then the others in what remains.
+    added: [Matcher; 2],
+    /// Ids of the added tokens declared special.
+    special: HashSet<usize>,
     add_prefix_space: bool,
 }
 
-/// A token outside the merge vocabulary, as `tokenizer.json` declares it.
+/// A token matched whole in the text, as `tokenizer.json` declares it.
 struct AddedToken {
     content: String,
     id: usize,
+    special: bool,
     /// Matched in the normalized text, after all tokens that are not.
     normalized: bool,
 }
@@ -83,23 +93,28 @@ impl ByteLevelBpe {
     /// # Errors
     ///
     /// Returns [`Error::Io`] if a file cannot be read, and
-    /// [`Error::Tokenizer`] if the vocabulary is not a dense `token -> id` map
-    /// or a merge is malformed or produces a token outside the vocabulary.
+    /// [`Error::Tokenizer`] if one is larger than any real tokenizer (128 MiB,
+    /// or 8 million entries), if the vocabulary is not a dense `token -> id` map
+    /// covering all 256 bytes, or if a merge is malformed or produces a token
+    /// outside the vocabulary.
     pub fn load_gpt2(vocab: impl AsRef<Path>, merges: impl AsRef<Path>) -> Result<Self> {
-        let vocab = read_json(vocab.as_ref())?;
-        let vocab = parse_vocab(&vocab)?;
-        let merges = std::fs::read_to_string(merges)?;
+        let vocab = parse_vocab(read_json(vocab.as_ref())?)?;
+        let path = merges.as_ref();
+        let merges = String::from_utf8(read_file(path, b'\n')?).map_err(|err| {
+            Error::tokenizer_with(format!("{}: not valid UTF-8", path.display()), err)
+        })?;
         let merges = merges
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with("#version"))
             .map(parse_merge_line)
             .collect::<Result<Vec<_>>>()?;
-        let special = vocab.get(END_OF_TEXT).map(|&id| AddedToken {
+        let end_of_text = vocab.get(END_OF_TEXT).map(|&id| AddedToken {
             content: END_OF_TEXT.to_owned(),
             id,
+            special: true,
             normalized: true,
         });
-        Self::from_parts(&vocab, &merges, special.into_iter().collect(), false)
+        Self::from_parts(vocab, &merges, end_of_text.into_iter().collect(), false)
     }
 
     /// Loads a Hugging Face `tokenizer.json` that describes a byte-level BPE.
@@ -110,11 +125,13 @@ impl ByteLevelBpe {
     /// # Errors
     ///
     /// Returns [`Error::Io`] if the file cannot be read, and
-    /// [`Error::Tokenizer`] if its vocabulary or merges are malformed, or if it
-    /// uses a component outside that subset. Such a component would change the
-    /// ids, so the error names it instead of ignoring it.
+    /// [`Error::Tokenizer`] for the reasons listed at
+    /// [`load_gpt2`](Self::load_gpt2), if an added token's declared id is not
+    /// the one Hugging Face gives it, or if the file uses a component outside
+    /// that subset. Such a component would change the ids, so the error names it
+    /// instead of ignoring it.
     pub fn load_tokenizer_json(path: impl AsRef<Path>) -> Result<Self> {
-        let file = read_json(path.as_ref())?;
+        let mut file = read_json(path.as_ref())?;
         check_keys(
             &file,
             "tokenizer.json",
@@ -130,134 +147,105 @@ impl ByteLevelBpe {
                 "model",
             ],
         )?;
+        if !file["version"].is_null() && file["version"] != "1.0" {
+            return Err(Error::tokenizer(format!(
+                "unsupported tokenizer.json version {} (expected \"1.0\")",
+                file["version"]
+            )));
+        }
         for absent in ["truncation", "padding", "normalizer"] {
             if !file[absent].is_null() {
                 return Err(unsupported(absent, &file[absent]));
             }
         }
-
-        let pre_tokenizer = &file["pre_tokenizer"];
-        if pre_tokenizer["type"] != "ByteLevel" {
-            return Err(unsupported("pre_tokenizer", pre_tokenizer));
+        check_byte_level(&file, "pre_tokenizer")?;
+        check_byte_level(&file, "decoder")?;
+        // This post-processor adjusts offsets, never ids.
+        if !file["post_processor"].is_null() {
+            check_byte_level(&file, "post_processor")?;
         }
-        check_keys(
-            pre_tokenizer,
-            "pre_tokenizer",
-            &["type", "add_prefix_space", "trim_offsets", "use_regex"],
-        )?;
-        if !flag(pre_tokenizer, "use_regex", true)? {
+        let pre_tokenizer = &file["pre_tokenizer"];
+        if !flag(pre_tokenizer, "use_regex", Some(true))? {
             return Err(Error::tokenizer(
                 "unsupported pre_tokenizer: ByteLevel with use_regex = false",
             ));
         }
-        // A `ByteLevel` post-processor adjusts offsets, never ids.
-        let post_processor = &file["post_processor"];
-        if !post_processor.is_null() && post_processor["type"] != "ByteLevel" {
-            return Err(unsupported("post_processor", post_processor));
-        }
-        if file["decoder"]["type"] != "ByteLevel" {
-            return Err(unsupported("decoder", &file["decoder"]));
-        }
-
-        let model = &file["model"];
-        // Files older than the `type` tag are recognized by their merges.
-        if model["type"] != "BPE" && !(model["type"].is_null() && model["merges"].is_array()) {
-            return Err(unsupported("model", model));
-        }
-        check_bpe_options(model)?;
-        let vocab = parse_vocab(&model["vocab"])?;
-        let merges = array(model, "merges")?
-            .iter()
-            .map(parse_merge)
-            .collect::<Result<Vec<_>>>()?;
-        let added = match &file["added_tokens"] {
-            Value::Null => Vec::new(),
-            _ => array(&file, "added_tokens")?
+        let add_prefix_space = flag(pre_tokenizer, "add_prefix_space", None)?;
+        let added = match file.get("added_tokens") {
+            None => Vec::new(),
+            Some(_) => array(&file, "added_tokens")?
                 .iter()
                 .map(parse_added_token)
                 .collect::<Result<Vec<_>>>()?,
         };
-        let add_prefix_space = flag(pre_tokenizer, "add_prefix_space", true)?;
-        let tokenizer = Self::from_parts(&vocab, &merges, added, add_prefix_space)?;
-        // `unk_token` stands in for bytes without a token, so it can only be
-        // ignored when there are none.
-        if !model["unk_token"].is_null() && tokenizer.byte_ids.contains(&None) {
-            return Err(Error::tokenizer(format!(
-                "unsupported model: unk_token {} with a vocabulary that lacks some bytes",
-                model["unk_token"]
-            )));
+
+        let mut model = file["model"].take();
+        // Files older than the `type` tag are recognized by their merges.
+        if model["type"] != "BPE" && !(model["type"].is_null() && model["merges"].is_array()) {
+            return Err(unsupported("model", &model));
         }
-        Ok(tokenizer)
+        check_bpe_options(&model)?;
+        let vocab = parse_vocab(model["vocab"].take())?;
+        let merges = array(&model, "merges")?
+            .iter()
+            .map(parse_merge)
+            .collect::<Result<Vec<_>>>()?;
+        Self::from_parts(vocab, &merges, added, add_prefix_space)
     }
 
     fn from_parts(
-        vocab: &HashMap<&str, usize>,
+        mut ids: HashMap<String, usize>,
         merge_list: &[(&str, &str)],
         added: Vec<AddedToken>,
         add_prefix_space: bool,
     ) -> Result<Self> {
         let byte_chars = byte_chars();
         let char_bytes: HashMap<char, u8> = byte_chars.iter().copied().zip(0..=255).collect();
-        let bytes_of = |token: &str| -> Vec<u8> {
-            token
-                .chars()
-                .map(|ch| char_bytes.get(&ch).copied())
-                .collect::<Option<_>>()
-                .unwrap_or_else(|| token.as_bytes().to_vec())
-        };
-
-        let mut by_id: HashMap<usize, Vec<u8>> = HashMap::with_capacity(vocab.len());
-        for (&token, &id) in vocab {
-            if by_id.insert(id, bytes_of(token)).is_some() {
+        let mut spellings = vec![None; ids.len()];
+        for (token, &id) in &ids {
+            let slot = spellings.get_mut(id).ok_or_else(|| {
+                Error::tokenizer(format!(
+                    "token ids are not contiguous: {token:?} has id {id} among {} tokens",
+                    ids.len()
+                ))
+            })?;
+            if let Some(other) = slot.replace(token) {
                 return Err(Error::tokenizer(format!(
-                    "the vocabulary gives id {id} to two tokens, one of them {token:?}"
+                    "the vocabulary gives id {id} to both {other:?} and {token:?}"
                 )));
             }
         }
-        let mut groups = [Vec::new(), Vec::new()];
-        for AddedToken {
-            content,
-            id,
-            normalized,
-        } in added
-        {
-            if content.is_empty() {
-                return Err(Error::tokenizer(format!("added token {id} is empty")));
-            }
-            let existing = vocab.get(content.as_str());
-            if existing.is_some_and(|&known| known != id)
-                || existing.is_none() && by_id.contains_key(&id)
-            {
-                return Err(Error::tokenizer(format!(
-                    "added token {content:?} has id {id}, which disagrees with the vocabulary"
-                )));
-            }
-            // In the vocabulary `é` spells the byte 0xE9, not the letter.
-            if existing.is_some() && by_id[&id] != content.as_bytes() {
-                return Err(Error::tokenizer(format!(
-                    "added token {content:?} is also the vocabulary's spelling of other bytes"
-                )));
-            }
-            by_id.insert(id, content.clone().into_bytes());
-            groups[usize::from(normalized)].push((content, id));
-        }
-        // Where several tokens match at one position the longest wins.
-        for group in &mut groups {
-            group.sort_by_key(|(content, _)| std::cmp::Reverse(content.len()));
-        }
-
-        let token_bytes = (0..by_id.len())
-            .map(|id| {
-                by_id.remove(&id).ok_or_else(|| {
-                    Error::tokenizer(format!("token ids are not contiguous: {id} is missing"))
-                })
+        // Distinct ids below the token count fill every slot.
+        let mut token_bytes: Vec<Vec<u8>> = spellings
+            .into_iter()
+            .flatten()
+            .map(|token| {
+                token
+                    .chars()
+                    .map(|ch| char_bytes.get(&ch).copied())
+                    .collect::<Option<_>>()
+                    .unwrap_or_else(|| token.as_bytes().to_vec())
             })
-            .collect::<Result<_>>()?;
+            .collect();
+
+        let byte_ids = byte_chars
+            .iter()
+            .zip(0..=255u8)
+            .map(|(ch, byte)| {
+                ids.get(ch.encode_utf8(&mut [0; 4]) as &str)
+                    .copied()
+                    .ok_or_else(|| {
+                        Error::tokenizer(format!(
+                            "the vocabulary has no token for byte {byte:#04x} (spelled {ch:?})"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let mut merges = Merges::default();
         for (rank, &(left, right)) in merge_list.iter().enumerate() {
             let id_of = |token: &str| {
-                vocab.get(token).copied().ok_or_else(|| {
+                ids.get(token).copied().ok_or_else(|| {
                     Error::tokenizer(format!(
                         "merge {rank} ({left:?}, {right:?}) needs {token:?}, which is not in the \
                          vocabulary"
@@ -265,33 +253,78 @@ impl ByteLevelBpe {
                 })
             };
             let merged = id_of(&format!("{left}{right}"))?;
-            if !merges.push((id_of(left)?, id_of(right)?), merged) {
+            let pair = (id_of(left)?, id_of(right)?);
+            if !merges.push(pair, merged) {
                 return Err(Error::tokenizer(format!(
                     "merge {rank} repeats the pair ({left:?}, {right:?})"
                 )));
             }
         }
 
+        let mut seen = HashSet::new();
+        for AddedToken { content, id, .. } in &added {
+            if content.is_empty() {
+                return Err(Error::tokenizer(format!("added token {id} is empty")));
+            }
+            if !seen.insert(content) {
+                return Err(Error::tokenizer(format!(
+                    "added token {content:?} is listed twice"
+                )));
+            }
+            // Hugging Face ignores the declared id: a token the vocabulary lacks
+            // takes the next free one, in the order listed.
+            let assigned = ids.get(content).copied().unwrap_or(token_bytes.len());
+            if *id != assigned {
+                return Err(Error::tokenizer(format!(
+                    "added token {content:?} declares id {id}, but its position in the file gives \
+                     it id {assigned}"
+                )));
+            }
+            if assigned == token_bytes.len() {
+                ids.insert(content.clone(), assigned);
+                token_bytes.push(content.clone().into_bytes());
+            } else if token_bytes[assigned] != content.as_bytes() {
+                // In the vocabulary `é` spells the byte 0xE9, not the letter.
+                return Err(Error::tokenizer(format!(
+                    "added token {content:?} is also the vocabulary's spelling of other bytes"
+                )));
+            }
+        }
+        let matcher = |normalized: bool| {
+            let group = added.iter().filter(|token| token.normalized == normalized);
+            Matcher::new(group.map(|token| (token.content.as_str(), token.id)))
+        };
+
         Ok(Self {
-            token_bytes,
-            byte_ids: byte_chars
+            added: [matcher(false), matcher(true)],
+            special: added
                 .iter()
-                .map(|ch| vocab.get(ch.encode_utf8(&mut [0; 4]) as &str).copied())
+                .filter(|token| token.special)
+                .map(|token| token.id)
                 .collect(),
+            ids,
+            token_bytes,
+            byte_ids,
             merges,
-            added: groups,
             add_prefix_space,
         })
     }
 
-    /// The id of a special (or otherwise added) token such as `<|endoftext|>`.
+    /// The id of a token of the vocabulary or an added token.
+    ///
+    /// Vocabulary tokens are looked up as the file spells them, with each byte
+    /// shown as a printable character: `" the"` is `"Ġthe"`.
+    #[must_use]
+    pub fn token_to_id(&self, token: &str) -> Option<usize> {
+        self.ids.get(token).copied()
+    }
+
+    /// The id of a special token such as `<|endoftext|>`, or `None` if `token`
+    /// is unknown or an ordinary token.
     #[must_use]
     pub fn special_token_id(&self, token: &str) -> Option<usize> {
-        self.added
-            .iter()
-            .flatten()
-            .find(|(content, _)| content == token)
-            .map(|&(_, id)| id)
+        self.token_to_id(token)
+            .filter(|id| self.special.contains(id))
     }
 
     /// Decodes token ids into the bytes they stand for.
@@ -330,22 +363,6 @@ impl ByteLevelBpe {
         });
         sections
     }
-
-    fn encode_word(&self, word: &str) -> Result<Vec<usize>> {
-        let symbols = word
-            .bytes()
-            .map(|byte| {
-                self.byte_ids[usize::from(byte)].ok_or_else(|| {
-                    Error::tokenizer(format!(
-                        "the vocabulary has no token for byte {byte:#04x} of {word:?}"
-                    ))
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(merge::apply(symbols, &self.merges, |id| {
-            self.token_bytes[id].len()
-        }))
-    }
 }
 
 impl Tokenizer for ByteLevelBpe {
@@ -369,7 +386,10 @@ impl Tokenizer for ByteLevelBpe {
                     ids.extend_from_within(range.clone());
                 } else {
                     let start = ids.len();
-                    ids.extend(self.encode_word(word)?);
+                    let bytes = word.bytes().map(|byte| self.byte_ids[usize::from(byte)]);
+                    ids.extend(merge::apply(bytes.collect(), &self.merges, |id| {
+                        self.token_bytes[id].len()
+                    }));
                     encoded.insert(word, start..ids.len());
                 }
             }
@@ -394,39 +414,21 @@ impl Tokenizer for ByteLevelBpe {
     }
 }
 
-/// Splits `text` at every match of `tokens` (longest first), handing the
-/// non-empty text between matches to `between`.
+/// Splits `text` at every match of `tokens`, handing the non-empty text between
+/// matches to `between`.
 fn split_tokens<'t>(
     text: &'t str,
-    tokens: &[(String, usize)],
+    tokens: &Matcher,
     out: &mut Vec<Section<'t>>,
     between: impl Fn(&'t str, &mut Vec<Section<'t>>),
 ) {
-    let mut starts = [false; 256];
-    for (content, _) in tokens {
-        starts[usize::from(content.as_bytes()[0])] = true;
-    }
     let mut pending = 0;
-    let mut at = 0;
-    while at < text.len() {
-        // A token starts with a whole character, so a byte match is one too.
-        let found = starts[usize::from(text.as_bytes()[at])]
-            .then(|| {
-                tokens
-                    .iter()
-                    .find(|(content, _)| text.as_bytes()[at..].starts_with(content.as_bytes()))
-            })
-            .flatten();
-        let Some((content, id)) = found else {
-            at += 1;
-            continue;
-        };
-        if pending < at {
-            between(&text[pending..at], out);
+    for (range, id) in tokens.find(text) {
+        if pending < range.start {
+            between(&text[pending..range.start], out);
         }
-        out.push(Section::Token(*id));
-        at += content.len();
-        pending = at;
+        out.push(Section::Token(id));
+        pending = range.end;
     }
     if pending < text.len() {
         between(&text[pending..], out);
@@ -512,13 +514,16 @@ fn byte_chars() -> Vec<char> {
         .collect()
 }
 
-fn parse_vocab(vocab: &Value) -> Result<HashMap<&str, usize>> {
-    let entries = vocab
-        .as_object()
-        .ok_or_else(|| Error::tokenizer("the vocabulary is not a JSON object"))?;
+fn parse_vocab(vocab: Value) -> Result<HashMap<String, usize>> {
+    let Value::Object(entries) = vocab else {
+        return Err(Error::tokenizer("the vocabulary is not a JSON object"));
+    };
     entries
-        .iter()
-        .map(|(token, id)| Ok((token.as_str(), parse_id(token, id)?)))
+        .into_iter()
+        .map(|(token, id)| {
+            let id = parse_id(&token, &id)?;
+            Ok((token, id))
+        })
         .collect()
 }
 
@@ -563,7 +568,7 @@ fn parse_added_token(token: &Value) -> Result<AddedToken> {
         .as_str()
         .ok_or_else(|| Error::tokenizer(format!("added token {token} has no content")))?;
     for option in ["single_word", "lstrip", "rstrip"] {
-        if flag(token, option, false)? {
+        if flag(token, option, None)? {
             return Err(Error::tokenizer(format!(
                 "unsupported added token {content:?}: {option} = true"
             )));
@@ -572,7 +577,8 @@ fn parse_added_token(token: &Value) -> Result<AddedToken> {
     Ok(AddedToken {
         content: content.to_owned(),
         id: parse_id(content, &token["id"])?,
-        normalized: flag(token, "normalized", true)?,
+        special: flag(token, "special", None)?,
+        normalized: flag(token, "normalized", None)?,
     })
 }
 
@@ -594,26 +600,39 @@ fn check_bpe_options(model: &Value) -> Result<()> {
             "merges",
         ],
     )?;
-    let inert = |option: &str| match &model[option] {
-        Value::Null | Value::Bool(false) => true,
-        Value::String(affix) => affix.is_empty(),
-        Value::Number(dropout) => dropout.as_f64() == Some(0.0),
-        _ => false,
-    };
-    for option in [
-        "dropout",
-        "continuing_subword_prefix",
-        "end_of_word_suffix",
-        "byte_fallback",
-        "ignore_merges",
-    ] {
-        if !inert(option) {
-            return Err(Error::tokenizer(format!(
-                "unsupported model: BPE with {option} = {}",
-                model[option]
-            )));
+    let absent_or = |option: &str, inert: fn(&Value) -> bool| {
+        if model[option].is_null() || inert(&model[option]) {
+            return Ok(());
         }
+        Err(Error::tokenizer(format!(
+            "unsupported model: BPE with {option} = {}",
+            model[option]
+        )))
+    };
+    absent_or("dropout", |dropout| dropout.as_f64() == Some(0.0))?;
+    absent_or("continuing_subword_prefix", |affix| affix == "")?;
+    absent_or("end_of_word_suffix", |affix| affix == "")?;
+    absent_or("byte_fallback", |enabled| enabled == false)?;
+    absent_or("ignore_merges", |enabled| enabled == false)?;
+    // These two only concern bytes without a token, and there are none.
+    absent_or("unk_token", Value::is_string)?;
+    absent_or("fuse_unk", Value::is_boolean)
+}
+
+/// Rejects a component that is not a well-formed `ByteLevel`.
+fn check_byte_level(file: &Value, name: &str) -> Result<()> {
+    let component = &file[name];
+    if component["type"] != "ByteLevel" {
+        return Err(unsupported(name, component));
     }
+    check_keys(
+        component,
+        name,
+        &["type", "add_prefix_space", "trim_offsets", "use_regex"],
+    )?;
+    flag(component, "add_prefix_space", None)?;
+    flag(component, "trim_offsets", None)?;
+    flag(component, "use_regex", Some(true))?;
     Ok(())
 }
 
@@ -636,11 +655,13 @@ fn array<'v>(object: &'v Value, key: &str) -> Result<&'v Vec<Value>> {
         .ok_or_else(|| Error::tokenizer(format!("`{key}` is not a list")))
 }
 
-fn flag(object: &Value, key: &str, default: bool) -> Result<bool> {
-    match &object[key] {
-        Value::Null => Ok(default),
-        Value::Bool(value) => Ok(*value),
-        other => Err(Error::tokenizer(format!(
+/// Reads a boolean field, which is required unless it has a `default`.
+fn flag(object: &Value, key: &str, default: Option<bool>) -> Result<bool> {
+    match (object.get(key), default) {
+        (Some(Value::Bool(value)), _) => Ok(*value),
+        (None, Some(default)) => Ok(default),
+        (None, None) => Err(Error::tokenizer(format!("`{key}` is missing"))),
+        (Some(other), _) => Err(Error::tokenizer(format!(
             "`{key}` is not a boolean: {other}"
         ))),
     }
@@ -667,6 +688,7 @@ mod tests {
     /// them must be checked against the reference again.
     #[test]
     fn character_classes_are_those_of_unicode_16() {
+        assert_eq!(unicode_general_category::UNICODE_VERSION, (16, 0, 0));
         let mut counts = [0; 4];
         for ch in '\0'..=char::MAX {
             counts[Class::of(ch) as usize] += 1;

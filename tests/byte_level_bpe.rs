@@ -45,12 +45,66 @@ fn load(name: &str, contents: &Value) -> Result<ByteLevelBpe> {
 fn ids_match_hugging_face() {
     let tokenizer = ByteLevelBpe::load_tokenizer_json(fixture("tokenizer.json")).unwrap();
     assert_matches_golden(&tokenizer, &fixture("golden.json"));
+}
 
-    let end = tokenizer.special_token_id("<|endoftext|>");
+#[test]
+fn only_special_tokens_are_reported_as_special() {
+    let mut json = read_json(&fixture("tokenizer.json"));
+    let tokenizer = load("special", &json).unwrap();
+    let end = tokenizer.token_to_id("<|endoftext|>");
     assert!(end.is_some());
-    assert_eq!(tokenizer.eos_id(), end);
-    assert_eq!(tokenizer.bos_id(), end);
-    assert_eq!(tokenizer.special_token_id("the"), None);
+    assert_eq!(tokenizer.special_token_id("<|endoftext|>"), end);
+    assert_eq!((tokenizer.bos_id(), tokenizer.eos_id()), (end, end));
+
+    // An ordinary added token, a vocabulary token, and neither.
+    let ordinary = tokenizer.token_to_id("<|a|b|>").unwrap();
+    assert_eq!(tokenizer.encode("<|a|b|>", false).unwrap(), [ordinary]);
+    assert_eq!(tokenizer.special_token_id("<|a|b|>"), None);
+    let dog = tokenizer.token_to_id("Ġdog").unwrap();
+    assert_eq!(tokenizer.encode(" dog", false).unwrap(), [dog]);
+    assert_eq!(tokenizer.special_token_id("Ġdog"), None);
+    assert_eq!(tokenizer.token_to_id(" dog"), None);
+
+    json["added_tokens"][0]["special"] = json!(false);
+    let tokenizer = load("ordinary", &json).unwrap();
+    assert_eq!(tokenizer.token_to_id("<|endoftext|>"), end);
+    assert_eq!((tokenizer.bos_id(), tokenizer.eos_id()), (None, None));
+    let ids = tokenizer.encode("<|endoftext|>", false).unwrap();
+    assert_eq!(ids, [end.unwrap()]);
+}
+
+#[test]
+fn gpt2_files_load_like_the_equivalent_tokenizer_json() {
+    let mut json = read_json(&fixture("tokenizer.json"));
+    json["added_tokens"].as_array_mut().unwrap().truncate(1);
+    let expected = load("gpt2", &json).unwrap();
+
+    let pid = std::process::id();
+    let path = |name| std::env::temp_dir().join(format!("rstorch-gpt2-{pid}-{name}"));
+    let (vocab, merges) = (path("vocab.json"), path("merges.txt"));
+    let mut lines = String::from("#version: 0.2\n");
+    for merge in json["model"]["merges"].as_array().unwrap() {
+        let [left, right] = [0, 1].map(|side| merge[side].as_str().unwrap());
+        lines += &format!("{left} {right}\n");
+    }
+    std::fs::write(&vocab, json["model"]["vocab"].to_string()).unwrap();
+    std::fs::write(&merges, lines).unwrap();
+    let tokenizer = ByteLevelBpe::load_gpt2(&vocab, &merges).unwrap();
+    assert_eq!(tokenizer.vocab_size(), expected.vocab_size());
+    assert_eq!(tokenizer.eos_id(), expected.eos_id());
+    let text = "The dog's  end<|endoftext|>日本 Ⅻ";
+    assert_eq!(
+        tokenizer.encode(text, false).unwrap(),
+        expected.encode(text, false).unwrap()
+    );
+
+    for incomplete in ["{}", r#"{"a":0}"#] {
+        std::fs::write(&vocab, incomplete).unwrap();
+        let error = ByteLevelBpe::load_gpt2(&vocab, &merges).unwrap_err();
+        assert!(error.to_string().contains("no token for byte 0x00"));
+    }
+    std::fs::remove_file(vocab).unwrap();
+    std::fs::remove_file(merges).unwrap();
 }
 
 #[test]
@@ -97,6 +151,8 @@ fn what_would_change_the_ids_is_rejected_by_name() {
 
     for (pointer, value, reason) in [
         ("/normalizer", json!({"type": "NFC"}), "normalizer: NFC"),
+        ("/version", json!("2.0"), "version \"2.0\""),
+        ("/version", json!(1), "version 1"),
         ("/truncation", json!({"max_length": 8}), "truncation"),
         ("/pre_tokenizer", Value::Null, "pre_tokenizer: none"),
         (
@@ -117,6 +173,19 @@ fn what_would_change_the_ids_is_rejected_by_name() {
         ),
         ("/model/type", json!("Unigram"), "model: Unigram"),
         ("/model/dropout", json!(0.1), "dropout = 0.1"),
+        ("/model/dropout", json!(""), "dropout = \"\""),
+        ("/model/unk_token", json!(3), "unk_token = 3"),
+        (
+            "/model/continuing_subword_prefix",
+            json!(false),
+            "prefix = false",
+        ),
+        ("/decoder/trim_offsets", json!("x"), "not a boolean"),
+        (
+            "/added_tokens/0/special",
+            Value::Null,
+            "`special` is not a boolean",
+        ),
         ("/model/end_of_word_suffix", json!("</w>"), "</w>"),
         ("/model/ignore_merges", json!(true), "ignore_merges"),
         ("/model/merges/0", json!(["a"]), "malformed merge"),
@@ -131,14 +200,10 @@ fn what_would_change_the_ids_is_rejected_by_name() {
         (
             "/model/vocab/a",
             valid["model"]["vocab"]["b"].clone(),
-            "to two tokens",
+            "to both",
         ),
         ("/added_tokens/0/lstrip", json!(true), "lstrip = true"),
-        (
-            "/added_tokens/0/id",
-            json!(5),
-            "disagrees with the vocabulary",
-        ),
+        ("/added_tokens/0/id", json!(5), "declares id 5"),
         ("/added_tokens/0/content", json!(""), "is empty"),
     ] {
         let mut changed = valid.clone();
@@ -153,6 +218,27 @@ fn what_would_change_the_ids_is_rejected_by_name() {
         assert!(matches!(error, Error::Tokenizer { .. }));
         assert!(error.to_string().contains(reason), "{pointer}: {error}");
     }
+
+    // Hugging Face numbers added tokens by position, whatever they declare.
+    let mut swapped = valid.clone();
+    swapped["added_tokens"].as_array_mut().unwrap().swap(2, 3);
+    let error = load("swapped", &swapped).unwrap_err();
+    assert!(
+        error.to_string().contains("in the file gives it id"),
+        "{error}"
+    );
+    let mut repeated = valid.clone();
+    let tokens = repeated["added_tokens"].as_array_mut().unwrap();
+    tokens.push(tokens[0].clone());
+    let error = load("repeated", &repeated).unwrap_err();
+    assert!(error.to_string().contains("listed twice"), "{error}");
+    let mut incomplete = valid.clone();
+    incomplete["model"]["vocab"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Z");
+    let error = load("incomplete", &incomplete).unwrap_err();
+    assert!(matches!(error, Error::Tokenizer { .. }));
 
     let mut unknown_field = valid.clone();
     unknown_field["model"]["novelty"] = json!(1);
