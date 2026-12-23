@@ -21,6 +21,7 @@
 //! Token ids are plain `usize` values.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -36,6 +37,12 @@ const SPECIALS: usize = 4;
 const BYTE_BASE: usize = 256;
 /// Most bytes the merged tokens of a restored tokenizer may expand to.
 const MAX_MERGED_BYTES: usize = 256 << 20;
+/// Largest tokenizer file read or written. Published `tokenizer.json` files with
+/// 250,000 tokens and more stay below 40 MB.
+const MAX_FILE_BYTES: usize = 128 << 20;
+/// Most entries, over all its collections, a tokenizer file may have. The same
+/// published files have under 2 million.
+const MAX_FILE_ENTRIES: usize = 8_000_000;
 
 /// Identifies this crate's tokenizer files.
 const FILE_FORMAT: &str = "rstorch-tokenizer";
@@ -74,6 +81,12 @@ pub trait Tokenizer {
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<usize>>;
 
     /// Decodes token ids back into text.
+    ///
+    /// How special tokens decode is up to the implementation: [`CharTokenizer`]
+    /// and [`BpeTokenizer`] drop `pad`, `bos` and `eos`, while
+    /// [`ByteLevelBpe`](super::ByteLevelBpe) keeps them as text. Generic
+    /// generation code should stop at [`eos_id`](Self::eos_id) rather than rely
+    /// on decoding to hide it.
     ///
     /// # Errors
     ///
@@ -142,7 +155,11 @@ impl CharTokenizer {
     /// reserved special-token ids (`pad`, `unk`, `bos`, `eos`).
     #[must_use]
     pub fn from_text(text: &str) -> Self {
-        let distinct: BTreeSet<char> = text.chars().collect();
+        // Not `collect`, which buffers the whole corpus before deduplicating.
+        let mut distinct = BTreeSet::new();
+        for ch in text.chars() {
+            distinct.insert(ch);
+        }
         Self::with_distinct_chars(distinct.into_iter().collect())
     }
 
@@ -208,9 +225,9 @@ impl CharTokenizer {
     /// # Errors
     ///
     /// Returns [`Error::Io`] if the file cannot be read, and
-    /// [`Error::Tokenizer`] if it is not a character tokenizer file of a
-    /// supported version, if a character repeats, or if the characters disagree
-    /// with its recorded vocabulary size.
+    /// [`Error::Tokenizer`] if it exceeds 128 MiB, if it is not a character
+    /// tokenizer file of a supported version, if a character repeats, or if the
+    /// characters disagree with its recorded vocabulary size.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         load_vocabulary(
             path.as_ref(),
@@ -416,31 +433,7 @@ impl BpeTokenizer {
     /// # Ok::<(), rstorch::Error>(())
     /// ```
     pub fn from_merges(merges: Vec<(usize, usize)>) -> Result<Self> {
-        let mut token_len: Vec<usize> = initial_token_bytes().iter().map(Vec::len).collect();
-        let mut seen = HashSet::new();
-        let mut total = 0;
-        for (rank, &pair) in merges.iter().enumerate() {
-            let known = SPECIALS..token_len.len();
-            if !known.contains(&pair.0) || !known.contains(&pair.1) {
-                return Err(Error::tokenizer(format!(
-                    "merge {rank} joins {pair:?}, but only ids {known:?} can be merged there"
-                )));
-            }
-            if !seen.insert(pair) {
-                return Err(Error::tokenizer(format!(
-                    "merge {rank} repeats the pair {pair:?}"
-                )));
-            }
-            // Bounded by `MAX_MERGED_BYTES` each, so the sums cannot overflow.
-            let merged = token_len[pair.0] + token_len[pair.1];
-            total += merged;
-            if total > MAX_MERGED_BYTES {
-                return Err(Error::tokenizer(format!(
-                    "merges expand to more than {MAX_MERGED_BYTES} bytes of tokens at merge {rank}"
-                )));
-            }
-            token_len.push(merged);
-        }
+        check_merges(&merges, MAX_MERGED_BYTES)?;
         Ok(Self::with_valid_merges(merges))
     }
 
@@ -464,7 +457,9 @@ impl BpeTokenizer {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if the file cannot be written.
+    /// Returns [`Error::Io`] if the file cannot be written, and
+    /// [`Error::Tokenizer`], leaving `path` untouched, if the tokenizer exceeds
+    /// the limits of [`load`](Self::load) or [`from_merges`](Self::from_merges).
     ///
     /// # Examples
     ///
@@ -481,12 +476,13 @@ impl BpeTokenizer {
     /// # Ok::<(), rstorch::Error>(())
     /// ```
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        save_vocabulary(
-            path.as_ref(),
-            "bpe",
-            self.token_bytes.len(),
-            json!(self.merges),
-        )
+        self.save_within(path.as_ref(), MAX_MERGED_BYTES)
+    }
+
+    fn save_within(&self, path: &Path, max_bytes: usize) -> Result<()> {
+        // Whatever `load` would reject must not replace a usable file.
+        check_merges(&self.merges, max_bytes)?;
+        save_vocabulary(path, "bpe", self.token_bytes.len(), json!(self.merges))
     }
 
     /// Loads a tokenizer written by [`save`](Self::save).
@@ -494,9 +490,10 @@ impl BpeTokenizer {
     /// # Errors
     ///
     /// Returns [`Error::Io`] if the file cannot be read, and
-    /// [`Error::Tokenizer`] if it is not a BPE tokenizer file of a supported
-    /// version, if its merges are rejected by [`from_merges`](Self::from_merges),
-    /// or if they disagree with its recorded vocabulary size.
+    /// [`Error::Tokenizer`] if it exceeds 128 MiB or 8 million JSON entries, if
+    /// it is not a BPE tokenizer file of a supported version, if its merges are
+    /// rejected by [`from_merges`](Self::from_merges), or if they disagree with
+    /// its recorded vocabulary size.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         load_vocabulary(path.as_ref(), "bpe", Self::from_merges, |tokenizer| {
             tokenizer.token_bytes.len()
@@ -572,6 +569,37 @@ fn byte_id(byte: u8) -> usize {
     SPECIALS + byte as usize
 }
 
+/// Checks that every merge joins two earlier non-special tokens, that no pair
+/// repeats, and that the merged tokens hold at most `max_bytes` bytes.
+fn check_merges(merges: &[(usize, usize)], max_bytes: usize) -> Result<()> {
+    let mut token_len: Vec<usize> = initial_token_bytes().iter().map(Vec::len).collect();
+    let mut seen = HashSet::new();
+    let mut total = 0;
+    for (rank, &pair) in merges.iter().enumerate() {
+        let known = SPECIALS..token_len.len();
+        if !known.contains(&pair.0) || !known.contains(&pair.1) {
+            return Err(Error::tokenizer(format!(
+                "merge {rank} joins {pair:?}, but only ids {known:?} can be merged there"
+            )));
+        }
+        if !seen.insert(pair) {
+            return Err(Error::tokenizer(format!(
+                "merge {rank} repeats the pair {pair:?}"
+            )));
+        }
+        // Each length is at most `max_bytes`, so the sums cannot overflow.
+        let merged = token_len[pair.0] + token_len[pair.1];
+        total += merged;
+        if total > max_bytes {
+            return Err(Error::tokenizer(format!(
+                "merges expand to more than {max_bytes} bytes of tokens at merge {rank}"
+            )));
+        }
+        token_len.push(merged);
+    }
+    Ok(())
+}
+
 /// The error for an id outside the vocabulary.
 pub(super) fn unknown_id(id: usize, vocab_size: usize) -> Error {
     Error::tokenizer(format!("unknown token id {id} (vocab size {vocab_size})"))
@@ -600,7 +628,9 @@ fn save_vocabulary(path: &Path, kind: &str, vocab_size: usize, vocab: Value) -> 
         "vocab_size": vocab_size,
         "vocab": vocab,
     });
-    write_atomic(path, file.to_string().as_bytes())
+    let bytes = file.to_string().into_bytes();
+    check_size(path, &bytes, b',', MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
+    write_atomic(path, &bytes)
 }
 
 /// Reads a tokenizer file written by [`save_vocabulary`] for the same `kind`.
@@ -641,9 +671,45 @@ fn load_vocabulary<V: DeserializeOwned, T>(
     Ok(tokenizer)
 }
 
+/// Reads a tokenizer file whose entries are separated by `separator`, within
+/// the limits on both.
+pub(super) fn read_file(path: &Path, separator: u8) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path)?;
+    // One byte more than allowed tells a full file from an oversized one.
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    check_size(path, &bytes, separator, MAX_FILE_BYTES, MAX_FILE_ENTRIES)?;
+    Ok(bytes)
+}
+
+/// Rejects oversized files. Every collection parsed from one holds at most one
+/// entry more than there are separators, so this bounds them all beforehand.
+fn check_size(
+    path: &Path,
+    bytes: &[u8],
+    separator: u8,
+    max_bytes: usize,
+    max_entries: usize,
+) -> Result<()> {
+    let too_large = |limit: usize, unit: &str| {
+        Err(Error::tokenizer(format!(
+            "{}: tokenizer files are limited to {limit} {unit}",
+            path.display()
+        )))
+    };
+    if bytes.len() > max_bytes {
+        return too_large(max_bytes, "bytes");
+    }
+    if bytes.iter().filter(|&&byte| byte == separator).count() >= max_entries {
+        return too_large(max_entries, "entries");
+    }
+    Ok(())
+}
+
 /// Parses the JSON object in `path`.
 pub(super) fn read_json(path: &Path) -> Result<Value> {
-    let value: Value = serde_json::from_slice(&std::fs::read(path)?)
+    let value: Value = serde_json::from_slice(&read_file(path, b',')?)
         .map_err(|err| Error::tokenizer_with(format!("{}: not valid JSON", path.display()), err))?;
     if !value.is_object() {
         return Err(Error::tokenizer(format!(
@@ -764,6 +830,39 @@ mod tests {
         assert!(matches!(err, Error::Tokenizer { .. }));
         let msg = err.to_string();
         assert!(msg.contains("below the minimum of 260"));
+    }
+
+    #[test]
+    fn what_could_not_be_loaded_again_is_not_saved() {
+        let name = format!("rstorch-unrestorable-{}.json", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Merged tokens of 2 and 4 bytes.
+        let tokenizer = BpeTokenizer::train("abababab", 262).unwrap();
+        tokenizer.save_within(&path, 6).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+
+        let error = tokenizer.save_within(&path, 5).unwrap_err();
+        assert!(error.to_string().contains("more than 5 bytes"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_limits_are_named() {
+        let check = |max_bytes, max_entries| {
+            check_size(
+                Path::new("t.json"),
+                b"[1,2,3]",
+                b',',
+                max_bytes,
+                max_entries,
+            )
+        };
+        check(7, 3).unwrap();
+        let error = check(6, 3).unwrap_err().to_string();
+        assert!(error.contains("t.json: tokenizer files are limited to 6 bytes"));
+        let error = check(7, 2).unwrap_err().to_string();
+        assert!(error.contains("limited to 2 entries"));
     }
 
     #[test]
