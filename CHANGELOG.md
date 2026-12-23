@@ -113,6 +113,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `gelu` and `erf` on the CPU are about 15x and 25x faster on F32, F16 and BF16.
   F32 results are the same bits, except where `gelu` is more accurate (see
   Fixed).
+- `Sgd` and `Adam` steps on the CPU are 4-10x faster, most of all for `Linear`
+  weights, whose gradients arrive transposed. Moments are updated in place, so a
+  step's peak memory no longer includes a second copy of the largest
+  parameter's. Results are unchanged.
 - `DecoderTransformer::generate` runs the prompt in one pass instead of one
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy

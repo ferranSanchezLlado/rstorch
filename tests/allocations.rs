@@ -205,7 +205,7 @@ fn training_steps_stay_under_their_peak_byte_ceilings() {
         },
         |m, grads| adam.step(m, grads).unwrap(),
     );
-    assert_at_most("MLP step peak, KiB", peak / KIB, 1750);
+    assert_at_most("MLP step peak, KiB", peak / KIB, 1300);
 
     let conv = |from, to, rng: &mut Rng| {
         Conv2d::new(from, to, (3, 3), &Device::Cpu, rng)

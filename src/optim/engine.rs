@@ -13,6 +13,8 @@
 use std::collections::HashMap;
 
 use crate::autograd::{GradKey, Grads};
+use crate::backend::FusedOp;
+use crate::backend::cpu::fused::optimizer_step_in_place;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
@@ -55,9 +57,13 @@ pub(crate) trait Rule: Copy {
     /// learning rate and the step clock this parameter's update will use.
     fn check(&self, param: &Param, hyper: Self::Hyper, lr: f64, clock: u64) -> Result<()>;
 
-    /// The update formula for one parameter: the new value and the buffers to
-    /// carry forward.
-    fn update(&self, update: Update<'_, Self>) -> Result<(Tensor, Self::Buffers)>;
+    /// The buffers a parameter shaped like `weights` starts from.
+    fn start(&self, weights: &Tensor) -> Result<Self::Buffers>;
+
+    /// The update formula for one parameter: returns the new value, and leaves
+    /// in [`Update::buffers`] what the next update carries forward. An error
+    /// leaves them as they were.
+    fn update(&self, update: Update<'_, Self>) -> Result<Tensor>;
 
     /// The hyperparameters this optimizer persists beyond `lr`, which the
     /// engine writes itself.
@@ -204,9 +210,9 @@ pub(crate) struct Update<'a, R: Rule> {
     pub(crate) weights: Tensor,
     /// The gradient, in the same (wide) dtype as `weights`.
     pub(crate) grad: Tensor,
-    /// This parameter's buffers as the last update left them, or `None` for a
-    /// parameter this optimizer has never updated.
-    pub(crate) previous: Option<&'a R::Buffers>,
+    /// This parameter's buffers as the last update left them, or as
+    /// [`start`](Rule::start) made them.
+    pub(crate) buffers: &'a mut R::Buffers,
     /// This parameter's **own** step count once this update lands: `1` for a
     /// first update, whatever the optimizer's global `steps` says.
     pub(crate) clock: u64,
@@ -503,16 +509,26 @@ impl<R: Rule> Engine<R> {
         // the replacement value is narrowed back exactly once, at the end.
         let acc = dtype.accumulation_dtype();
         let clock = planned.clock;
-        let (next, buffers) = self.rule.update(Update {
+        let weights = param.value().to_dtype(acc)?;
+        let mut started = None;
+        let buffers = match self.state.get_mut(&key) {
+            Some(state) => &mut state.buffers,
+            None => started.insert(self.rule.start(&weights)?),
+        };
+        let next = self.rule.update(Update {
             hyper: planned.hyper,
             lr: planned.lr,
-            weights: param.value().to_dtype(acc)?,
+            weights,
             grad: grad.to_dtype(acc)?,
-            previous: self.state.get(&key).map(|entry| &entry.buffers),
+            buffers,
             clock,
         })?;
         param.set(next.to_dtype(dtype)?)?;
-        self.state.insert(key, ParamState { clock, buffers });
+        if let Some(buffers) = started {
+            self.state.insert(key, ParamState { clock, buffers });
+        } else if let Some(state) = self.state.get_mut(&key) {
+            state.clock = clock;
+        }
         Ok(())
     }
 
@@ -715,6 +731,40 @@ fn unstable_walk(op: &'static str, path: &str) -> Error {
     }
 }
 
+/// Run an optimizer kernel on the CPU, advancing the `state` tensors it reads
+/// after the gradient, and return the new value of `weights`.
+///
+/// Optimizer state is private, so its buffers normally have no other holder and
+/// are written in place. One that is shared (a checkpoint being written may hold
+/// it) is replaced by an advanced copy instead. `weights` itself is never
+/// written: clones of a parameter and live graphs keep the value they captured.
+pub(crate) fn step_on_cpu(
+    op: FusedOp,
+    weights: &Tensor,
+    grad: &Tensor,
+    state: &mut [&mut Tensor],
+    scalars: &[f64],
+) -> Result<Tensor> {
+    let (param, grad) = (weights.ready_view()?, grad.ready_view()?);
+    let dense = Layout::contiguous(weights.shape().clone())?;
+    // Everything fallible comes first: from here to the end `state` holds
+    // stand-ins, so that the buffers below are the only handles to theirs.
+    for tensor in state.iter_mut() {
+        let ready = tensor.contiguous()?.storage().ready()?.clone();
+        **tensor = Tensor::from_parts(ready, dense.clone());
+    }
+    let mut buffers = Vec::with_capacity(state.len());
+    for tensor in state.iter_mut() {
+        let owned = std::mem::replace(*tensor, weights.clone());
+        buffers.push(owned.storage().clone());
+    }
+    let next = optimizer_step_in_place(op, param, grad, &mut buffers, scalars);
+    for (tensor, buffer) in state.iter_mut().zip(buffers) {
+        **tensor = Tensor::from_parts(buffer, dense.clone());
+    }
+    Ok(Tensor::from_parts(next?, dense))
+}
+
 /// Re-attach the `count` storages a fused optimizer kernel returned to tensors
 /// shaped like `like`, where `kind` names the optimizer ("SGD"/"Adam").
 ///
@@ -802,8 +852,9 @@ mod tests {
     use super::*;
     use crate::nn::Mode;
     use crate::nn::visit::{Visitor, VisitorMut};
-    use crate::optim::Sgd;
     use crate::optim::testkit::{CPU, t};
+    use crate::optim::{Adam, AdamW, Sgd};
+    use crate::storage::CpuStorage;
 
     /// One plain SGD step, for tests about the walks rather than the arithmetic.
     fn step(model: &mut dyn Module, grads: Grads) -> Result<()> {
@@ -1017,5 +1068,114 @@ mod tests {
         assert_eq!(paths[0].0, "w");
         assert_eq!(paths[0].1, m.w.grad_key());
         assert_eq!(param_values(&m)["w"].to_vec::<f32>().unwrap(), vec![3.0f32]);
+    }
+
+    /// A parameter that trains next to one that does not.
+    #[derive(rstorch::Module)]
+    struct Pair {
+        w: Param,
+        frozen: Param,
+    }
+
+    fn bits(tensor: &Tensor) -> Vec<u64> {
+        let wide = tensor.to_dtype(DType::F64).unwrap();
+        let values = wide.to_vec::<f64>().unwrap();
+        values.into_iter().map(f64::to_bits).collect()
+    }
+
+    /// Every buffer `opt` keeps for `model.w`.
+    fn state<R: Rule>(opt: &Engine<R>, model: &Pair) -> Vec<Tensor> {
+        let buffers = opt.state.get(&model.w.grad_key()).map(|s| &s.buffers);
+        buffers
+            .map(|b| R::buffers(b).into_iter().map(|(_, t)| t.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn address(tensor: &Tensor) -> *const f32 {
+        match tensor.storage() {
+            Storage::Cpu(CpuStorage::F32(values)) => values.as_ptr(),
+            _ => panic!("moments of these dtypes are F32 on the CPU"),
+        }
+    }
+
+    /// Two runs from one start: `plain` owns everything it updates and gets
+    /// contiguous gradients; `held` has every tensor it updates held by someone
+    /// else and gets transposed views. They must agree bit for bit, and what is
+    /// held must never move.
+    fn check_state_is_advanced_in_place<R: Rule>(build: impl Fn() -> Engine<R>, dtype: DType) {
+        const DIMS: [usize; 2] = [19, 34];
+        let mut rng = crate::Rng::seed(3);
+        let mut random = |dims: [usize; 2]| {
+            let values = Tensor::randn(dims, DType::F32, &CPU, &mut rng).unwrap();
+            values.to_dtype(dtype).unwrap()
+        };
+        let (w, frozen) = (random(DIMS), random(DIMS));
+        let model = || Pair {
+            w: Param::new(w.contiguous().unwrap()),
+            frozen: Param::new(frozen.clone()),
+        };
+        let (mut plain, mut held) = (model(), model());
+        plain.frozen.freeze();
+        held.frozen.freeze();
+        let (mut plain_opt, mut held_opt) = (build(), build());
+
+        for step in 0..5 {
+            let transposed = random([DIMS[1], DIMS[0]]).transpose(0, 1).unwrap();
+            assert!(!transposed.is_contiguous());
+            let dense = transposed.contiguous().unwrap();
+
+            let addresses: Vec<_> = state(&plain_opt, &plain).iter().map(address).collect();
+            let grads = forged(vec![(&plain.w, dense)]);
+            plain_opt.step(&mut plain, grads).unwrap();
+            if step > 0 {
+                let after: Vec<_> = state(&plain_opt, &plain).iter().map(address).collect();
+                assert_eq!(after, addresses, "the state moved");
+            }
+
+            let graph = held.w.get(Mode::TRAIN).mul_scalar(2.0).unwrap();
+            let mut holders = state(&held_opt, &held);
+            holders.extend([held.w.value().clone(), graph.clone()]);
+            let before: Vec<_> = holders.iter().map(bits).collect();
+            let grads = forged(vec![(&held.w, transposed)]);
+            held_opt.step(&mut held, grads).unwrap();
+            let after: Vec<_> = holders.iter().map(bits).collect();
+            assert_eq!(after, before, "a held tensor changed");
+            assert_ne!(bits(held.w.value()), before[before.len() - 2]);
+
+            assert_eq!(bits(plain.w.value()), bits(held.w.value()), "{dtype}");
+            let (a, b) = (state(&plain_opt, &plain), state(&held_opt, &held));
+            assert_eq!(a.len(), b.len());
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(bits(a), bits(b), "{dtype}");
+            }
+            assert_eq!(bits(held.frozen.value()), bits(&frozen));
+        }
+    }
+
+    #[test]
+    fn state_is_advanced_in_place_and_nothing_held_ever_changes() {
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            check_state_is_advanced_in_place(|| Sgd::new(0.1).weight_decay(0.01).engine, dtype);
+            check_state_is_advanced_in_place(|| Sgd::new(0.1).momentum(0.9).engine, dtype);
+            check_state_is_advanced_in_place(|| Adam::new(0.1).weight_decay(0.1).engine, dtype);
+            check_state_is_advanced_in_place(|| AdamW::new(0.1, 0.1).engine, dtype);
+        }
+    }
+
+    /// The kernel validates again what planning already did. Should it refuse,
+    /// the state it was lent comes back as it was.
+    #[test]
+    fn a_refused_kernel_returns_the_state_it_was_lent() {
+        let weights = t(&[1.0, 2.0]);
+        let mut velocity = t(&[3.0, 4.0]);
+        let refused = step_on_cpu(
+            FusedOp::SgdStep,
+            &weights,
+            &t(&[1.0, 1.0]),
+            &mut [&mut velocity],
+            &[f64::NAN, 0.9, 0.0],
+        );
+        assert!(matches!(refused, Err(Error::InvalidArg { .. })));
+        assert_eq!(velocity.to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
     }
 }

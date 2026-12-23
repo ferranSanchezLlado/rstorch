@@ -83,6 +83,10 @@ pub(super) trait CpuFloat: CpuElement {
     /// saved statistics.
     fn acc_slice(storage: &CpuStorage) -> &[Self::Acc];
 
+    /// Borrow an accumulation-dtype buffer for in-place mutation, moving to a
+    /// copy first if anything else holds it.
+    fn acc_slice_mut(storage: &mut CpuStorage) -> &mut [Self::Acc];
+
     /// Re-tag an owned accumulation-dtype buffer as CPU storage.
     fn acc_storage(values: Vec<Self::Acc>) -> Storage;
 
@@ -158,6 +162,14 @@ macro_rules! impl_cpu_float {
             fn acc_slice(storage: &CpuStorage) -> &[Self::Acc] {
                 match storage {
                     CpuStorage::$acc_variant(values) => values.as_slice(),
+                    _ => unreachable!("dispatched on the validated dtype"),
+                }
+            }
+
+            #[inline]
+            fn acc_slice_mut(storage: &mut CpuStorage) -> &mut [Self::Acc] {
+                match storage {
+                    CpuStorage::$acc_variant(values) => Arc::make_mut(values).as_mut_slice(),
                     _ => unreachable!("dispatched on the validated dtype"),
                 }
             }

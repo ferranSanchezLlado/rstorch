@@ -5,6 +5,7 @@
 //! specified on [`BackendOps`](crate::backend::BackendOps) — these are the
 //! delegation targets of `CpuBackend`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::cpu_storage;
@@ -158,6 +159,15 @@ fn copy_view<T: Copy>(src: &[T], layout: &Layout) -> Vec<T> {
     out
 }
 
+/// The row-major elements of a view, copied only if the storage does not already
+/// hold them in that order.
+pub(super) fn dense_elements<'a, T: Copy>(src: &'a [T], layout: &Layout) -> Cow<'a, [T]> {
+    match dense_offset(layout) {
+        Some(start) => Cow::Borrowed(&src[start..start + layout.num_elements()]),
+        None => Cow::Owned(copy_view(src, layout)),
+    }
+}
+
 /// Side of the square blocks [`copy_transposed`] works in: small enough that the
 /// cache lines of a block's sources and destinations all stay resident.
 const TRANSPOSE_BLOCK: usize = 16;
@@ -218,9 +228,9 @@ trait Materialize {
 /// *host-interchange* path.
 ///
 /// When the view is the whole buffer in order the buffer is **shared** (an
-/// `Arc` bump, no copy at all). That is sound because storage buffers are
-/// immutable once constructed — nothing in the crate takes a mutable borrow of
-/// a `CpuStorage` payload, and every host reader clones for itself
+/// `Arc` bump, no copy at all). That is sound because a shared storage buffer is
+/// immutable — whatever writes to a `CpuStorage` payload goes through
+/// `Arc::make_mut`, and every host reader clones for itself
 /// (`HostConv::try_from_cpu_storage`) — so sharing is indistinguishable from
 /// copying apart from the cost. `transfer_out`'s contract is "download as a
 /// contiguous `CpuStorage`", which this satisfies; it promises no fresh
