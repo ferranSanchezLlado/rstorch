@@ -144,7 +144,9 @@ fn bpe_matches_its_definition() {
         let merges = by_definition::train(&corpus, 260 + 4 * round);
         assert_eq!(tokenizer.merges(), merges, "merges of {corpus:?}");
 
-        for text in [corpus, awkward_text(&mut rng, 80)] {
+        // Few rules, many rules, and more rules than text take different paths.
+        let (long, short) = (awkward_text(&mut rng, 80), awkward_text(&mut rng, 6));
+        for text in [corpus, long, short] {
             assert_eq!(
                 tokenizer.encode(&text, false).unwrap(),
                 by_definition::encode(&merges, &text),

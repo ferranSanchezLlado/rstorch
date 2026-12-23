@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// Two adjacent token ids.
 pub(super) type Pair = (usize, usize);
@@ -11,7 +12,7 @@ pub(super) type Pair = (usize, usize);
 pub(super) struct Merges {
     /// The pair each rank merges, and the id of the token it becomes.
     rules: Vec<(Pair, usize)>,
-    ranks: HashMap<Pair, usize>,
+    ranks: HashMap<Pair, usize, BuildHasherDefault<PairHasher>>,
 }
 
 impl Merges {
@@ -21,6 +22,30 @@ impl Merges {
         let new = self.ranks.insert(pair, rank).is_none();
         self.rules.push((pair, merged));
         new
+    }
+}
+
+/// Hashes a [`Pair`]. Encoding looks up every pair of adjacent tokens, and the
+/// standard hasher would dominate it.
+#[derive(Default)]
+struct PairHasher(u64);
+
+impl Hasher for PairHasher {
+    fn write_usize(&mut self, id: usize) {
+        // Folding the 128-bit product spreads every input bit over the hash.
+        let product =
+            u128::from(self.0 ^ id as u64 ^ 0x9E37_79B9_7F4A_7C15) * 0xD6E8_FEB8_6659_FD93;
+        self.0 = (product >> 64) as u64 ^ product as u64;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(usize::from(byte));
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
@@ -70,6 +95,18 @@ impl<L: Fn(usize) -> usize> Symbols<L> {
             after: self.cells.get(end).copied(),
         })
     }
+
+    /// The tokens in text order.
+    fn tokens(mut self) -> Vec<usize> {
+        let (mut read, mut write) = (0, 0);
+        while let Some(&id) = self.cells.get(read) {
+            self.cells[write] = id;
+            read += (self.len_of)(id);
+            write += 1;
+        }
+        self.cells.truncate(write);
+        self.cells
+    }
 }
 
 /// Applies `merges` to `symbols` (one id per byte), lowest rank first and
@@ -98,12 +135,77 @@ pub(super) fn apply(
         queue.extend(before.and_then(|(start, id)| candidate(start, (id, merged))));
         queue.extend(after.and_then(|id| candidate(at, (merged, id))));
     }
+    symbols.tokens()
+}
 
-    let mut out = Vec::new();
+/// Up to this many rules, scanning the text once per rule is never slower than
+/// finding and visiting the positions of each, even where nearly every pair of
+/// tokens merges.
+const FEW_RULES: usize = 64;
+
+/// [`apply`] for rules in the order they were learned: no rule merges a token
+/// that a later rule produces. Applying a rule then never enables an earlier
+/// one, so the ranks can be taken in turn, without a queue ordering the whole
+/// text.
+pub(super) fn apply_learned(
+    mut symbols: Vec<usize>,
+    merges: &Merges,
+    len_of: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    if merges.rules.len() <= FEW_RULES {
+        for &(pair, merged) in &merges.rules {
+            symbols = scan(&symbols, pair, merged);
+        }
+        return symbols;
+    }
+    // A list per rule is not worth setting up for a short text.
+    if symbols.len() < merges.rules.len() {
+        return apply(symbols, merges, len_of);
+    }
+
+    let mut found = vec![Vec::new(); merges.rules.len()];
+    for (at, pair) in symbols.windows(2).enumerate() {
+        if let Some(&rank) = merges.ranks.get(&(pair[0], pair[1])) {
+            found[rank].push(at);
+        }
+    }
+    let mut symbols = Symbols {
+        cells: symbols,
+        len_of,
+    };
+    for (rank, &(pair, merged)) in merges.rules.iter().enumerate() {
+        let mut positions = std::mem::take(&mut found[rank]);
+        // Overlapping occurrences (`aaa`) must merge leftmost first, but were
+        // listed in the order their tokens were formed.
+        positions.sort();
+        for at in positions {
+            let Some(Neighbours { before, after }) = symbols.merge(at, pair, merged) else {
+                continue;
+            };
+            let left = before.map(|(start, id)| (start, (id, merged)));
+            let right = after.map(|id| (at, (merged, id)));
+            for (at, pair) in left.into_iter().chain(right) {
+                if let Some(&rank) = merges.ranks.get(&pair) {
+                    found[rank].push(at);
+                }
+            }
+        }
+    }
+    symbols.tokens()
+}
+
+/// Replaces every occurrence of `pair`, leftmost first, with `merged`.
+fn scan(symbols: &[usize], pair: Pair, merged: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(symbols.len());
     let mut at = 0;
-    while let Some(&id) = symbols.cells.get(at) {
-        out.push(id);
-        at += (symbols.len_of)(id);
+    while at < symbols.len() {
+        if at + 1 < symbols.len() && (symbols[at], symbols[at + 1]) == pair {
+            out.push(merged);
+            at += 2;
+        } else {
+            out.push(symbols[at]);
+            at += 1;
+        }
     }
     out
 }

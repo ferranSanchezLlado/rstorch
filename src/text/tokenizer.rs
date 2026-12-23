@@ -514,17 +514,13 @@ impl BpeTokenizer {
 
 impl Tokenizer for BpeTokenizer {
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<usize>> {
-        let mut out = Vec::new();
-        if add_special_tokens && let Some(bos_id) = self.bos_id() {
-            out.push(bos_id);
-        }
-        out.extend(merge::apply(
-            text.bytes().map(byte_id).collect(),
-            &self.rules,
-            |id| self.token_bytes[id].len(),
-        ));
-        if add_special_tokens && let Some(eos_id) = self.eos_id() {
-            out.push(eos_id);
+        let mut out =
+            merge::apply_learned(text.bytes().map(byte_id).collect(), &self.rules, |id| {
+                self.token_bytes[id].len()
+            });
+        if add_special_tokens {
+            out.splice(0..0, self.bos_id());
+            out.extend(self.eos_id());
         }
         Ok(out)
     }
