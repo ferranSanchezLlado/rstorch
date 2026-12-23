@@ -647,7 +647,10 @@ fn encode_threadgroups(
             .extend(resources.iter().map(|buffer| Arc::clone(buffer)));
         open.dispatches += 1;
         #[cfg(test)]
-        INSTRUMENTATION.dispatches.fetch_add(1, Ordering::Relaxed);
+        {
+            INSTRUMENTATION.dispatches.fetch_add(1, Ordering::Relaxed);
+            crate::backend::conformance::coverage::note(|| tests::kernel_name(context, pipeline));
+        }
         if open.dispatches >= COMMIT_THRESHOLD {
             commit_open(&mut submission);
         }

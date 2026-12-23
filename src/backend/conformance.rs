@@ -48,6 +48,8 @@ use crate::layout::Layout;
 use crate::shape::Shape;
 use crate::storage::{CpuStorage, Storage};
 
+pub(crate) mod coverage;
+
 /// Default relative tolerance for float comparisons. Exact for CPU-vs-CPU;
 /// the slack exists for accelerators whose fused-multiply-add ordering
 /// differs from the reference loops.

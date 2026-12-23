@@ -46,6 +46,8 @@ struct PendingValidation {
 
 impl Context {
     fn function(&self, name: &str) -> Result<CudaFunction> {
+        #[cfg(test)]
+        crate::backend::conformance::coverage::note(|| name.to_owned());
         let mut functions = self.functions.lock().map_err(|_| Error::Backend {
             op: "cuda_kernel",
             msg: "CUDA function cache poisoned".to_owned(),
@@ -2178,6 +2180,7 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::conformance;
 
     static HARDWARE_LANE: Mutex<()> = Mutex::new(());
 
@@ -2226,7 +2229,7 @@ mod tests {
         if !hardware_available() {
             return;
         }
-        let report = crate::backend::conformance::run_device(Device::Cuda(0));
+        let report = conformance::run_device(Device::Cuda(0));
         assert!(
             report.skipped.is_empty(),
             "unexpected unsupported rows: {:?}",

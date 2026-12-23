@@ -1,4 +1,7 @@
+use std::collections::BTreeSet;
+
 use super::*;
+use crate::backend::conformance::{self, coverage};
 
 pub(crate) fn adapter_available() -> bool {
     if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
@@ -271,18 +274,53 @@ fn f16_is_native_or_loudly_unsupported() {
     }
 }
 
+/// Every entry point of the modules this adapter compiles.
+fn declared_kernels() -> BTreeSet<String> {
+    let mut sources = vec![SOURCE];
+    if context(0).unwrap().f16_shaders.is_some() {
+        let f16 = [
+            F16_SOURCE,
+            F16_MIXED_SOURCE,
+            F16_OUTPUT_SOURCE,
+            F16_INPUT_SOURCE,
+        ];
+        sources.extend(f16);
+    }
+    coverage::declared(&sources.concat(), "@compute", "fn ")
+}
+
+/// The F32 row kernels come in two versions, and an adapter only ever uses one.
+/// The software adapter in CI runs the serial pair, as does any other under
+/// `RSTORCH_WGPU_SERIAL_ROWS=1`.
+fn unused_row_kernels() -> [(&'static str, &'static str); 2] {
+    if context(0).unwrap().serial_row_kernels {
+        let reason = "this adapter runs the serial version";
+        [("softmax", reason), ("layer_norm", reason)]
+    } else {
+        let reason = "only software adapters run the serial version";
+        [("softmax_serial", reason), ("layer_norm_serial", reason)]
+    }
+}
+
 #[test]
 fn conformance_if_adapter_exists() {
     if !adapter_available() {
         return;
     }
-    let report = crate::backend::conformance::run_device(Device::Wgpu(0));
+    let (report, dispatched) = coverage::during(|| conformance::run_device(Device::Wgpu(0)));
     assert!(
         report.skipped.is_empty(),
         "unexpected unsupported rows: {:?}",
         report.skipped
     );
     report.into_result(Device::Wgpu(0)).unwrap();
+    let mut excused = vec![(
+        "validate_indices",
+        "runs when a selection is empty but its indices are not, and no row is",
+    )];
+    excused.extend(unused_row_kernels());
+    coverage::check(&declared_kernels(), &dispatched, &excused)
+        .unwrap_or_else(|gap| panic!("{gap}"));
 }
 
 /// Two selected elements, the second through index `bad`.

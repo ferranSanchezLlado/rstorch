@@ -749,6 +749,8 @@ impl Context {
         params: &[u32; PARAM_WORDS],
         groups: u32,
     ) -> Result<()> {
+        #[cfg(test)]
+        crate::backend::conformance::coverage::note(|| entry.to_owned());
         let pipeline = self.pipeline(entry);
         let [x, y] = grid(groups);
         // Held through the submission: a batch's parameters and commands must

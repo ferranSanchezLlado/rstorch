@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, atomic::Ordering};
 
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
+use crate::backend::conformance::{self, coverage};
 use crate::backend::{FusedOp, View, dispatch};
 use crate::layout::Layout;
 use crate::nn::{Forward, Linear, Mode, Param};
@@ -105,10 +107,26 @@ fn device_mismatch_names_the_backend_that_was_asked_for() {
     assert_ne!(expected, got);
 }
 
+/// The name of a pipeline taken from the cache, for the coverage gate.
+pub(super) fn kernel_name(context: &super::Context, pipeline: &super::MetalPipelineRef) -> String {
+    let pipelines = context.pipelines.lock().unwrap();
+    let (key, _) = pipelines
+        .iter()
+        .find(|(_, cached)| std::ptr::eq(&****cached, pipeline))
+        .expect("every dispatched pipeline comes from the cache");
+    key.shader_name()
+}
+
+/// Every kernel in the compiled shader library.
+fn declared_kernels() -> BTreeSet<String> {
+    let names = super::context(0).unwrap().library.functionNames();
+    names.iter().map(|name| name.to_string()).collect()
+}
+
 #[test]
 fn required_backend_table_matches_cpu() {
     let Some(_lane) = hardware_lane() else { return };
-    let report = crate::backend::conformance::run_device(METAL);
+    let (report, dispatched) = coverage::during(|| conformance::run_device(METAL));
     eprintln!(
         "Metal conformance: {} matched, {} expected unsupported, {} unexpected skips, {} failed",
         report.matched.len(),
@@ -126,6 +144,49 @@ fn required_backend_table_matches_cpu() {
         "Metal conformance failures:\n{}",
         report.failures.join("\n")
     );
+    let row_kernel = "runs from width 64, and no row is that wide";
+    let missing = "no row has this dtype and layout";
+    let mut excused = vec![
+        ("reduce_parallel_f16", row_kernel),
+        ("reduce_parallel_f32", row_kernel),
+        ("softmax_parallel_f16", row_kernel),
+        ("softmax_parallel_f32", row_kernel),
+        ("layer_norm_parallel_f16", row_kernel),
+        ("layer_norm_parallel_f32", row_kernel),
+        ("layer_norm_backward_parallel_f16", row_kernel),
+        ("layer_norm_backward_parallel_f32", row_kernel),
+        ("conv_input_grad_i64", missing),
+        ("conv_weight_grad_i64", missing),
+        ("pool_backward_i64", missing),
+        ("gather_i64", missing),
+        ("gather_bool", missing),
+        ("gather_last_bool", missing),
+        ("index_select_axis0_f16", missing),
+        ("index_select_axis0_f32", missing),
+        ("index_select_axis0_i64", missing),
+        ("index_select_axis0_bool", missing),
+        (
+            "matmul_tiled_f16",
+            "runs without simdgroup matrices, from size 16",
+        ),
+        (
+            "matmul_tiled_f32",
+            "runs without simdgroup matrices, from size 16",
+        ),
+    ];
+    excused.extend(if super::context(0).unwrap().simdgroup_matrix {
+        [
+            ("matmul_f16", "runs without simdgroup matrices"),
+            ("matmul_f32", "runs without simdgroup matrices"),
+        ]
+    } else {
+        [
+            ("gemm_f16", "needs simdgroup matrices"),
+            ("gemm_f32", "needs simdgroup matrices"),
+        ]
+    });
+    coverage::check(&declared_kernels(), &dispatched, &excused)
+        .unwrap_or_else(|gap| panic!("{gap}"));
 }
 
 /// A dtype this backend cannot honor must be an `Unsupported`, never any
