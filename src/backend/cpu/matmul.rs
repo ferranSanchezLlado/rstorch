@@ -166,29 +166,59 @@ where
 }
 
 /// The f32/f64 path: every batch item is one product of strided matrices.
+///
+/// `Linear` on a batch of sequences multiplies them all by one weight. That is
+/// a single product with the batch folded into its rows, and running it as one
+/// packs the weight once instead of once per item.
 fn matmul_real<T: Real>(lhs: &[T], rhs: &[T], plan: &Plan) -> Vec<T> {
-    let (m, k, n) = (plan.m, plan.k, plan.n);
-    let count: usize = plan.batch.iter().product();
-    let mut out = vec![T::ZERO; count * m * n];
+    let mut d = Dims {
+        m: plan.m,
+        k: plan.k,
+        n: plan.n,
+    };
+    let mut count: usize = plan.batch.iter().product();
+    let mut lhs_m_stride = plan.lhs_m_stride;
+    if let Some(stride) = shared_rhs_row_stride(plan) {
+        d.m *= count;
+        count = 1;
+        lhs_m_stride = stride;
+    }
+    let mut out = vec![T::ZERO; count * d.m * d.n];
     let operands = |batch| {
         let (lhs_base, rhs_base) = batch_bases(plan, batch);
         (
-            Mat::new(&lhs[lhs_base..], plan.lhs_m_stride, plan.lhs_k_stride),
+            Mat::new(&lhs[lhs_base..], lhs_m_stride, plan.lhs_k_stride),
             Mat::new(&rhs[rhs_base..], plan.rhs_k_stride, plan.rhs_n_stride),
         )
     };
-    gemm(
-        Dims { m, k, n },
-        operands,
-        Write::Replace,
-        Threads::Pool,
-        Out {
-            data: &mut out,
-            rs: n,
-            count,
-        },
-    );
+    let target = Out {
+        data: &mut out,
+        rs: d.n,
+        count,
+    };
+    gemm(d, operands, Write::Replace, Threads::Pool, target);
     out
+}
+
+/// If all batch items multiply the same rhs and their lhs rows are evenly
+/// spaced across the whole batch, that spacing.
+fn shared_rhs_row_stride(plan: &Plan) -> Option<usize> {
+    let mut rows = (plan.m, plan.lhs_m_stride);
+    for (axis, &len) in plan.batch.iter().enumerate().rev() {
+        // An axis of length one contributes no rows, whatever its stride.
+        if len == 1 {
+            continue;
+        }
+        let stride = plan.lhs_batch_strides[axis];
+        if rows.0 == 1 {
+            rows = (1, stride);
+        }
+        if plan.rhs_batch_strides[axis] != 0 || stride != rows.0 * rows.1 {
+            return None;
+        }
+        rows.0 *= len;
+    }
+    Some(rows.1)
 }
 
 /// Generic batched matmul accumulating each inner product in `E::Acc` and
