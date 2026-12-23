@@ -82,11 +82,10 @@ fn concat_values(
         // No elements to move: allocate the (empty) buffer and be done. This
         // also covers a zero-sized axis anywhere in `out_dims`. An empty part
         // can still be the result of a failed bounds check.
-        let mut storage = backend.full(0, dtype, 0.0)?;
-        for part in parts {
-            backend.inherit_checks(&mut storage, part.storage())?;
-        }
-        return Ok(Tensor::from_parts(storage, layout));
+        let empty = Tensor::from_parts(backend.full(0, dtype, 0.0)?, layout);
+        return parts
+            .iter()
+            .try_fold(empty, |empty, part| empty.inheriting_checks(part));
     }
 
     // Dense CPU inputs can be assembled in one allocation. The generic

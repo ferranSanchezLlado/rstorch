@@ -1233,13 +1233,22 @@ impl BackendOps for WgpuBackend {
         )
     }
 
-    fn inherit_checks(&self, dst: &mut Storage, src: &Storage) -> Result<()> {
-        if let (Storage::Wgpu(target), Storage::Wgpu(source)) = (dst, src) {
-            target.validations = target
-                .context
-                .depend_on(&[&target.validations, &source.validations])?;
+    fn inherit_checks(&self, value: &Storage, source: &Storage) -> Result<Option<Storage>> {
+        let (Storage::Wgpu(value), Storage::Wgpu(source)) = (value, source) else {
+            return Ok(None);
+        };
+        // Another adapter's checks were settled when the data left it.
+        if source.validations.is_empty()
+            || Arc::ptr_eq(&value.validations, &source.validations)
+            || !Arc::ptr_eq(&value.context, &source.context)
+        {
+            return Ok(None);
         }
-        Ok(())
+        let checks = [&source.validations, &value.validations];
+        Ok(Some(Storage::Wgpu(WgpuStorage {
+            validations: value.context.depend_on(&checks)?,
+            ..value.clone()
+        })))
     }
 
     fn copy_into(&self, src: View<'_>, dst: &mut Storage, dst_layout: &Layout) -> Result<()> {
@@ -1555,9 +1564,11 @@ impl BackendOps for WgpuBackend {
             .product();
         if count == 0 {
             let identity = f64::from(u8::from(op == ReduceOp::Prod));
-            let mut filled = self.full(len, dtype, identity)?;
-            self.inherit_checks(&mut filled, x.storage())?;
-            return Ok(filled);
+            let filled = self.full(len, dtype, identity)?;
+            // The values do not depend on the input, but whether they are a
+            // valid result does.
+            let checked = self.inherit_checks(&filled, x.storage())?;
+            return Ok(checked.unwrap_or(filled));
         }
         let mut p = [0; 64];
         p[2] = match op {

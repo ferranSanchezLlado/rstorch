@@ -62,6 +62,19 @@ impl Tensor {
         }))
     }
 
+    /// This untraced value, reporting `source`'s deferred bounds checks as its
+    /// own when read (see `BackendOps::inherit_checks`).
+    pub(crate) fn inheriting_checks(self, source: &Tensor) -> Result<Tensor> {
+        debug_assert!(self.node().is_none());
+        let backend = dispatch::backend(self.device());
+        Ok(
+            match backend.inherit_checks(self.storage(), source.storage())? {
+                Some(storage) => Tensor::from_parts(storage, self.layout().clone()),
+                None => self,
+            },
+        )
+    }
+
     /// Build a tensor from parts **with** an autograd node (used by the
     /// [`record`](crate::autograd::record) engine).
     pub(crate) fn from_parts_traced(

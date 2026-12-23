@@ -456,6 +456,36 @@ fn a_bad_index_is_reported_under_the_operation_name_for_every_dtype() -> Result<
     Ok(())
 }
 
+/// A step taken on a bad index leaves the parameters unusable, not merely
+/// unread: every read says so, until good values replace them.
+#[test]
+fn a_failed_check_stays_with_the_parameters_it_updated() -> Result<()> {
+    use crate::nn::{Embedding, Forward as _, Mode, ModuleExt as _};
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let mut table = Embedding::new(3, 2, &device, &mut crate::Rng::seed(1))?;
+    let good = table.state_dict()?;
+    let ids = crate::Tensor::from_vec(vec![0i64, 7], [2], &device)?;
+    let grads = table.forward(&ids, Mode::TRAIN)?.sum_all()?.backward()?;
+    crate::optim::Sgd::new(0.1).step(&mut table, grads)?;
+    let read = |table: &Embedding| {
+        let state = table.state_dict().unwrap();
+        state.get("weight").unwrap().to_vec::<f32>()
+    };
+    for _ in 0..2 {
+        let error = read(&table).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "index_select: index 7 out of bounds for axis 0 of size 3"
+        );
+    }
+    table.load_state_dict(&good)?;
+    assert!(read(&table).is_ok());
+    Ok(())
+}
+
 /// A loop that never reads its result back must not accumulate checks.
 #[test]
 fn unread_bounds_checks_stay_bounded() -> Result<()> {

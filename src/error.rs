@@ -31,7 +31,9 @@
 //! immediately, while Metal, CUDA and WGPU validate on device and collect the
 //! verdict at the next host boundary, so the error arrives from the following
 //! transfer. No wrong value is observable in between — the host cannot see a
-//! result without passing the check.
+//! result without passing the check. Parameters updated in between were computed
+//! from invalid values: restore them, as
+//! [`Device::synchronize`](crate::Device::synchronize) explains.
 //!
 //! Variant set ownership: this initial set is
 //! deliberately small; later additions are appends. The enum is

@@ -181,8 +181,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   instead of panicking as well.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
-- On WGPU, gradients of `cross_entropy` report an out-of-range label, as the
-  loss does, so a bad batch cannot update parameters unnoticed.
+- On WGPU, every gradient reports an out-of-range index or class label behind
+  the value it was computed from, whether or not it depends on what was
+  selected, so a bad batch cannot update parameters unnoticed.
 
 ## [1.0.0] - 2026-09-07
 

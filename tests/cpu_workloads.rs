@@ -19,6 +19,6 @@ fn transformer_matches_cpu() -> Result<()> {
 }
 
 #[test]
-fn bad_labels_are_reported() {
-    workloads::bad_labels_are_reported(&DEVICE);
+fn bad_indices_are_reported() {
+    workloads::bad_indices_are_reported(&DEVICE);
 }

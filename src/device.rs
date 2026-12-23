@@ -113,6 +113,13 @@ impl Device {
     /// read here, and it surfaces at the host read of the tensor that carries
     /// it instead.
     ///
+    /// A deferred failure can arrive after an optimizer step has already used
+    /// the invalid values. Metal and CUDA report it once. On WGPU it stays with
+    /// every parameter the step updated, and each read of them names the
+    /// failed operation again until good values are loaded in their place.
+    /// Reading the loss before the step keeps a bad batch out of the model on
+    /// every device.
+    ///
     /// # Examples
     ///
     /// ```

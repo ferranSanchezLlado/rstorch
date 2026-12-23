@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use rstorch::BackwardOptions;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
 
@@ -204,23 +205,76 @@ fn run_transformer(device: &Device) -> Result<Trace> {
     Ok(trace)
 }
 
-/// Takes one optimizer step on a batch with an out-of-range label, then reads
-/// `target` of the result: the loss, or one parameter.
-fn step_on_a_bad_label(device: &Device, ignore: bool, target: Option<&str>) -> Result<()> {
+/// Where an out-of-range index enters a training step.
+#[derive(Clone, Copy, Debug)]
+enum BadIndex {
+    Label,
+    LabelBesideIgnored,
+    /// In a term of the loss that no gradient depends on.
+    AddedTerm,
+    /// The same, multiplied by zero first.
+    ZeroedTerm,
+    /// The same, with the backward pass started from an explicit cotangent.
+    AddedTermWithCotangent,
+    /// In the explicit cotangent, so the loss itself is fine.
+    Cotangent,
+    /// Beside an op whose backward rule ignores the cotangent it is given.
+    BesideConstantRule,
+}
+
+/// Takes one optimizer step that involves index 7 of an axis of three, then
+/// reads `target` of the result: the loss, or one parameter.
+fn step_on_a_bad_index(device: &Device, case: BadIndex, target: Option<&str>) -> Result<()> {
     let mut rng = Rng::seed(3);
     let mut model = Mlp {
         fc1: Linear::new(4, 5, device, &mut rng)?,
         fc2: Linear::new(5, 3, device, &mut rng)?,
     };
     let x = Tensor::ones([3, 4], DType::F32, device)?;
-    let y = Tensor::from_vec(vec![0i64, 7, 2], [3], device)?;
+    let indices = Tensor::from_vec(vec![0i64, 7, 2], [3], device)?;
+    let table = Tensor::ones([3, 3], DType::F32, device)?;
+    let selected = || table.index_select(0, &indices);
     let logits = model.forward(&x, Mode::TRAIN)?;
-    let loss = if ignore {
-        logits.cross_entropy_ignore_index(&y, 0)?
-    } else {
-        logits.cross_entropy(&y)?
+    let with = |cotangent| BackwardOptions::new().with_cotangent(cotangent);
+    let (loss, grads) = match case {
+        BadIndex::Label | BadIndex::LabelBesideIgnored => {
+            let loss = match case {
+                BadIndex::Label => logits.cross_entropy(&indices)?,
+                _ => logits.cross_entropy_ignore_index(&indices, 0)?,
+            };
+            let grads = loss.backward()?;
+            (loss, grads)
+        }
+        BadIndex::AddedTerm => {
+            let loss = logits.add(&selected()?)?.mean_all()?;
+            let grads = loss.backward()?;
+            (loss, grads)
+        }
+        BadIndex::ZeroedTerm => {
+            let zeroed = selected()?.mul_scalar(0.0)?;
+            let loss = logits.add(&zeroed)?.mean_all()?;
+            (loss.clone(), loss.into_backward()?)
+        }
+        BadIndex::AddedTermWithCotangent => {
+            let output = logits.add(&selected()?)?;
+            let grads = output.backward_with(&with(table.clone()))?;
+            (output.mean_all()?, grads)
+        }
+        BadIndex::Cotangent => {
+            let grads = logits.into_backward_with(&with(selected()?))?;
+            (Tensor::zeros((), DType::F32, device)?, grads)
+        }
+        BadIndex::BesideConstantRule => {
+            let constant = table.clone();
+            let flat = Tensor::with_gradient("constant", &logits, &[&logits], move |_, _| {
+                Ok(vec![Some(constant.clone())])
+            })?;
+            let loss = flat.add(&selected()?)?.mean_all()?;
+            let grads = loss.backward()?;
+            (loss, grads)
+        }
     };
-    AdamW::new(0.01, 0.01).step(&mut model, loss.backward()?)?;
+    AdamW::new(0.01, 0.01).step(&mut model, grads)?;
     match target {
         None => loss.item().map(drop),
         Some(path) => {
@@ -230,12 +284,22 @@ fn step_on_a_bad_label(device: &Device, ignore: bool, target: Option<&str>) -> R
     }
 }
 
-/// A label no class has must not train anything silently. Devices may notice it
-/// late, but no later than the first read of the loss or of any parameter it
-/// updated, and as the same kind of error.
-pub(crate) fn bad_labels_are_reported(device: &Device) {
+/// An index out of range must not train anything silently, whether or not the
+/// gradients depend on what it selected. Devices may notice it late, but no
+/// later than the first read of the loss or of any updated parameter, and as
+/// the same kind of error.
+pub(crate) fn bad_indices_are_reported(device: &Device) {
     let _exclusive = exclusive();
-    for ignore in [false, true] {
+    let mut missed = Vec::new();
+    for case in [
+        BadIndex::Label,
+        BadIndex::LabelBesideIgnored,
+        BadIndex::AddedTerm,
+        BadIndex::ZeroedTerm,
+        BadIndex::AddedTermWithCotangent,
+        BadIndex::Cotangent,
+        BadIndex::BesideConstantRule,
+    ] {
         for target in [
             None,
             Some("fc1.weight"),
@@ -243,15 +307,20 @@ pub(crate) fn bad_labels_are_reported(device: &Device) {
             Some("fc2.weight"),
             Some("fc2.bias"),
         ] {
+            if target.is_none() && matches!(case, BadIndex::Cotangent) {
+                continue;
+            }
             for device in [&Device::Cpu, device] {
-                let result = step_on_a_bad_label(device, ignore, target);
-                assert!(
-                    matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })),
-                    "{device}, ignore {ignore}, first read of {target:?}: {result:?}"
-                );
+                let result = step_on_a_bad_index(device, case, target);
+                if !matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })) {
+                    missed.push(format!(
+                        "{device}: {case:?}, reading {target:?}: {result:?}"
+                    ));
+                }
             }
         }
     }
+    assert!(missed.is_empty(), "not reported:\n{}", missed.join("\n"));
 }
 
 /// Some backends collect failed bounds checks per device, so whichever test
