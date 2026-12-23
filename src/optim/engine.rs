@@ -425,6 +425,11 @@ impl<R: Rule> Engine<R> {
     /// ends would double the optimizer's memory for the sake of a module that
     /// breaks [`Module`]'s contract.
     ///
+    /// A panic in the third walk (a thread pool that cannot start, a module's own
+    /// code) leaves the same thing behind as an error there: parameters it had
+    /// reached are updated, state and clocks included, and the one it was at and
+    /// all later ones are as they were before the step.
+    ///
     /// `steps` advances only once the whole walk has succeeded, so a rejected
     /// step leaves the schedule and the model agreeing about how far the run got.
     ///
@@ -738,6 +743,9 @@ fn unstable_walk(op: &'static str, path: &str) -> Error {
 /// are written in place. One that is shared (a checkpoint being written may hold
 /// it) is replaced by an advanced copy instead. `weights` itself is never
 /// written: clones of a parameter and live graphs keep the value they captured.
+///
+/// An error or a panic leaves `state` as it was. The kernel's loops cannot panic;
+/// what can is entering a thread pool that fails to start, before they run.
 pub(crate) fn step_on_cpu(
     op: FusedOp,
     weights: &Tensor,
@@ -747,22 +755,56 @@ pub(crate) fn step_on_cpu(
 ) -> Result<Tensor> {
     let (param, grad) = (weights.ready_view()?, grad.ready_view()?);
     let dense = Layout::contiguous(weights.shape().clone())?;
-    // Everything fallible comes first: from here to the end `state` holds
-    // stand-ins, so that the buffers below are the only handles to theirs.
-    for tensor in state.iter_mut() {
-        let ready = tensor.contiguous()?.storage().ready()?.clone();
-        **tensor = Tensor::from_parts(ready, dense.clone());
+    let mut lent = Lent::new(state, weights, &dense)?;
+    let next = optimizer_step_in_place(op, param, grad, &mut lent.buffers, scalars)?;
+    drop(lent);
+    Ok(Tensor::from_parts(next, dense))
+}
+
+/// The buffers of some optimizer state, taken out of their tensors so that these
+/// are the only handles to them.
+///
+/// Dropping it puts them back, whatever they hold by then. That happens on
+/// success, on an error and while a panic unwinds, so state that outlives a step
+/// is never left with the stand-ins.
+struct Lent<'a, 'b> {
+    state: &'a mut [&'b mut Tensor],
+    dense: &'a Layout,
+    buffers: Vec<Storage>,
+}
+
+impl<'a, 'b> Lent<'a, 'b> {
+    fn new(
+        state: &'a mut [&'b mut Tensor],
+        stand_in: &Tensor,
+        dense: &'a Layout,
+    ) -> Result<Lent<'a, 'b>> {
+        // Everything fallible comes before the first tensor is emptied.
+        for tensor in state.iter_mut() {
+            let ready = tensor.contiguous()?.storage().ready()?.clone();
+            **tensor = Tensor::from_parts(ready, dense.clone());
+        }
+        let buffers = state
+            .iter_mut()
+            .map(|tensor| {
+                let emptied = std::mem::replace(*tensor, stand_in.clone());
+                emptied.storage().clone()
+            })
+            .collect();
+        Ok(Lent {
+            state,
+            dense,
+            buffers,
+        })
     }
-    let mut buffers = Vec::with_capacity(state.len());
-    for tensor in state.iter_mut() {
-        let owned = std::mem::replace(*tensor, weights.clone());
-        buffers.push(owned.storage().clone());
+}
+
+impl Drop for Lent<'_, '_> {
+    fn drop(&mut self) {
+        for (tensor, buffer) in self.state.iter_mut().zip(self.buffers.drain(..)) {
+            **tensor = Tensor::from_parts(buffer, self.dense.clone());
+        }
     }
-    let next = optimizer_step_in_place(op, param, grad, &mut buffers, scalars);
-    for (tensor, buffer) in state.iter_mut().zip(buffers) {
-        **tensor = Tensor::from_parts(buffer, dense.clone());
-    }
-    Ok(Tensor::from_parts(next?, dense))
 }
 
 /// Re-attach the `count` storages a fused optimizer kernel returned to tensors
@@ -1160,6 +1202,57 @@ mod tests {
             check_state_is_advanced_in_place(|| Adam::new(0.1).weight_decay(0.1).engine, dtype);
             check_state_is_advanced_in_place(|| AdamW::new(0.1, 0.1).engine, dtype);
         }
+    }
+
+    #[test]
+    fn a_panic_returns_the_state_that_was_lent() {
+        let (mut m, mut v) = (t(&[3.0, 4.0]), t(&[5.0, 6.0]));
+        let (weights, dense) = (t(&[1.0, 2.0]), Layout::contiguous([2]).unwrap());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = &mut [&mut m, &mut v];
+            let _lent = Lent::new(state, &weights, &dense).unwrap();
+            panic!("mid-step");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(m.to_vec::<f32>().unwrap(), vec![3.0, 4.0]);
+        assert_eq!(v.to_vec::<f32>().unwrap(), vec![5.0, 6.0]);
+    }
+
+    /// An empty view can start past the end of its storage.
+    #[test]
+    fn an_empty_parameter_steps_like_any_other() {
+        #[derive(rstorch::Module)]
+        struct Two {
+            w: Param,
+            other: Param,
+        }
+        fn check<R: Rule>(mut opt: Engine<R>) {
+            let empty = Tensor::zeros([2, 3], DType::F32, &CPU)
+                .and_then(|x| x.narrow(0, 2, 0)?.narrow(1, 1, 1)?.reshape([0]))
+                .unwrap();
+            assert!(empty.layout().offset() > empty.storage().len());
+            let mut alone = One {
+                w: Param::new(empty.clone()),
+            };
+            let mut beside = Two {
+                w: Param::new(t(&[1.0, 2.0])),
+                other: Param::new(empty),
+            };
+            for step in 1..=3 {
+                let loss = alone.w.get(Mode::TRAIN).sum_all().unwrap();
+                opt.step(&mut alone, loss.backward().unwrap()).unwrap();
+                assert_eq!(opt.param_steps(&alone.w), step);
+                let sum = |p: &Param| p.get(Mode::TRAIN).sum_all().unwrap();
+                let loss = sum(&beside.w).add(&sum(&beside.other)).unwrap();
+                opt.step(&mut beside, loss.backward().unwrap()).unwrap();
+                assert_eq!(opt.param_steps(&beside.w), step);
+                assert_eq!(opt.param_steps(&beside.other), step);
+            }
+            assert!(alone.w.value().to_vec::<f32>().unwrap().is_empty());
+        }
+        check(Sgd::new(0.1).engine);
+        check(Sgd::new(0.1).momentum(0.9).engine);
+        check(AdamW::new(0.1, 0.1).engine);
     }
 
     /// The kernel validates again what planning already did. Should it refuse,
