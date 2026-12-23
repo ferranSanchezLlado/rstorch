@@ -6,6 +6,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rstorch::lazy::{Fusion, set_fusion};
+use rstorch::persist::{HostTensor, Limits, LoadOptions, WeightImporter, save_safetensors};
 use rstorch::prelude::*;
 use rstorch::testing::{CountingAllocator, allocation_stats, reset_allocation_stats};
 
@@ -124,4 +125,48 @@ fn extending_a_long_cache_allocates_for_the_new_rows_only() {
     let peak = peak_of(|| model.prefill(&next, &mut cache, Mode::EVAL).unwrap());
     assert_eq!(cache.len(), CONTEXT);
     assert!(peak < CONTEXT * CONTEXT / 2, "{peak} bytes for two tokens");
+}
+
+/// Casting a weight while importing it needs the source and the result, and
+/// loading the result into the model a second copy of it. Nothing more, or a
+/// large embedding does not fit.
+#[test]
+fn an_imported_cast_holds_one_copy_of_each_side() {
+    #[derive(Module)]
+    struct One {
+        weight: Param,
+    }
+
+    let _serial = serial();
+    const ELEMENTS: usize = 1 << 20;
+    let zeros = |dtype| Tensor::zeros([ELEMENTS], dtype, &Device::Cpu).unwrap();
+    let name = format!("rstorch-import-peak-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    for (from, to) in [
+        (DType::BF16, DType::F32),
+        (DType::F32, DType::F16),
+        (DType::F64, DType::F32),
+    ] {
+        let host = HostTensor::from_tensor(&zeros(from)).unwrap();
+        let tensors = [("weight".to_string(), host)].into();
+        save_safetensors(&path, &tensors, &Limits::default()).unwrap();
+        drop(tensors);
+        let mut model = One {
+            weight: Param::new(zeros(to)),
+        };
+        let importer = WeightImporter::new(&path).cast_floats();
+        let peak = peak_of(|| {
+            importer
+                .load_into(&mut model, &LoadOptions::strict())
+                .unwrap()
+        });
+
+        let [source, result] = [from, to].map(|dtype| ELEMENTS * dtype.size_in_bytes());
+        let needed = (source + result).max(2 * result);
+        assert!(
+            peak < needed + HARNESS_NOISE,
+            "{from} to {to}: {peak} bytes at peak, {needed} needed"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
 }

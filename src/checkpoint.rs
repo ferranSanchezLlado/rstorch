@@ -15,7 +15,7 @@
 use half::{bf16, f16};
 
 use crate::device::Device;
-use crate::dtype::DType;
+use crate::dtype::{DType, bf16_from_f64, f16_from_f64};
 use crate::error::Result;
 use crate::persist::HostTensor;
 use crate::tensor::Tensor;
@@ -83,14 +83,43 @@ impl HostTensor {
     /// are floats, so a float never becomes an integer (or the reverse) by
     /// accident.
     ///
-    /// Done on the CPU backend, the only one that casts every pair.
-    pub(crate) fn cast_float(self, to: DType) -> Result<HostTensor> {
+    /// Rounds as [`Tensor::to_dtype`] does, but straight from bytes to bytes:
+    /// going through a tensor would hold several more copies of a weight that
+    /// may barely fit.
+    pub(crate) fn cast_float(&self, to: DType) -> Result<HostTensor> {
         if self.dtype() == to || !self.dtype().is_float() || !to.is_float() {
-            return Ok(self);
+            return Ok(self.clone());
         }
-        let tensor = self.to_tensor(&Device::Cpu)?;
-        drop(self); // the cast makes copies of its own
-        HostTensor::from_tensor(&tensor.to_dtype(to)?)
+        // `f64` represents every value of the narrower floats exactly.
+        let bytes = match self.dtype() {
+            DType::F16 => cast_bytes(self.bytes(), |b| f16::from_le_bytes(b).to_f64(), to),
+            DType::BF16 => cast_bytes(self.bytes(), |b| bf16::from_le_bytes(b).to_f64(), to),
+            DType::F32 => cast_bytes(self.bytes(), |b| f64::from(f32::from_le_bytes(b)), to),
+            DType::F64 => cast_bytes(self.bytes(), f64::from_le_bytes, to),
+            DType::I64 | DType::Bool => unreachable!("checked to be a float dtype"),
+        };
+        HostTensor::from_bytes(to, self.dims().to_vec(), bytes)
+    }
+}
+
+fn cast_bytes<const N: usize>(bytes: &[u8], widen: impl Fn([u8; N]) -> f64, to: DType) -> Vec<u8> {
+    fn map<const N: usize, const M: usize>(
+        bytes: &[u8],
+        f: impl Fn([u8; N]) -> [u8; M],
+    ) -> Vec<u8> {
+        let elements = bytes.as_chunks::<N>().0;
+        let mut out = Vec::with_capacity(elements.len() * M);
+        for &element in elements {
+            out.extend_from_slice(&f(element));
+        }
+        out
+    }
+    match to {
+        DType::F16 => map(bytes, |b| f16_from_f64(widen(b)).to_le_bytes()),
+        DType::BF16 => map(bytes, |b| bf16_from_f64(widen(b)).to_le_bytes()),
+        DType::F32 => map(bytes, |b| (widen(b) as f32).to_le_bytes()),
+        DType::F64 => map(bytes, |b| widen(b).to_le_bytes()),
+        DType::I64 | DType::Bool => unreachable!("checked to be a float dtype"),
     }
 }
 
