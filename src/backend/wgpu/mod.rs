@@ -1234,12 +1234,20 @@ impl BackendOps for WgpuBackend {
     }
 
     fn inherit_checks(&self, value: &Storage, source: &Storage) -> Result<Option<Storage>> {
-        let (Storage::Wgpu(value), Storage::Wgpu(source)) = (value, source) else {
+        // A deferred expression has no checks of its own until it has run.
+        // Nothing fuses on this backend, so running `source` now costs what it
+        // would later; `value` stays deferred unless there is a check to add.
+        let Storage::Wgpu(source) = source.ready()? else {
+            return Ok(None);
+        };
+        if source.validations.is_empty() {
+            return Ok(None);
+        }
+        let Storage::Wgpu(value) = value.ready()? else {
             return Ok(None);
         };
         // Another adapter's checks were settled when the data left it.
-        if source.validations.is_empty()
-            || Arc::ptr_eq(&value.validations, &source.validations)
+        if Arc::ptr_eq(&value.validations, &source.validations)
             || !Arc::ptr_eq(&value.context, &source.context)
         {
             return Ok(None);

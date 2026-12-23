@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rstorch::BackwardOptions;
+use rstorch::lazy::set_fusion;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
 
@@ -77,7 +78,14 @@ fn assert_matches_cpu(run: impl Fn(&Device) -> Result<Trace>, device: &Device) -
         "the reference run does not learn: {:?}",
         cpu.losses
     );
-    let got = run(device)?;
+    for fusion in [false, true] {
+        let _fusion = set_fusion(fusion);
+        assert_same_trace(&cpu, &run(device)?);
+    }
+    Ok(())
+}
+
+fn assert_same_trace(cpu: &Trace, got: &Trace) {
     assert_close("losses", &cpu.losses, &got.losses);
     assert_close("metrics", &cpu.metrics, &got.metrics);
     for (kind, cpu, got) in [
@@ -91,7 +99,6 @@ fn assert_matches_cpu(run: impl Fn(&Device) -> Result<Trace>, device: &Device) -
             }
         }
     }
-    Ok(())
 }
 
 #[derive(Module)]
@@ -311,11 +318,14 @@ pub(crate) fn bad_indices_are_reported(device: &Device) {
                 continue;
             }
             for device in [&Device::Cpu, device] {
-                let result = step_on_a_bad_index(device, case, target);
-                if !matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })) {
-                    missed.push(format!(
-                        "{device}: {case:?}, reading {target:?}: {result:?}"
-                    ));
+                for fusion in [false, true] {
+                    let _fusion = set_fusion(fusion);
+                    let result = step_on_a_bad_index(device, case, target);
+                    if !matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })) {
+                        missed.push(format!(
+                            "{device}, fusion {fusion}: {case:?}, reading {target:?}: {result:?}"
+                        ));
+                    }
                 }
             }
         }
