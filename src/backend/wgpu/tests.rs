@@ -884,15 +884,16 @@ fn work_estimates_count_the_inner_loop() {
     }
     assert_eq!(estimated_work("binary", &params), 10);
 
-    // batch 2, 3 -> 5 channels, 7 x 7 kernel, 11 x 13 output.
+    // batch 2, 3 -> 5 channels, 7 x 7 kernel, 11 x 13 output, stride 2 x 3.
     params[3..8].copy_from_slice(&[2, 3, 17, 19, 5]);
     params[14..18].copy_from_slice(&[7, 7, 11, 13]);
+    params[22..24].copy_from_slice(&[2, 3]);
     for (op, inner) in [
         (0, 3 * 49),
         (1, 49),
-        (3, 5 * 49 * 143),
+        (3, 5 * 49),
         (4, 2 * 143),
-        (5, 49 * 143),
+        (5, 49 * 4 * 3),
     ] {
         params[2] = op;
         assert_eq!(estimated_work("conv", &params), 10 * inner, "conv op {op}");

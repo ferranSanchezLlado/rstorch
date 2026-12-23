@@ -170,6 +170,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - WGPU records operations into batches and submits them together, instead of
   one submission per operation. A chain of 600 small operations runs about
   thirteen times faster.
+- The gradients of `conv2d` with respect to its input and of max and average
+  pooling on WGPU visit only the windows over each input element. They used to
+  try every output position, so their cost grew with the square of the image: on
+  a 56x56 image the convolution's is over 100x faster. Results are unchanged.
 
 ### Fixed
 

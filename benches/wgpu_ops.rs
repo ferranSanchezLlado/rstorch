@@ -133,6 +133,32 @@ fn bench_device(c: &mut Criterion, device: Device) {
         });
     });
 
+    // The image doubles along each side: time per pixel should not change.
+    for side in [28usize, 56] {
+        let image = tensor(&[16, 16, side, side], &device).traced().unwrap();
+        group.bench_function(
+            format!("conv2d_input_grad/16x16x{side}x{side}_16x3x3"),
+            |bench| {
+                let weight = tensor(&[16, 16, 3, 3], &device);
+                bench.iter(|| {
+                    let y = image.conv2d(&weight, (1, 1), (1, 1), (1, 1)).unwrap();
+                    let grads = y.sum_all().unwrap().backward().unwrap();
+                    finish(grads.wrt_input(&image).unwrap());
+                });
+            },
+        );
+        group.bench_function(
+            format!("max_pool2d_backward/16x16x{side}x{side}_2x2"),
+            |bench| {
+                bench.iter(|| {
+                    let y = image.max_pool2d((2, 2), (2, 2), (0, 0)).unwrap();
+                    let grads = y.sum_all().unwrap().backward().unwrap();
+                    finish(grads.wrt_input(&image).unwrap());
+                });
+            },
+        );
+    }
+
     let f16_supported = Tensor::from_vec(vec![f16::ONE], [1], &device).is_ok();
     if f16_supported {
         let a16 = a.to_dtype(DType::F16).unwrap();

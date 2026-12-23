@@ -950,13 +950,17 @@ fn estimated_work(entry: &str, params: &[u32; PARAM_WORDS]) -> u64 {
         // Long division, a bit at a time.
         "i64_binary" | "i64_binary_scalar" if params[2] == 3 => product(&[0]).saturating_mul(64),
         // Slots: 3 batch, 4 input channels, 7 output channels, 14-15 kernel
-        // size, 16-17 output size.
+        // size, 16-17 output size, 22-23 stride.
         "conv" => match params[2] {
             0 => product(&[0, 4, 14, 15]),
             1 | 2 => product(&[0, 14, 15]),
-            3 => product(&[0, 7, 14, 15, 16, 17]),
+            3 => product(&[0, 7, 14, 15]),
             4 => product(&[0, 3, 16, 17]),
-            _ => product(&[0, 14, 15, 16, 17]),
+            // Every window over an element, and all of each.
+            _ => [(14, 22), (15, 23)]
+                .iter()
+                .map(|&(kernel, stride)| u64::from(params[kernel].div_ceil(params[stride].max(1))))
+                .fold(product(&[0, 14, 15]), u64::saturating_mul),
         },
         "validate_indices" => product(&[1]),
         "first_bad_index" => 1,
