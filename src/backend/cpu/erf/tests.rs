@@ -56,14 +56,32 @@ fn gelu_keeps_its_digits_in_the_lower_tail() {
         assert!(off(gelu(x)) < 1e-13, "gelu({x}) = {:e}", gelu(x));
         assert!(off(gelu_narrow(x)) < 1e-9, "{x}: {:e}", gelu_narrow(x));
     }
+    // -7.9e-324, whose `exp(-x²/2)` has underflowed most of the way.
+    assert_eq!(gelu(-38.55), -f64::from_bits(2));
     assert_eq!(gelu_narrow(-40.0) as f32, 0.0);
+    assert!(gelu(f64::NEG_INFINITY).is_nan(), "0 · ∞");
     assert_eq!(gelu_narrow(f64::INFINITY), f64::INFINITY);
     assert!(gelu_narrow(f64::NAN).is_nan());
 }
 
 #[test]
 fn the_table_changes_no_f32() {
-    let edges = [0.0, -0.0, f32::MIN_POSITIVE, 1e-20, 1.0, -3.0, 8.485_281];
+    // Among these are the six values the table alone rounds the other way.
+    let edges = [
+        0.0,
+        -0.0,
+        f32::MIN_POSITIVE,
+        1e-20,
+        1.0,
+        -3.0,
+        8.485_281,
+        -2.105_740_5e-5,
+        -2.748_242,
+        0.006_683_667,
+        -0.006_683_667,
+        0.015_418_678,
+        -0.015_418_678,
+    ];
     let near = edges
         .iter()
         .flat_map(|v| (v.to_bits().saturating_sub(300)..v.to_bits() + 300).map(f32::from_bits));
@@ -92,20 +110,23 @@ fn ulps(got: f32, want: f64) -> f64 {
 }
 
 #[test]
-fn f32_gelu_is_correctly_rounded_in_the_lower_tail() {
+fn f32_gelu_is_the_definition_rounded_in_the_lower_tail() {
     let (mut worst, mut worst_cancelling) = (0.0f64, 0.0f64);
     // The bit patterns of -3 and -16 bound the tail; past it the result is -0.
-    for bits in ((-3.0f32).to_bits()..(-16.0f32).to_bits()).step_by(211) {
+    let sampled = ((-3.0f32).to_bits()..(-16.0f32).to_bits()).step_by(211);
+    // Where polynomials this short, stretched to -10.5, rounded the wrong way.
+    for bits in sampled.chain([0xc129_a482]) {
         let x = f32::from_bits(bits);
         let want = gelu(f64::from(x));
-        let error = ulps(gelu_narrow(f64::from(x)) as f32, want);
-        let before = ulps(cancelling(f64::from(x)) as f32, want);
-        assert!(error <= before, "gelu({x}): {error} ulp, was {before}");
-        worst = worst.max(error);
-        worst_cancelling = worst_cancelling.max(before);
+        let got = gelu_narrow(f64::from(x)) as f32;
+        assert_eq!(got.to_bits(), (want as f32).to_bits(), "gelu({x})");
+        worst = worst.max(ulps(got, want));
+        worst_cancelling = worst_cancelling.max(ulps(cancelling(f64::from(x)) as f32, want));
     }
-    eprintln!("worst error {worst} ulp, {worst_cancelling} ulp if the sum cancels");
-    assert!(worst < 0.51 && worst_cancelling > 1e6);
+    assert!(worst <= 0.5 && worst_cancelling > 1e6);
+    // From 85-digit arithmetic.
+    let x = f64::from(f32::from_bits(0xc129_a482));
+    assert_eq!((gelu_narrow(x) as f32).to_bits(), 0x963e_10d5);
 }
 
 /// The lazy executor evaluates the reduced dtypes with the `f64` definitions.
