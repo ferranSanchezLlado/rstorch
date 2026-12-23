@@ -104,12 +104,23 @@ where
     ///
     /// If the operating system refuses to start a thread.
     pub fn batches_for_epoch(&self, epoch: u64) -> PrefetchBatches<D::Batch> {
+        self.batches_from(epoch, 0)
+    }
+
+    /// The batches of epoch `epoch` from batch number `batch` on, as
+    /// [`DataLoader::batches_from`]. No thread builds the ones before.
+    ///
+    /// # Panics
+    ///
+    /// If the operating system refuses to start a thread.
+    pub fn batches_from(&self, epoch: u64, batch: usize) -> PrefetchBatches<D::Batch> {
         let plan = Arc::new(self.loader.plan(epoch));
         let total = plan.num_batches();
+        let first = batch.min(total);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                claimed: 0,
-                taken: 0,
+                claimed: first,
+                taken: first,
                 stopped: false,
                 ready: BTreeMap::new(),
             }),
@@ -123,7 +134,7 @@ where
             total,
             workers: Vec::new(),
         };
-        for worker in 0..self.workers.min(self.depth).min(total) {
+        for worker in 0..self.workers.min(self.depth).min(total - first) {
             let dataset = Arc::clone(self.loader.dataset());
             let (plan, shared, depth) = (Arc::clone(&plan), Arc::clone(&shared), self.depth);
             let handle = std::thread::Builder::new()
@@ -195,7 +206,12 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
                 "the dataset panicked while building batch {number}: {message}"
             )))
         });
-        shared.lock().ready.insert(number, batch);
+        let mut state = shared.lock();
+        // The consumer may have skipped this batch while it was being built.
+        if number >= state.taken {
+            state.ready.insert(number, batch);
+        }
+        drop(state);
         shared.finished.notify_one();
     }
 }
@@ -209,6 +225,10 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
 /// an [`Error::Data`]. The exception is an error that a GPU only finds while
 /// executing: it belongs to the device, not to a thread, so it surfaces at
 /// whichever read back to the host comes next (see [`Error`]).
+///
+/// `nth` drops the batches it passes over, and no thread starts on one of them
+/// any more. To start an epoch late, use [`PrefetchLoader::batches_from`], which
+/// never builds them.
 ///
 /// Dropping the iterator stops the threads and waits for them, so an early
 /// `break` takes as long as the batches that are being built at that moment.
@@ -240,6 +260,19 @@ impl<B> Iterator for PrefetchBatches<B> {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Result<B>> {
+        let mut state = self.shared.lock();
+        let next = state.taken.saturating_add(n).min(self.total);
+        state.taken = next;
+        state.claimed = state.claimed.max(next);
+        let kept = state.ready.split_off(&next);
+        let skipped = std::mem::replace(&mut state.ready, kept);
+        drop(state);
+        drop(skipped);
+        self.shared.room.notify_all();
+        self.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -328,6 +361,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every start, by `batches_from` and by `nth`, with and without threads.
+    #[test]
+    fn a_late_start_yields_the_rest_of_the_epoch() {
+        for drop_last in [false, true] {
+            let loader = DataLoader::new(Hooked(23, |_| Ok(())), 4)
+                .shuffle(5)
+                .drop_last(drop_last)
+                .prefetch(3, 4);
+            let serial = loader.loader();
+            let whole: Vec<_> = serial.batches_for_epoch(2).map(Result::unwrap).collect();
+            for start in 0..=whole.len() + 2 {
+                let rest = whole.get(start..).unwrap_or(&[]);
+                let ahead = loader.batches_from(2, start);
+                assert_eq!(
+                    (ahead.len(), ahead.workers.len()),
+                    (rest.len(), rest.len().min(3))
+                );
+                assert_eq!(ahead.map(Result::unwrap).collect::<Vec<_>>(), rest);
+                let plain = serial.batches_from(2, start);
+                assert_eq!(plain.len(), rest.len());
+                assert_eq!(plain.map(Result::unwrap).collect::<Vec<_>>(), rest);
+
+                let mut ahead = loader.batches_for_epoch(2);
+                let mut plain = serial.batches_for_epoch(2);
+                for _ in 0..2 {
+                    let expected = plain.nth(start).map(Result::unwrap);
+                    assert_eq!(ahead.nth(start).map(Result::unwrap), expected);
+                    assert_eq!(ahead.len(), plain.len());
+                }
+                assert_eq!(
+                    serial
+                        .batches_for_epoch(2)
+                        .nth(start)
+                        .map(Result::unwrap)
+                        .as_ref(),
+                    rest.first()
+                );
+            }
+            assert!(serial.batches().nth(usize::MAX).is_none());
+            assert!(loader.batches().nth(usize::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn a_late_start_does_not_build_what_it_skips() {
+        let built = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&built);
+        let dataset = Hooked(50, move |first| {
+            log.lock().unwrap().push(first);
+            Ok(())
+        });
+        let loader = DataLoader::new(dataset, 1).prefetch(4, 3);
+        assert_eq!(loader.batches_from(0, 40).count(), 10);
+        assert_eq!(loader.loader().batches_from(0, 40).count(), 10);
+        assert!(loader.loader().batches().nth(45).is_some());
+        assert!(built.lock().unwrap().drain(..).all(|first| first >= 40));
+
+        // Threads already run here, but only as far ahead as `depth`.
+        let mut batches = loader.batches();
+        batches.nth(40).unwrap().unwrap();
+        drop(batches);
+        assert!(
+            built
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&first| !(3..40).contains(&first))
+        );
     }
 
     #[test]
