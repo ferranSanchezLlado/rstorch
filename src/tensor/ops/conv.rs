@@ -9,14 +9,15 @@
 //! `backend::cpu::conv`.
 //!
 //! Each op computes its forward output through the backend `conv` entry point
-//! and then registers a backward closure with the frozen `record` seam. The
-//! closures capture the operands in **detached** form and
-//! call the gradient kernels that live next to the forward ones.
+//! and then registers a backward closure with the `record` seam. The closures
+//! call the gradient ops at the end of this file, which wrap the gradient
+//! kernels that live next to the forward ones.
 
 use super::{same_device, same_dtype};
-use crate::autograd;
+use crate::autograd::{self, Saved};
 use crate::backend::conv_geometry::Conv2dGeometry;
 use crate::backend::{Conv2dParams, ConvOp, dispatch};
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
@@ -97,26 +98,19 @@ impl Tensor {
         let out = Tensor::from_parts(storage, Layout::contiguous(geo.output_dims())?);
 
         Ok(autograd::record("conv2d", out, &[self, weight], |ctx| {
-            // Detached captures: the closure must not hold an `Arc` back
-            // into the graph it is attached to. Each kernel reads the
-            // values of only the *other* operand.
-            let saved_input = ctx.needs(1).then(|| self.detach());
-            let saved_weight = ctx.needs(0).then(|| weight.detach());
-            move |_, g| {
-                let grad = |op, other: &Option<Tensor>, dims: [usize; 4]| {
-                    let Some(other) = other else { return Ok(None) };
-                    let target = shape_only(g, dims)?;
-                    let storage = dispatch::backend(g.device()).conv(
-                        op,
-                        &[g.ready_view()?, other.ready_view()?, target.ready_view()?],
-                        &params,
-                    );
-                    from_kernel(storage, dims).map(Some)
+            // Each kernel reads the values of only the *other* operand.
+            let saved_input = ctx.needs(1).then(|| Saved::input(0, self));
+            let saved_weight = ctx.needs(0).then(|| Saved::input(1, weight));
+            move |ctx, g| {
+                let dx = match &saved_weight {
+                    Some(w) => ctx.grad(0, || conv_input_grad(g, &w.get(ctx), &params, &geo))?,
+                    None => None,
                 };
-                Ok(vec![
-                    grad(ConvOp::Conv2dInputGrad, &saved_weight, geo.input_dims())?,
-                    grad(ConvOp::Conv2dWeightGrad, &saved_input, geo.weight_dims())?,
-                ])
+                let dw = match &saved_input {
+                    Some(x) => ctx.grad(1, || conv_weight_grad(g, &x.get(ctx), &params, &geo))?,
+                    None => None,
+                };
+                Ok(vec![dx, dw])
             }
         }))
     }
@@ -163,17 +157,8 @@ impl Tensor {
             dilation: (1, 1),
         };
         Ok(autograd::record("max_pool2d", out, &[self], |_| {
-            let saved_input = self.detach();
-            move |_, g| {
-                Ok(vec![Some(from_kernel(
-                    dispatch::backend(g.device()).conv(
-                        ConvOp::MaxPool2dBackward,
-                        &[g.ready_view()?, saved_input.ready_view()?],
-                        &params,
-                    ),
-                    geo.input_dims(),
-                )?)])
-            }
+            let input = self.detach();
+            move |_, g| Ok(vec![Some(max_pool_grad(g, &input, &params, &geo)?)])
         }))
     }
 
@@ -213,17 +198,7 @@ impl Tensor {
             dilation: (1, 1),
         };
         Ok(autograd::record("avg_pool2d", out, &[self], |_| {
-            move |_, g| {
-                let input = shape_only(g, geo.input_dims())?;
-                Ok(vec![Some(from_kernel(
-                    dispatch::backend(g.device()).conv(
-                        ConvOp::AvgPool2dBackward,
-                        &[g.ready_view()?, input.ready_view()?],
-                        &params,
-                    ),
-                    geo.input_dims(),
-                )?)])
-            }
+            move |_, g| Ok(vec![Some(avg_pool_grad(g, &params, &geo)?)])
         }))
     }
 
@@ -251,6 +226,195 @@ impl Tensor {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Gradient ops
+//
+// The gradients of the ops above are ops themselves, recorded so that a
+// backward pass that creates a graph can differentiate them. Convolution comes
+// from one trilinear form, `T(x, w, y) = Σ conv(x, w) · y`: the forward and the
+// two gradient kernels are its derivatives in `y`, `x` and `w`, so each of the
+// three has the other two for gradients and no further kernel is needed.
+// ---------------------------------------------------------------------------
+
+/// The gradient of `conv2d` in its input, for the output cotangent `g`.
+fn conv_input_grad(
+    g: &Tensor,
+    weight: &Tensor,
+    params: &Conv2dParams,
+    geo: &Conv2dGeometry,
+) -> Result<Tensor> {
+    let dims = geo.input_dims();
+    let out = conv_grad_kernel(ConvOp::Conv2dInputGrad, g, weight, dims, params)?;
+    Ok(autograd::record("conv2d", out, &[g, weight], |ctx| {
+        let saved_g = ctx.needs(1).then(|| Saved::input(0, g));
+        let saved_weight = ctx.needs(0).then(|| Saved::input(1, weight));
+        let (params, geo) = (*params, *geo);
+        move |ctx, c| {
+            let dg = match &saved_weight {
+                Some(w) => ctx.grad(0, || {
+                    c.conv2d(&w.get(ctx), params.stride, params.padding, params.dilation)
+                })?,
+                None => None,
+            };
+            let dw = match &saved_g {
+                Some(g) => ctx.grad(1, || conv_weight_grad(&g.get(ctx), c, &params, &geo))?,
+                None => None,
+            };
+            Ok(vec![dg, dw])
+        }
+    }))
+}
+
+/// The gradient of `conv2d` in its weight, for the output cotangent `g`.
+fn conv_weight_grad(
+    g: &Tensor,
+    input: &Tensor,
+    params: &Conv2dParams,
+    geo: &Conv2dGeometry,
+) -> Result<Tensor> {
+    let dims = geo.weight_dims();
+    let out = conv_grad_kernel(ConvOp::Conv2dWeightGrad, g, input, dims, params)?;
+    Ok(autograd::record("conv2d", out, &[g, input], |ctx| {
+        let saved_g = ctx.needs(1).then(|| Saved::input(0, g));
+        let saved_input = ctx.needs(0).then(|| Saved::input(1, input));
+        let (params, geo) = (*params, *geo);
+        move |ctx, c| {
+            let dg = match &saved_input {
+                Some(x) => ctx.grad(0, || {
+                    x.get(ctx)
+                        .conv2d(c, params.stride, params.padding, params.dilation)
+                })?,
+                None => None,
+            };
+            let dx = match &saved_g {
+                Some(g) => ctx.grad(1, || conv_input_grad(&g.get(ctx), c, &params, &geo))?,
+                None => None,
+            };
+            Ok(vec![dg, dx])
+        }
+    }))
+}
+
+/// Run one of the two convolution gradient kernels, which take the operand they
+/// differentiate in for its shape alone.
+fn conv_grad_kernel(
+    op: ConvOp,
+    g: &Tensor,
+    other: &Tensor,
+    dims: [usize; 4],
+    params: &Conv2dParams,
+) -> Result<Tensor> {
+    let target = shape_only(g, dims)?;
+    let storage = dispatch::backend(g.device()).conv(
+        op,
+        &[g.ready_view()?, other.ready_view()?, target.ready_view()?],
+        params,
+    );
+    from_kernel(storage, dims)
+}
+
+/// The gradient of `avg_pool2d`. The op is linear, so pooling is in turn the
+/// gradient of this.
+fn avg_pool_grad(g: &Tensor, params: &Conv2dParams, geo: &Conv2dGeometry) -> Result<Tensor> {
+    let input = shape_only(g, geo.input_dims())?;
+    let storage = dispatch::backend(g.device()).conv(
+        ConvOp::AvgPool2dBackward,
+        &[g.ready_view()?, input.ready_view()?],
+        params,
+    );
+    let out = from_kernel(storage, geo.input_dims())?;
+    Ok(autograd::record("avg_pool2d", out, &[g], |_| {
+        let params = *params;
+        move |_, c| {
+            Ok(vec![Some(c.avg_pool2d(
+                params.kernel,
+                params.stride,
+                params.padding,
+            )?)])
+        }
+    }))
+}
+
+/// The gradient of `max_pool2d` at the detached `input`, which hands each
+/// output's cotangent to the position that won its window. It is linear in `g`,
+/// and the winners do not move under an infinitesimal change of the input.
+fn max_pool_grad(
+    g: &Tensor,
+    input: &Tensor,
+    params: &Conv2dParams,
+    geo: &Conv2dGeometry,
+) -> Result<Tensor> {
+    let storage = dispatch::backend(g.device()).conv(
+        ConvOp::MaxPool2dBackward,
+        &[g.ready_view()?, input.ready_view()?],
+        params,
+    );
+    let out = from_kernel(storage, geo.input_dims())?;
+    Ok(autograd::record("max_pool2d", out, &[g], |_| {
+        let (input, params, geo) = (input.clone(), *params, *geo);
+        move |_, c| Ok(vec![Some(take_winners(c, &input, &params, &geo)?)])
+    }))
+}
+
+/// For every pooling window, the element of `values` at the position where
+/// `input` has its maximum: the adjoint of [`max_pool_grad`].
+///
+/// No kernel reports the winners, so the windows are laid out side by side and
+/// searched, which takes a kernel's area times the memory of the output.
+fn take_winners(
+    values: &Tensor,
+    input: &Tensor,
+    params: &Conv2dParams,
+    geo: &Conv2dGeometry,
+) -> Result<Tensor> {
+    let device = input.device();
+    let ([n, c, ih, iw], [_, _, oh, ow]) = (geo.input_dims(), geo.output_dims());
+    let (kh, kw) = params.kernel;
+    // Source row (or column) of every window position, and whether it exists.
+    let positions = |out: usize, size: usize, kernel: usize, stride: usize, pad: usize| {
+        let at = |i: usize| (i / kernel * stride + i % kernel).checked_sub(pad);
+        let inside: Vec<bool> = (0..out * kernel)
+            .map(|i| at(i).is_some_and(|at| at < size))
+            .collect();
+        let index: Vec<usize> = (0..out * kernel)
+            .map(|i| at(i).filter(|&at| at < size).unwrap_or(0))
+            .collect();
+        (index, inside)
+    };
+    let (rows, row_inside) = positions(oh, ih, kh, params.stride.0, params.padding.0);
+    let (cols, col_inside) = positions(ow, iw, kw, params.stride.1, params.padding.1);
+    let rows = Tensor::index_vec(&rows, &device)?;
+    let cols = Tensor::index_vec(&cols, &device)?;
+    let windows = |x: &Tensor| {
+        x.index_select(2, &rows)?
+            .index_select(3, &cols)?
+            .reshape([n, c, oh, kh, ow, kw])?
+            .permute(&[0, 1, 2, 4, 3, 5])?
+            .reshape([n, c, oh, ow, kh * kw])
+    };
+    let outside: Vec<bool> = row_inside
+        .iter()
+        .flat_map(|&row| col_inside.iter().map(move |&col| !(row && col)))
+        .collect();
+    let outside = Tensor::from_vec(outside, [1, 1, oh * kh, ow * kw], &device)?
+        .reshape([1, 1, oh, kh, ow, kw])?
+        .permute(&[0, 1, 2, 4, 3, 5])?
+        .contiguous()?
+        .reshape([1, 1, oh, ow, kh * kw])?;
+    // Padding is never a candidate, not even against a real `-inf`.
+    let lowest = match input.dtype() {
+        DType::F16 => half::f16::MIN.to_f64(),
+        DType::BF16 => half::bf16::MIN.to_f64(),
+        DType::F32 => f64::from(f32::MIN),
+        _ => f64::MIN,
+    };
+    let candidates = windows(input)?
+        .maximum(&Tensor::full((), lowest, input.dtype(), &device)?)?
+        .masked_fill(&outside, f64::NEG_INFINITY)?;
+    let winners = candidates.argmax_keepdim(-1)?;
+    windows(values)?.gather(-1, &winners)?.squeeze(-1)
+}
+
 /// A stand-in for a forward operand whose **shape** a gradient kernel needs but
 /// whose values it never reads: one zero, broadcast. Passing this instead of
 /// the operand is what lets the graph drop the operand's buffer.
@@ -267,7 +431,6 @@ fn from_kernel(storage: Result<crate::storage::Storage>, dims: [usize; 4]) -> Re
 mod tests {
     use super::*;
     use crate::device::Device;
-    use crate::dtype::DType;
 
     const CPU: Device = Device::Cpu;
 

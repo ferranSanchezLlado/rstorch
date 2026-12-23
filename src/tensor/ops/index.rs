@@ -48,8 +48,8 @@ fn check_index_operand(op: &'static str, data: &Tensor, indices: &Tensor) -> Res
 /// zero tensor of `shape` with the upstream gradient's slices accumulated
 /// back at `indices` (backend `index_add`).
 ///
-/// Not a differentiable op — it runs *inside* a backward closure, on an
-/// already-computed cotangent.
+/// The adjoint of `index_select`, which is therefore its own gradient. Recorded
+/// for the sake of a backward pass that creates a graph.
 fn index_add_into_zeros(
     shape: &Shape,
     dtype: DType,
@@ -65,17 +65,18 @@ fn index_add_into_zeros(
         indices.ready_view()?,
         src.ready_view()?,
     )?;
-    Ok(Tensor::from_parts(
-        storage,
-        Layout::contiguous(shape.clone())?,
-    ))
+    let out = Tensor::from_parts(storage, Layout::contiguous(shape.clone())?);
+    Ok(autograd::record("index_add", out, &[src], |_| {
+        let indices = indices.clone();
+        move |_, g| Ok(vec![Some(g.index_select(axis as isize, &indices)?)])
+    }))
 }
 
 /// The cotangent of a [`gather`](Tensor::gather) input: a fresh zero tensor
 /// of `shape` with the upstream gradient scattered back element-wise through
 /// `indices` (backend `scatter_add`); duplicate destinations accumulate.
 ///
-/// Not a differentiable op — see [`index_add_into_zeros`].
+/// Recorded with `gather` as its gradient, like [`index_add_into_zeros`].
 fn scatter_add_into_zeros(
     shape: &Shape,
     dtype: DType,
@@ -91,10 +92,11 @@ fn scatter_add_into_zeros(
         indices.ready_view()?,
         src.ready_view()?,
     )?;
-    Ok(Tensor::from_parts(
-        storage,
-        Layout::contiguous(shape.clone())?,
-    ))
+    let out = Tensor::from_parts(storage, Layout::contiguous(shape.clone())?);
+    Ok(autograd::record("scatter_add", out, &[src], |_| {
+        let indices = indices.clone();
+        move |_, g| Ok(vec![Some(g.gather(axis as isize, &indices)?)])
+    }))
 }
 
 impl Tensor {

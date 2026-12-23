@@ -153,6 +153,10 @@ required-features = ["testing"]
 name = "allocations"
 required-features = ["testing"]
 
+[[test]]
+name = "second_order"
+required-features = ["testing"]
+
 # Reads the allocation counters the same feature provides.
 [[test]]
 name = "backward_memory"

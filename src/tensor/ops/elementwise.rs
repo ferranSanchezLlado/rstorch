@@ -23,18 +23,20 @@
 //! - A contribution whose input is untraced is skipped, and an operand only
 //!   that contribution reads is not captured
 //!   (`BackwardCtx::needs`/`BackwardCtx::grad`).
-//! - Output-dependent formulas (`exp`, `sqrt`, `tanh`, `sigmoid`, `recip`,
-//!   `div`, `gelu`) capture the op's output in **detached** form: the handle
-//!   that exists before `record` assembles the traced one (the
-//!   detached-output capture rule) — capturing the traced output would create
-//!   an `Arc` cycle through the closure.
+//! - Formulas over an operand or the output capture it as a `Saved`, which
+//!   holds the value in **detached** form. For an output that is the handle
+//!   that exists before `record` assembles the traced one; capturing the
+//!   traced output would create an `Arc` cycle through the closure.
+//! - An operand that is only compared (`relu`, `abs`, `clamp`, `maximum`) has
+//!   no influence on the derivative of the gradient, and is captured as a plain
+//!   detached tensor.
 //! - Comparisons produce [`Bool`](crate::DType::Bool) and are therefore not
 //!   differentiable: they do not go through the record seam at all. For the
 //!   same reason the [`Bool`](crate::DType::Bool) operand of `masked_fill`
 //!   and `where_cond` is not listed as a graph input.
 
 use super::{require_dtype, same_device, same_dtype};
-use crate::autograd::{self, BackwardCtx};
+use crate::autograd::{self, BackwardCtx, Saved};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -275,6 +277,14 @@ fn scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
     }
 }
 
+/// [`scan`] with its gradient, which is the scan from the other end.
+fn recorded_scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
+    let out = scan(x, axis, reverse)?;
+    Ok(autograd::record("cumsum", out, &[x], |_| {
+        move |_, g| Ok(vec![Some(recorded_scan(g, axis, !reverse)?)])
+    }))
+}
+
 /// [`scan`] composed for a backend without a scan kernel: add the tensor to
 /// itself shifted by 1, 2, 4, … positions, after which every element holds the
 /// total of everything before it. That is `log₂ n` passes over `n` elements
@@ -354,16 +364,14 @@ impl Tensor {
         Ok(autograd::record("mul", out, &[self, rhs], |ctx| {
             let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
             // Each side's gradient reads only the *other* operand.
-            let a = ctx.needs(1).then(|| self.detach());
-            let b = ctx.needs(0).then(|| rhs.detach());
-            move |_, g| {
-                let side = |other: &Option<Tensor>, dims: &[usize]| {
-                    other
-                        .as_ref()
-                        .map(|other| g.mul(other)?.sum_to(dims))
-                        .transpose()
+            let a = ctx.needs(1).then(|| Saved::input(0, self));
+            let b = ctx.needs(0).then(|| Saved::input(1, rhs));
+            move |ctx, g| {
+                let side = |input, other: &Option<Saved>, dims: &[usize]| match other {
+                    Some(other) => ctx.grad(input, || g.mul(&other.get(ctx))?.sum_to(dims)),
+                    None => Ok(None),
                 };
-                Ok(vec![side(&b, &ld)?, side(&a, &rd)?])
+                Ok(vec![side(0, &b, &ld)?, side(1, &a, &rd)?])
             }
         }))
     }
@@ -381,16 +389,15 @@ impl Tensor {
         let out_d = out.clone();
         Ok(autograd::record("div", out, &[self, rhs], |ctx| {
             let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
-            let b = rhs.detach();
-            let quotient = ctx.needs(1).then_some(out_d);
+            let b = Saved::input(1, rhs);
+            let quotient = ctx.needs(1).then(|| Saved::output(&out_d));
             move |ctx, g| {
-                Ok(vec![
-                    ctx.grad(0, || g.div(&b)?.sum_to(&ld))?,
-                    quotient
-                        .as_ref()
-                        .map(|q| g.mul(q)?.div(&b)?.neg()?.sum_to(&rd))
-                        .transpose()?,
-                ])
+                let b = b.get(ctx);
+                let db = match &quotient {
+                    Some(q) => ctx.grad(1, || g.mul(&q.get(ctx))?.div(&b)?.neg()?.sum_to(&rd))?,
+                    None => None,
+                };
+                Ok(vec![ctx.grad(0, || g.div(&b)?.sum_to(&ld))?, db])
             }
         }))
     }
@@ -509,16 +516,26 @@ impl Tensor {
         let out = unary_forward(UnaryOp::Gelu, self)?;
         let out_d = out.clone();
         Ok(autograd::record("gelu", out, &[self], |_| {
-            let x = self.detach();
-            move |_, g| {
+            let (x, out) = (Saved::input(0, self), Saved::output(&out_d));
+            move |ctx, g| {
+                let x = x.get(ctx);
                 // d/dx [x·Φ(x)] = Φ(x) + x·φ(x). The forward already computed
                 // x·Φ(x), so Φ(x) is a division — with the removable
                 // singularity at x == 0 (where Φ(0) = 1/2) filled in
                 // explicitly. `where_cond` evaluates both branches, so the
-                // NaN produced by 0/0 is computed and then discarded.
-                let zero = x.zeros_like()?;
-                let half = x.full_like(0.5)?;
-                let cdf = x.eq(&zero)?.where_cond(&half, &out_d.div(&x)?)?;
+                // NaN produced by 0/0 is computed and then discarded. That
+                // quotient has no usable derivative, so a second one starts
+                // from the definition of Φ.
+                let cdf = if ctx.creates_graph() {
+                    x.mul_scalar(std::f64::consts::FRAC_1_SQRT_2)?
+                        .erf()?
+                        .add_scalar(1.0)?
+                        .mul_scalar(0.5)?
+                } else {
+                    let zero = x.zeros_like()?;
+                    let half = x.full_like(0.5)?;
+                    x.eq(&zero)?.where_cond(&half, &out.get(ctx).div(&x)?)?
+                };
                 let pdf = x
                     .mul(&x)?
                     .mul_scalar(-0.5)?
@@ -537,7 +554,8 @@ impl Tensor {
         let out = unary_forward(UnaryOp::Exp, self)?;
         let out_d = out.clone();
         Ok(autograd::record("exp", out, &[self], |_| {
-            move |_, g| Ok(vec![Some(g.mul(&out_d)?)])
+            let out = Saved::output(&out_d);
+            move |ctx, g| Ok(vec![Some(g.mul(&out.get(ctx))?)])
         }))
     }
 
@@ -548,8 +566,8 @@ impl Tensor {
     pub fn ln(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Ln, self)?;
         Ok(autograd::record("ln", out, &[self], |_| {
-            let x = self.detach();
-            move |_, g| Ok(vec![Some(g.div(&x)?)])
+            let x = Saved::input(0, self);
+            move |ctx, g| Ok(vec![Some(g.div(&x.get(ctx))?)])
         }))
     }
 
@@ -559,14 +577,12 @@ impl Tensor {
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float dtype.
     pub fn sqrt(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Sqrt, self)?;
-        let out_d = out.detach();
-        Ok(autograd::record(
-            "sqrt",
-            out,
-            &[self],
+        let out_d = out.clone();
+        Ok(autograd::record("sqrt", out, &[self], |_| {
+            let out = Saved::output(&out_d);
             // d√x/dx = 1/(2√x), and √x is the output.
-            |_| move |_, g| Ok(vec![Some(g.div(&out_d)?.mul_scalar(0.5)?)]),
-        ))
+            move |ctx, g| Ok(vec![Some(g.div(&out.get(ctx))?.mul_scalar(0.5)?)])
+        }))
     }
 
     /// Element-wise hyperbolic tangent.
@@ -582,10 +598,10 @@ impl Tensor {
             &[self],
             // 1 - tanh(x)²
             |_| {
-                move |_, g| {
-                    Ok(vec![Some(
-                        out_d.mul(&out_d)?.neg()?.add_scalar(1.0)?.mul(g)?,
-                    )])
+                let out = Saved::output(&out_d);
+                move |ctx, g| {
+                    let y = out.get(ctx);
+                    Ok(vec![Some(y.mul(&y)?.neg()?.add_scalar(1.0)?.mul(g)?)])
                 }
             },
         ))
@@ -604,10 +620,10 @@ impl Tensor {
             &[self],
             // σ(x)·(1 - σ(x))
             |_| {
-                move |_, g| {
-                    Ok(vec![Some(
-                        out_d.neg()?.add_scalar(1.0)?.mul(&out_d)?.mul(g)?,
-                    )])
+                let out = Saved::output(&out_d);
+                move |ctx, g| {
+                    let y = out.get(ctx);
+                    Ok(vec![Some(y.neg()?.add_scalar(1.0)?.mul(&y)?.mul(g)?)])
                 }
             },
         ))
@@ -672,7 +688,13 @@ impl Tensor {
             out,
             &[self],
             // d(1/x)/dx = -1/x² = -(1/x)².
-            |_| move |_, g| Ok(vec![Some(out_d.mul(&out_d)?.neg()?.mul(g)?)]),
+            |_| {
+                let out = Saved::output(&out_d);
+                move |ctx, g| {
+                    let y = out.get(ctx);
+                    Ok(vec![Some(y.mul(&y)?.neg()?.mul(g)?)])
+                }
+            },
         ))
     }
 
@@ -724,8 +746,9 @@ impl Tensor {
             &[self],
             // d(erf(x))/dx = (2/√π)·exp(-x²).
             |_| {
-                let x = self.detach();
-                move |_, g| {
+                let x = Saved::input(0, self);
+                move |ctx, g| {
+                    let x = x.get(ctx);
                     const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
                     Ok(vec![Some(
                         x.mul(&x)?
@@ -758,7 +781,6 @@ impl Tensor {
             });
         }
         let out = binary_scalar_forward(OP, BinaryOp::Pow, self, exponent)?;
-        let x = self.detach();
         Ok(autograd::record(
             OP,
             out,
@@ -766,12 +788,16 @@ impl Tensor {
             // d(xᵖ)/dx = p·xᵖ⁻¹, except that x⁰ is constant: the formula's
             // 0·x⁻¹ would be NaN at zero.
             |_| {
-                move |_, g| {
+                let x = Saved::input(0, self);
+                move |ctx, g| {
                     if exponent == 0.0 {
                         return Ok(vec![Some(g.zeros_like()?)]);
                     }
                     Ok(vec![Some(
-                        x.pow(exponent - 1.0)?.mul_scalar(exponent)?.mul(g)?,
+                        x.get(ctx)
+                            .pow(exponent - 1.0)?
+                            .mul_scalar(exponent)?
+                            .mul(g)?,
                     )])
                 }
             },
@@ -895,7 +921,9 @@ impl Tensor {
             x.maximum(&x.zeros_like()?)?.add(&tail)?
         };
         Ok(autograd::record("softplus", out, &[self], |_| {
-            move |_, g| {
+            let x = Saved::input(0, &x);
+            move |ctx, g| {
+                let x = x.get(ctx);
                 // Wide, because the slope can underflow a narrow dtype where
                 // its product with `g` does not.
                 let wide = x.dtype().accumulation_dtype();
@@ -937,7 +965,9 @@ impl Tensor {
         };
         let out = positive.where_cond(&x, &below.mul_scalar(alpha)?)?;
         Ok(autograd::record(OP, out, &[self], |_| {
-            move |_, g| {
+            let x = Saved::input(0, &x);
+            move |ctx, g| {
+                let x = x.get(ctx);
                 // Wide for the same reason as `softplus`.
                 let wide = x.dtype().accumulation_dtype();
                 let bounded = positive.where_cond(&zero, &x)?.to_dtype(wide)?;
@@ -971,12 +1001,8 @@ impl Tensor {
     /// # Ok::<(), rstorch::Error>(())
     /// ```
     pub fn cumsum(&self, axis: isize) -> Result<Tensor> {
-        const OP: &str = "cumsum";
-        let ax = self.shape().resolve_axis(axis, OP)?;
-        let out = scan(self, ax, false)?;
-        Ok(autograd::record(OP, out, &[self], |_| {
-            move |_, g| Ok(vec![Some(scan(g, ax, true)?)])
-        }))
+        let ax = self.shape().resolve_axis(axis, "cumsum")?;
+        recorded_scan(self, ax, false)
     }
 
     // ---- comparisons -----------------------------------------------------

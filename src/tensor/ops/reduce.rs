@@ -59,12 +59,12 @@
 //! | `softmax` | the fused last-axis `F32`/`F64` path records one node with `y · (g − Σ(g · y))`; other variants retain the composed path |
 //! | `argmax`/`argmin` | not differentiable ([`I64`](crate::DType::I64) output); they never reach the record seam |
 //!
-//! The `max`/`min` backward captures the **detached** input and output, while
-//! fused softmax captures its **detached** output `y` (the detached-output
-//! capture rule). Each is built before the traced output is
-//! assembled. The extrema `NaN` rule is stated in full on `route_to_extrema`.
+//! The `max`/`min` backward only compares its input and output, and captures
+//! them detached. `prod`, the outer root and fused softmax compute with theirs,
+//! and capture them as `Saved`. The extrema `NaN` rule is stated in full on
+//! `route_to_extrema`.
 
-use crate::autograd::{BackwardFn, record};
+use crate::autograd::{BackwardFn, Saved, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -307,9 +307,13 @@ fn axis_reduce(
             // product of the others), or two or more (every position gets zero,
             // since every leave-one-out product still contains a zero).
             ReduceOp::Prod => {
-                let xd = x.detach();
-                Box::new(move |_, g| {
+                let saved = Saved::input(0, x);
+                Box::new(move |ctx, g| {
                     let g_kd = with_axis(g, axis, keepdim)?;
+                    let xd = saved.get(ctx);
+                    if ctx.creates_graph() {
+                        return Ok(vec![Some(g_kd.mul(&leave_one_out(op, &xd, axis)?)?)]);
+                    }
                     let ones = xd.ones_like()?;
                     let zeros = xd.zeros_like()?;
                     let is_zero = xd.eq(&zeros)?;
@@ -334,6 +338,26 @@ fn axis_reduce(
             }
         }
     }))
+}
+
+/// `∏_{j≠k} xⱼ` for every element `k` of each line along `axis`, as recorded
+/// ops.
+///
+/// The zero-counting formula of the `prod` backward gives the right values, but
+/// not the right derivative at a zero: the entries it masks to zero there are
+/// not constant. Here each line of `n` becomes `n` lines that have a 1 in place
+/// of one element each, so nothing is divided and every order of derivative
+/// holds, for `n` times the memory.
+fn leave_one_out(op: &'static str, x: &Tensor, axis: usize) -> Result<Tensor> {
+    let last = x.rank() - 1;
+    let n = x.dims()[axis];
+    let lines = x.transpose(axis as isize, last as isize)?;
+    let at = Tensor::index_range(n, &x.device())?;
+    let diagonal = at.reshape([n, 1])?.eq(&at.reshape([1, n])?)?;
+    let one = Tensor::ones((), x.dtype(), &x.device())?;
+    let copies = diagonal.where_cond(&one, &lines.unsqueeze(last as isize)?)?;
+    axis_reduce(op, ReduceOp::Prod, &copies, last + 1, false)?
+        .transpose(axis as isize, last as isize)
 }
 
 /// Reduce every axis to a rank-0 scalar, one axis at a time from the last to
@@ -430,17 +454,26 @@ fn root(op: &'static str, total: &Tensor, p: f64) -> Result<Tensor> {
     } else {
         total_d.pow(1.0 / p)?
     };
-    let out_d = out.detach();
+    let out_d = out.clone();
     Ok(record(op, out, &[total], |_| {
-        move |_, g| {
+        let (total, out) = (Saved::input(0, &total_d), Saved::output(&out_d));
+        move |ctx, g| {
+            let total = total.get(ctx);
             // d(t^(1/p))/dt = 1 / (p · t^(1 − 1/p)), and that power is the
             // output itself for a square root.
             let divisor = if p == 2.0 {
-                out_d.clone()
+                out.get(ctx)
             } else {
-                total_d.pow(1.0 - 1.0 / p)?
+                total.pow(1.0 - 1.0 / p)?
             };
-            let singular = total_d.eq(&total_d.zeros_like()?)?;
+            let singular = total.eq(&total.zeros_like()?)?;
+            // The mask below discards the quotient at a zero, but not what
+            // differentiating a division by zero makes of it.
+            let divisor = if ctx.creates_graph() {
+                divisor.masked_fill(&singular, 1.0)?
+            } else {
+                divisor
+            };
             Ok(vec![Some(
                 g.div(&divisor)?
                     .div_scalar(p)?
@@ -853,7 +886,8 @@ impl Tensor {
         };
         let y = out.clone();
         Ok(record(OP, out, &[self], |_| {
-            move |_, g| Ok(vec![Some(softmax_backward(g, &y, ax)?)])
+            let y = Saved::output(&y);
+            move |ctx, g| Ok(vec![Some(softmax_backward(g, &y.get(ctx), ax)?)])
         }))
     }
 

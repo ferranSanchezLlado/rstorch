@@ -46,9 +46,13 @@
 //! Every tensor the closures capture is detached (the detached-output capture
 //! rule); the labels are integral and take no gradient, so
 //! only the float input is listed as a graph input.
+//!
+//! What they capture is derived from the inputs (`log_softmax` of the logits,
+//! the residual), so a backward pass that creates a graph has to be told how:
+//! that is what the rules passed to `BackwardCtx::attach` say.
 
 use super::{require_dtype, same_device, same_dtype};
-use crate::autograd;
+use crate::autograd::{self, BackwardCtx};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
@@ -109,12 +113,23 @@ fn check_targets(op: &'static str, logits: &Tensor, targets: &Tensor, rows: usiz
 /// log-probabilities the forward already computed, the bounds-safe labels,
 /// the float keep-mask (`None` when no row is ignored), the divisor, and the
 /// class count.
+#[derive(Clone)]
 struct CrossEntropyBackward {
     logp: Tensor,
     safe: Tensor,
     keep: Option<Tensor>,
     divisor: Tensor,
     classes: usize,
+}
+
+/// The log-probabilities as a backward rule should read them: with a gradient
+/// back to the logits, which are input 0, when a graph is being created.
+fn attached_log_softmax(ctx: &BackwardCtx<'_>, logp: &Tensor) -> Tensor {
+    let saved = logp.clone();
+    ctx.attach("log_softmax", logp, &[0], move |ctx, c| {
+        let p = attached_log_softmax(ctx, &saved).exp()?;
+        Ok(vec![Some(c.sub(&p.mul(&c.sum_keepdim(1)?)?)?)])
+    })
 }
 
 impl CrossEntropyBackward {
@@ -230,7 +245,19 @@ fn cross_entropy_impl(
         classes,
     };
     Ok(autograd::record(op, out, &[logits], |_| {
-        move |_, g| Ok(vec![Some(bwd.grad(g)?)])
+        move |ctx, g| {
+            let grad = if ctx.creates_graph() {
+                let logp = attached_log_softmax(ctx, &bwd.logp);
+                CrossEntropyBackward {
+                    logp,
+                    ..bwd.clone()
+                }
+                .grad(g)?
+            } else {
+                bwd.grad(g)?
+            };
+            Ok(vec![Some(grad)])
+        }
     }))
 }
 
@@ -383,6 +410,13 @@ impl Tensor {
         // `d(pred)` and `d(target)` are exact negatives of one another.
         Ok(autograd::record(OP, out, &[self, target], |_| {
             move |ctx, g| {
+                let dtype = g.dtype();
+                let diff = ctx.attach(OP, &diff, &[0, 1], move |ctx, c| {
+                    Ok(vec![
+                        ctx.grad(0, || c.to_dtype(dtype))?,
+                        ctx.grad(1, || c.neg()?.to_dtype(dtype))?,
+                    ])
+                });
                 let d = mse_grad(&diff, scale, g)?;
                 let neg = ctx.grad(1, || d.neg())?;
                 Ok(vec![ctx.needs(0).then_some(d), neg])
