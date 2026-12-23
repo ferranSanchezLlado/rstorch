@@ -1,6 +1,6 @@
-//! Property tests for the element-wise iteration engine.
+//! Property tests for the element-wise kernels.
 //!
-//! The engine is validated against a **naive gather reference**: an
+//! They are validated against a **naive gather reference**: an
 //! independent re-derivation of the `(coords → storage index)` mapping,
 //! enumerating logical coordinates in row-major order. Every kernel is
 //! exercised over contiguous, permuted, narrowed, and broadcast views for
@@ -138,8 +138,59 @@ fn contig_bool(dims: &[usize]) -> Owned<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// Cursor unit tests: the engine matches the reference on every view kind.
+// Cursor: the oracle, itself checked against the reference on every view kind.
 // ---------------------------------------------------------------------------
+
+/// Maps a row-major logical element index to a storage index of one layout,
+/// from scratch for every element: the walk the strided drivers are checked
+/// against.
+enum Cursor {
+    Contiguous,
+    Strided {
+        offset: usize,
+        /// One `(divisor, dim, stride)` per axis. `divisor` is the product of
+        /// the dims to the axis's right (its row-major place value).
+        axes: Vec<(usize, usize, usize)>,
+    },
+}
+
+impl Cursor {
+    /// Build the cursor for `layout`.
+    fn new(layout: &Layout) -> Cursor {
+        if layout.is_contiguous() {
+            return Cursor::Contiguous;
+        }
+        let dims = layout.dims();
+        let strides = layout.strides();
+        let mut axes = Vec::with_capacity(dims.len());
+        let mut divisor = 1usize;
+        // Walk right-to-left so `divisor` accumulates the place value.
+        for (&dim, &stride) in dims.iter().zip(strides).rev() {
+            axes.push((divisor, dim, stride));
+            divisor *= dim;
+        }
+        Cursor::Strided {
+            offset: layout.offset(),
+            axes,
+        }
+    }
+
+    /// The storage index of the logical element at row-major position `i`.
+    fn index(&self, i: usize) -> usize {
+        match self {
+            Cursor::Contiguous => i,
+            Cursor::Strided { offset, axes } => {
+                let mut idx = *offset;
+                for &(divisor, dim, stride) in axes {
+                    // Broadcast axes carry stride 0, so their contribution is
+                    // multiplied away — no special case needed.
+                    idx += ((i / divisor) % dim) * stride;
+                }
+                idx
+            }
+        }
+    }
+}
 
 #[test]
 fn cursor_matches_reference_on_contiguous_permuted_narrowed_broadcast() {
@@ -710,7 +761,7 @@ fn randomised_masked_fill_matches_reference_bool_payload() {
 }
 
 // ---------------------------------------------------------------------------
-// Contiguous fast path == general Cursor path, bit for bit
+// Contiguous fast path == strided path, bit for bit
 //
 // The dense drivers (`map1_dense`/`map2_dense`/`map3_dense`) are a *second*
 // implementation of every kernel, reached only when all inputs are contiguous.
@@ -765,7 +816,7 @@ fn exact<E: CpuElement + ExactBits>(storage: &Storage) -> Vec<u64> {
 
 /// The same logical `[rows, cols]` matrix presented twice: once contiguous
 /// (the dense fast path) and once as a column-major buffer read through
-/// transposed strides (the general `Cursor` path). Both views gather to
+/// transposed strides (the strided path). Both views gather to
 /// `values` in row-major order.
 fn dense_and_strided<E: CpuElement>(
     values: &[E],
@@ -822,7 +873,7 @@ fn adversarial_f32() -> Vec<f32> {
 }
 
 #[test]
-fn binary_dense_path_is_bitwise_identical_to_cursor_path_f32() {
+fn binary_dense_path_is_bitwise_identical_to_strided_path_f32() {
     let lhs_vals = adversarial_f32();
     let rhs_vals: Vec<f32> = adversarial_f32().into_iter().rev().collect();
     let (dl, sl) = dense_and_strided(&lhs_vals, 3, 4);
@@ -841,7 +892,7 @@ fn binary_dense_path_is_bitwise_identical_to_cursor_path_f32() {
         assert_eq!(
             exact::<f32>(&fast),
             exact::<f32>(&general),
-            "binary {op:?}: dense path differs from cursor path"
+            "binary {op:?}: dense path differs from strided path"
         );
         // Mixed contiguous/strided must agree too (this pair takes the general
         // path because only one side is dense).
@@ -851,7 +902,7 @@ fn binary_dense_path_is_bitwise_identical_to_cursor_path_f32() {
 }
 
 #[test]
-fn binary_dense_path_is_bitwise_identical_to_cursor_path_f64_f16_i64() {
+fn binary_dense_path_is_bitwise_identical_to_strided_path_f64_f16_i64() {
     let f64_vals: Vec<f64> = adversarial_f32().into_iter().map(f64::from).collect();
     let (df, sf) = dense_and_strided(&f64_vals, 3, 4);
     let h_vals: Vec<half::f16> = adversarial_f32()
@@ -890,7 +941,7 @@ fn binary_dense_path_is_bitwise_identical_to_cursor_path_f64_f16_i64() {
 }
 
 #[test]
-fn binary_scalar_dense_path_is_bitwise_identical_to_cursor_path() {
+fn binary_scalar_dense_path_is_bitwise_identical_to_strided_path() {
     let vals = adversarial_f32();
     let (dense, strided) = dense_and_strided(&vals, 3, 4);
     for op in [
@@ -912,7 +963,7 @@ fn binary_scalar_dense_path_is_bitwise_identical_to_cursor_path() {
 }
 
 #[test]
-fn unary_dense_path_is_bitwise_identical_to_cursor_path() {
+fn unary_dense_path_is_bitwise_identical_to_strided_path() {
     // Includes negatives, so `ln`/`sqrt` produce NaN on the same slots in both
     // paths — exactly the case a bit-pattern comparison must police.
     let vals = adversarial_f32();
@@ -934,7 +985,7 @@ fn unary_dense_path_is_bitwise_identical_to_cursor_path() {
         assert_eq!(
             exact::<f32>(&unary(op, dense.view()).unwrap()),
             exact::<f32>(&unary(op, strided.view()).unwrap()),
-            "unary f32 {op:?}: dense path differs from cursor path"
+            "unary f32 {op:?}: dense path differs from strided path"
         );
         if matches!(op, UnaryOp::Neg | UnaryOp::Abs) {
             assert_eq!(
@@ -947,7 +998,7 @@ fn unary_dense_path_is_bitwise_identical_to_cursor_path() {
 }
 
 #[test]
-fn compare_where_masked_fill_dense_paths_match_cursor_paths() {
+fn compare_where_masked_fill_dense_paths_match_strided_paths() {
     let lhs_vals = adversarial_f32();
     let rhs_vals: Vec<f32> = adversarial_f32().into_iter().rev().collect();
     let (dl, sl) = dense_and_strided(&lhs_vals, 3, 4);
@@ -990,6 +1041,163 @@ fn compare_where_masked_fill_dense_paths_match_cursor_paths() {
             exact::<f32>(&masked_fill(sl.view(), sc.view(), value).unwrap()),
             "masked_fill {value}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strided path == Cursor, bit for bit, over every layout a view can have
+// ---------------------------------------------------------------------------
+
+/// A layout of `dims` over a storage of the returned length: its axes laid out
+/// in random order, each repeating one element, dense, or cut from a wider one.
+fn fuzzed_layout(rng: &mut Prng, dims: &[usize]) -> (Layout, usize) {
+    let mut order: Vec<usize> = (0..dims.len()).collect();
+    if rng.below(3) > 0 {
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.below(i + 1));
+        }
+    }
+    let mut strides = vec![0; dims.len()];
+    let (mut offset, mut len) = (0, 1);
+    for &axis in order.iter().rev() {
+        let (before, after) = match rng.below(6) {
+            0 => continue,
+            1 => (rng.below(3), rng.below(3)),
+            _ => (0, 0),
+        };
+        strides[axis] = len;
+        offset += before * len;
+        len *= before + dims[axis].max(1) + after;
+    }
+    let layout = Layout::from_parts(
+        Shape::from(dims.to_vec()),
+        strides.into_boxed_slice(),
+        offset,
+    );
+    (layout.unwrap(), len)
+}
+
+/// A random view of `dims` and its elements gathered by [`Cursor`] into a dense
+/// tensor.
+fn fuzzed<E: CpuElement>(rng: &mut Prng, dims: &[usize], values: &[E]) -> (Owned<E>, Owned<E>) {
+    let (layout, len) = fuzzed_layout(rng, dims);
+    let data: Vec<E> = (0..len).map(|_| values[rng.below(values.len())]).collect();
+    let cursor = Cursor::new(&layout);
+    let gathered = (0..layout.num_elements())
+        .map(|i| data[cursor.index(i)])
+        .collect();
+    let dense = Owned::new(gathered, Layout::contiguous(dims.to_vec()).unwrap());
+    (Owned::new(data, layout), dense)
+}
+
+/// Run every kernel that takes strided views on random ones of `dims`, against
+/// the dense drivers on the elements [`Cursor`] finds.
+fn check_strided_kernels<E: CpuElement + ExactBits>(rng: &mut Prng, dims: &[usize], values: &[E]) {
+    let (a, dense_a) = fuzzed(rng, dims, values);
+    let (b, dense_b) = fuzzed(rng, dims, values);
+    let (mask, dense_mask) = fuzzed(rng, dims, &[false, true, false]);
+    let context = format!("{} {dims:?}: {:?} {:?}", E::DTYPE, a.layout, b.layout);
+    let same = |got: Result<Storage>, expected: Result<Storage>, what: &str| match (got, expected) {
+        (Ok(got), Ok(expected)) => {
+            assert_eq!(exact::<E>(&got), exact::<E>(&expected), "{what} {context}");
+        }
+        (Err(_), Err(_)) => {}
+        _ => panic!("{what} {context}: only one layout is supported"),
+    };
+
+    use BinaryOp::{Add, Div, Maximum, Minimum, Mul, Sub};
+    for op in [Add, Sub, Mul, Div, Maximum, Minimum] {
+        let got = binary(op, a.view(), b.view());
+        let expected = binary(op, dense_a.view(), dense_b.view());
+        same(got, expected, &format!("{op:?}"));
+    }
+    same(
+        binary_scalar(Mul, a.view(), 3.0),
+        binary_scalar(Mul, dense_a.view(), 3.0),
+        "scalar",
+    );
+    for op in [UnaryOp::Neg, UnaryOp::Relu, UnaryOp::Exp] {
+        let got = unary(op, a.view());
+        same(got, unary(op, dense_a.view()), &format!("{op:?}"));
+    }
+    for op in [CmpOp::Lt, CmpOp::Eq] {
+        let got = compare(op, a.view(), b.view()).unwrap();
+        let expected = compare(op, dense_a.view(), dense_b.view()).unwrap();
+        assert_eq!(
+            exact::<bool>(&got),
+            exact::<bool>(&expected),
+            "{op:?} {context}"
+        );
+    }
+    same(
+        where_cond(mask.view(), a.view(), b.view()),
+        where_cond(dense_mask.view(), dense_a.view(), dense_b.view()),
+        "where",
+    );
+    same(
+        masked_fill(a.view(), mask.view(), 1.0),
+        masked_fill(dense_a.view(), dense_mask.view(), 1.0),
+        "masked_fill",
+    );
+    let copied = crate::backend::cpu::host::copy_strided(a.view());
+    assert_eq!(
+        exact::<E>(&copied),
+        exact::<E>(&dense_a.storage),
+        "copy {context}"
+    );
+}
+
+/// [`check_strided_kernels`] at each of the six dtypes.
+fn check_every_dtype(rng: &mut Prng, dims: &[usize]) {
+    let floats = adversarial_f32();
+    let half: Vec<_> = floats.iter().map(|&v| half::f16::from_f32(v)).collect();
+    let brain: Vec<_> = floats.iter().map(|&v| half::bf16::from_f32(v)).collect();
+    let wide: Vec<_> = floats.iter().map(|&v| f64::from(v)).collect();
+    check_strided_kernels(rng, dims, &floats);
+    check_strided_kernels(rng, dims, &half);
+    check_strided_kernels(rng, dims, &brain);
+    check_strided_kernels(rng, dims, &wide);
+    check_strided_kernels(rng, dims, &[0i64, -1, 1, i64::MIN, i64::MAX, 7, -7]);
+    check_strided_kernels(rng, dims, &[false, true]);
+}
+
+#[test]
+fn strided_kernels_match_the_cursor_on_random_layouts() {
+    let mut rng = Prng(0x5EED_0F57_A1DE_0005);
+    for round in 0..600 {
+        let mut dims: Vec<usize> = (0..round % 7)
+            .map(|_| [1, 2, 3, 4, 2, 3, 19, 35][rng.below(8)])
+            .collect();
+        while dims.iter().product::<usize>() > 4000 {
+            dims[rng.below(round % 7)] = 1;
+        }
+        if !dims.is_empty() && rng.below(20) == 0 {
+            dims[rng.below(round % 7)] = 0;
+        }
+        check_every_dtype(&mut rng, &dims);
+    }
+}
+
+/// Windows start and end inside a run, and must still see its elements.
+#[test]
+fn strided_kernels_do_not_depend_on_the_thread_count() {
+    for threads in [1, 5] {
+        let run = || {
+            let mut rng = Prng(0xBEEF);
+            for dims in [&[301, 703][..], &[7, 211, 149], &[211_111, 1], &[70_001, 3]] {
+                check_every_dtype(&mut rng, dims);
+            }
+        };
+        #[cfg(feature = "rayon")]
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(run);
+        #[cfg(not(feature = "rayon"))]
+        if threads == 1 {
+            run();
+        }
     }
 }
 

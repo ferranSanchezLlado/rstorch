@@ -105,6 +105,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   with the batch folded into rows. Results differ from 1.0.0 in the last bits.
 - CPU `conv2d` and its gradients on F32 and F64 run as matrix products over
   unfolded image patches, on the same kernel.
+- CPU elementwise kernels walk broadcast, transposed and narrowed operands a run
+  at a time instead of dividing out an index per element: broadcasting a row, a
+  column or a mask costs about what a dense operand does (it was 9-50x slower),
+  and a transposed copy is 7x faster. A small convolutional network with
+  `BatchNorm2d` trains 3-4x faster on one thread. Results are unchanged.
 - `DecoderTransformer::generate` runs the prompt in one pass instead of one
   token at a time.
 - Decoding with a `KvCache` writes new keys and values in place. It used to copy
