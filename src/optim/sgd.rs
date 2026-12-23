@@ -193,6 +193,11 @@ impl Rule for SgdRule {
         velocity.iter().map(|v| ("velocity", v)).collect()
     }
 
+    fn read_by_update(velocity: &Velocity, hyper: SgdGroup, dtype: DType) -> [Option<&Tensor>; 2] {
+        let read = hyper.effective_momentum(dtype) != 0.0;
+        [velocity.as_ref().filter(|_| read), None]
+    }
+
     fn adopt(&mut self, base: &mut SgdGroup, incoming: &Incoming) -> Result<()> {
         base.momentum = incoming.hyper("momentum")?;
         base.weight_decay = incoming.hyper("weight_decay")?;
@@ -431,8 +436,8 @@ mod tests {
         assert_a_step_resolves_each_group_once,
         assert_an_exhausted_clock_outranks_an_invalid_hyperparameter,
         assert_converges_on_a_tiny_regression, assert_every_rejection_is_atomic,
-        assert_next_step_is_refused, assert_state_round_trips, assert_unstable_walks_are_refused,
-        close, with_clocks,
+        assert_next_step_is_refused, assert_state_left_behind_by_a_conversion_is_refused,
+        assert_state_round_trips, assert_unstable_walks_are_refused, close, with_clocks,
     };
 
     /// One update of `model` under `opt`, panicking on anything but success.
@@ -615,6 +620,22 @@ mod tests {
     #[test]
     fn a_rejected_step_leaves_parameters_velocities_and_clocks_untouched() {
         assert_every_rejection_is_atomic(|| Sgd::new(0.1).momentum(0.9).weight_decay(0.01).engine);
+    }
+
+    #[test]
+    fn a_parameter_converted_after_a_step_is_refused_before_any_update() {
+        assert_state_left_behind_by_a_conversion_is_refused(|| Sgd::new(0.1).momentum(0.9).engine);
+
+        // A velocity that momentum 0 no longer reads is no obstacle.
+        let mut model = Solo::new(1.0);
+        let mut opt = Sgd::new(0.1).momentum(0.9);
+        for _ in 0..2 {
+            let grads = model.square_loss(Mode::TRAIN).unwrap().backward().unwrap();
+            opt.step(&mut model, grads).unwrap();
+            opt = opt.momentum(0.0);
+            model.to_dtype(DType::F64).unwrap();
+        }
+        assert_eq!(opt.steps(), 2);
     }
 
     /// A momentum below the accumulation dtype's range *is* zero to the kernel,

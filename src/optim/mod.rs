@@ -30,9 +30,10 @@
 //!
 //! Stated precisely, because a half-guarantee is worse than none: *every*
 //! rejection this layer can diagnose — a missing gradient, a gradient whose
-//! shape/dtype/device does not match its parameter, a non-float parameter, a
-//! module that visits one parameter twice or whose two walks disagree — is
-//! raised before the first [`Param::set`](crate::nn::Param::set), and neither
+//! shape/dtype/device does not match its parameter, a moment buffer that no
+//! longer does because the parameter was converted after an earlier step, a
+//! non-float parameter, a module that visits one parameter twice or whose two
+//! walks disagree — is raised before the first [`Param::set`](crate::nn::Param::set), and neither
 //! the model nor any moment buffer or step clock moves. Once that pre-pass has
 //! passed, two failures remain: the backend's (an allocation failure
 //! mid-update), and a hand-written module whose
@@ -49,6 +50,8 @@
 //! parameter with its path, [`Grads::wrt`](crate::Grads::wrt) reads its
 //! gradient, [`Param::is_frozen`](crate::nn::Param::is_frozen) says whether to
 //! skip it, and [`Param::set`](crate::nn::Param::set) stores the new value.
+//! [`Error::missing_grad`](crate::Error::missing_grad) is for a parameter the
+//! backward pass did not reach.
 //! `examples/custom_optimizer.rs` builds RMSprop this way and saves its state
 //! in the model's checkpoint.
 //!
