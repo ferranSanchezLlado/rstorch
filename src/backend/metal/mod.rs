@@ -755,6 +755,11 @@ fn checked_product(op: &'static str, values: impl IntoIterator<Item = usize>) ->
 }
 
 fn set_bytes<T>(encoder: &MetalEncoderRef, index: u64, values: &[T]) {
+    if values.is_empty() {
+        // A rank-0 layout or an unbatched matmul. The shader reads none of it,
+        // but Metal requires every declared argument to be bound.
+        return set_bytes(encoder, index, &[0u64]);
+    }
     let bytes = NonNull::new(values.as_ptr().cast::<c_void>().cast_mut())
         .expect("slice pointers are non-null");
     // SAFETY: `bytes` is valid for the supplied length and Metal copies it
@@ -1544,7 +1549,8 @@ impl MetalBackend {
         encode(&context, &pipe, p.len, &resources, |encoder| {
             encoder.set_buffer(0, Some(&p.buffer), 0);
             encoder.set_buffer(1, Some(&g.buffer), 0);
-            encoder.set_buffer(2, velocity.map(|value| &**value.buffer), 0);
+            // Every argument must be bound, though the first step reads no velocity.
+            encoder.set_buffer(2, Some(&velocity.unwrap_or(p).buffer), 0);
             encoder.set_buffer(3, Some(&next.buffer), 0);
             encoder.set_buffer(4, Some(&next_velocity.buffer), 0);
             set_bytes(encoder, 5, &[p.len as u64]);
