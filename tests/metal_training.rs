@@ -3,6 +3,7 @@
 #[path = "common/metal.rs"]
 mod gpu;
 
+use rstorch::BackwardOptions;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
 
@@ -318,6 +319,33 @@ fn prefetched_metal_batches_match_the_serial_ones() -> Result<()> {
             serial_x.mul_scalar(2.0)?.to_vec::<f32>()?
         );
         assert_eq!(ahead_y.to_vec::<i64>()?, serial_y.to_vec::<i64>()?);
+    }
+    Ok(())
+}
+
+/// The finiteness check rests on `0 · x` being NaN for a non-finite `x`, which
+/// a shader compiler with relaxed float rules is free to break.
+#[test]
+fn non_finite_gradients_are_detected_on_metal() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    let checked = BackwardOptions::new().with_anomaly_detection(true);
+    for (scale, finite) in [
+        (f32::MAX, true),
+        (f32::INFINITY, false),
+        (f32::NEG_INFINITY, false),
+        (f32::NAN, false),
+    ] {
+        let x = Tensor::ones([3], DType::F32, &METAL)?.traced()?;
+        let weights = Tensor::from_vec(vec![1.0, scale, 0.0], [3], &METAL)?;
+        let y = x.mul(&weights)?;
+        assert_eq!(y.backward()?.all_finite()?, finite, "{scale}");
+        match y.into_backward_with(&checked) {
+            Ok(_) => assert!(finite, "{scale}"),
+            Err(Error::NonFiniteGrad { node: "mul", .. }) => assert!(!finite, "{scale}"),
+            Err(other) => return Err(other),
+        }
     }
     Ok(())
 }

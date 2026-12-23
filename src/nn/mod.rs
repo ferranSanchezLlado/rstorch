@@ -122,6 +122,12 @@ use crate::tensor::Tensor;
 /// safe so custom implementations can report malformed walks as ordinary
 /// errors rather than creating undefined behavior.
 ///
+/// Both walks must also be *stable*: called again with nothing changed in
+/// between, they emit the same leaves under the same paths. An optimizer step
+/// walks a module mutably twice, once to check it against the validated plan and
+/// once to update it. A `visit_mut` that changes between those two calls is
+/// reported as an error, but parameters it had already reached stay updated.
+///
 /// Object-safe: `&dyn Module` drives the model-level utilities and, via
 /// stable dyn upcasting (Rust 1.86), the crate-private `Sequential` layer.
 pub trait Module {

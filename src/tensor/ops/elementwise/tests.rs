@@ -132,10 +132,18 @@ fn maximum_and_minimum() {
     assert_eq!(v(&a.maximum(&s).unwrap()), vec![1.0, 5.0, 0.0]);
 }
 
-/// `extremum_backward` is a pure function over already-detached operands,
-/// so unlike the closures it lives inside it can be driven without the
-/// engine exists. Ties and broadcast reduction are the parts worth
-/// pinning down early.
+/// Differentiate `op(a, b)` under the cotangent `g`, one gradient per operand.
+fn extremum_grads(
+    op: fn(&Tensor, &Tensor) -> Result<Tensor>,
+    a: &Tensor,
+    b: &Tensor,
+    g: &Tensor,
+) -> (Tensor, Tensor) {
+    let (a, b) = (a.traced().unwrap(), b.traced().unwrap());
+    let grads = op(&a, &b).unwrap().mul(g).unwrap().backward().unwrap();
+    (grads.wrt_input(&a).unwrap(), grads.wrt_input(&b).unwrap())
+}
+
 #[test]
 fn extremum_backward_splits_ties_and_reduces_broadcasts() {
     let a = t(&[1.0, 3.0, 5.0], [3]);
@@ -143,14 +151,14 @@ fn extremum_backward_splits_ties_and_reduces_broadcasts() {
     let g = t(&[10.0, 10.0, 10.0], [3]);
 
     // b, tie, a wins: the tied element hands each side half the cotangent.
-    let grads = extremum_backward(&g, &a, &b, a.dims(), b.dims(), true).unwrap();
-    assert_eq!(v(grads[0].as_ref().unwrap()), vec![0.0, 5.0, 10.0]);
-    assert_eq!(v(grads[1].as_ref().unwrap()), vec![10.0, 5.0, 0.0]);
+    let (da, db) = extremum_grads(Tensor::maximum, &a, &b, &g);
+    assert_eq!(v(&da), vec![0.0, 5.0, 10.0]);
+    assert_eq!(v(&db), vec![10.0, 5.0, 0.0]);
 
     // `minimum` flips which side wins, tie handling unchanged.
-    let grads = extremum_backward(&g, &a, &b, a.dims(), b.dims(), false).unwrap();
-    assert_eq!(v(grads[0].as_ref().unwrap()), vec![10.0, 5.0, 0.0]);
-    assert_eq!(v(grads[1].as_ref().unwrap()), vec![0.0, 5.0, 10.0]);
+    let (da, db) = extremum_grads(Tensor::minimum, &a, &b, &g);
+    assert_eq!(v(&da), vec![10.0, 5.0, 0.0]);
+    assert_eq!(v(&db), vec![0.0, 5.0, 10.0]);
 
     // A broadcast operand's cotangent comes back at that operand's own
     // shape: max([[1,1],[4,4]], [[2,3],[2,3]]) takes the row in the top
@@ -158,11 +166,11 @@ fn extremum_backward_splits_ties_and_reduces_broadcasts() {
     let col = t(&[1.0, 4.0], [2, 1]);
     let row = t(&[2.0, 3.0], [2]);
     let g = t(&[1.0, 1.0, 1.0, 1.0], [2, 2]);
-    let grads = extremum_backward(&g, &col, &row, col.dims(), row.dims(), true).unwrap();
-    assert_eq!(grads[0].as_ref().unwrap().dims(), &[2, 1]);
-    assert_eq!(v(grads[0].as_ref().unwrap()), vec![0.0, 2.0]);
-    assert_eq!(grads[1].as_ref().unwrap().dims(), &[2]);
-    assert_eq!(v(grads[1].as_ref().unwrap()), vec![1.0, 1.0]);
+    let (dcol, drow) = extremum_grads(Tensor::maximum, &col, &row, &g);
+    assert_eq!(dcol.dims(), &[2, 1]);
+    assert_eq!(v(&dcol), vec![0.0, 2.0]);
+    assert_eq!(drow.dims(), &[2]);
+    assert_eq!(v(&drow), vec![1.0, 1.0]);
 }
 
 #[test]

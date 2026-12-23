@@ -19,3 +19,8 @@ half = "2"
 [features]
 default = []
 typed = ["rstorch/typed"]
+testing = ["rstorch/testing"]
+
+[[test]]
+name = "custom_allocator"
+required-features = ["testing"]

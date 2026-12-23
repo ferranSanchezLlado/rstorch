@@ -32,20 +32,22 @@ impl Forward for Mlp {
 
 fn train_step(model: &mut Mlp, optimizer: &mut Adam, x: &Tensor, y: &Tensor) -> Result<()> {
     let loss = model.forward(x, Mode::TRAIN)?.cross_entropy(y)?;
-    optimizer.step(model, loss.backward()?)?;
+    optimizer.step(model, loss.into_backward()?)?;
     Ok(())
 }
 ```
 
-There is no `zero_grad`: gradients are returned by `backward` instead of being
-stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
+There is no `zero_grad`: gradients are returned by `into_backward` (or
+`backward`, which keeps the graph) instead of being stored in parameters. The
+complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 
 ## The short version
 
 - `Tensor` has no type parameters. Shape, dtype, and device are runtime values.
 - `backward` returns a `Grads` value. It is not `Clone`, and the built-in
   optimizer `step` methods consume it, so one gradient result cannot be
-  accidentally stepped twice.
+  accidentally stepped twice. `into_backward` does the same while consuming the
+  loss, which frees the graph as the gradients are produced.
 - Fallible tensor operations have named `Result`-returning methods. Operator
   forms are available when a panic on invalid input is acceptable.
 - Dtypes are explicit. Missing backend kernels return an error instead of
@@ -58,7 +60,7 @@ stored in parameters. The complete loop is in [`examples/mlp.rs`](examples/mlp.r
 | Area | Contents |
 |---|---|
 | Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
-| Autograd | Reverse-mode gradients, input gradients, gradient norms, clipping, scaling, and merging |
+| Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
 | `nn` | Linear, convolution/pooling, activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
 | `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
@@ -111,7 +113,7 @@ The examples that download data need network access. The hub cache uses
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |
 | `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, and lossless I64/Bool storage |
-| `testing` | off | The finite-difference gradient helper used by the test suite |
+| `testing` | off | Test helpers: the finite-difference `check_grad`, and a `CountingAllocator` that a test binary can install as its global allocator |
 | `bench-resnet` | off | Enables the long `resnet_mnist` benchmark |
 
 Dense elementwise chains can also use the experimental deferred executor:

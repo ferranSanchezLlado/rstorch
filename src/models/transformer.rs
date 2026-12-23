@@ -1,15 +1,16 @@
 //! A config-driven decoder-only transformer with incremental KV caching.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::nn::{
-    Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, scaled_dot_product_attention,
+    Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, init,
+    scaled_dot_product_attention,
 };
-use crate::persist::{Envelope, Limits, LoadOptions};
+use crate::persist::{Envelope, Limits, reserved_optimizer_path};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -255,6 +256,77 @@ impl TransformerConfig {
             )
         })?;
         Ok(config)
+    }
+
+    /// Check that `envelope` holds exactly the tensors this architecture owns, in
+    /// the shapes the config implies and in one shared float dtype.
+    ///
+    /// The config is untrusted text, while the tensors have already passed the
+    /// reader's [`Limits`]. Matching each dimension against a tensor that is
+    /// actually present means a model built from this config needs no more
+    /// elements than the file contained. The walk stops at the first absent
+    /// tensor, so `num_layers` cannot drive it past the file's contents either.
+    fn check_tensors(&self, envelope: &Envelope) -> Result<()> {
+        let (width, hidden) = (self.embed_dim, self.feed_forward_dim);
+        let mut shared = None;
+        let mut expected = HashSet::new();
+        let mut check = |path: &str, dims: &[usize]| -> Result<()> {
+            let tensor = envelope.tensor(path).ok_or_else(|| {
+                Error::persistence(format!(
+                    "missing tensor `{path}` (required by the checkpoint's config)"
+                ))
+            })?;
+            if tensor.dims() != dims {
+                return Err(Error::persistence(format!(
+                    "tensor `{path}` shape mismatch: file has {:?}, its config implies {dims:?}",
+                    tensor.dims()
+                )));
+            }
+            let dtype = tensor.dtype();
+            let first = *shared.get_or_insert(dtype);
+            if !dtype.is_float() || dtype != first {
+                return Err(Error::persistence(format!(
+                    "tensor `{path}` has dtype {dtype}: model tensors must share one float \
+                     dtype (the first is {first})"
+                )));
+            }
+            expected.insert(path.to_string());
+            Ok(())
+        };
+
+        check("token_embedding.weight", &[self.vocab_size, width])?;
+        check("position_embedding.weight", &[self.max_seq_len, width])?;
+        for layer in 0..self.num_layers {
+            let mut check =
+                |name: &str, dims: &[usize]| check(&format!("blocks.{layer}.{name}"), dims);
+            for norm in ["norm1", "norm2"] {
+                check(&format!("{norm}.weight"), &[width])?;
+                check(&format!("{norm}.bias"), &[width])?;
+            }
+            for projection in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                check(&format!("attention.{projection}.weight"), &[width, width])?;
+            }
+            check("feed_forward1.weight", &[hidden, width])?;
+            check("feed_forward1.bias", &[hidden])?;
+            check("feed_forward2.weight", &[width, hidden])?;
+            check("feed_forward2.bias", &[width])?;
+        }
+        check("final_norm.weight", &[width])?;
+        check("final_norm.bias", &[width])?;
+        check("output.weight", &[self.vocab_size, width])?;
+        check("output.bias", &[self.vocab_size])?;
+
+        let extra = envelope
+            .tensors()
+            .keys()
+            .find(|path| !reserved_optimizer_path(path) && !expected.contains(*path));
+        match extra {
+            Some(path) => Err(Error::persistence(format!(
+                "unexpected tensor `{path}` (not part of the architecture in the \
+                 checkpoint's config)"
+            ))),
+            None => Ok(()),
+        }
     }
 }
 #[derive(rstorch::Module)]
@@ -652,10 +724,17 @@ impl DecoderTransformer {
     /// Load an [`Envelope`] from disk, reconstruct the architecture from its
     /// config section, and load its exact model tensor state on `device`.
     ///
+    /// The model comes back in the float dtype its tensors were saved in, so
+    /// `device` has to support that dtype. The config is checked against the
+    /// tensors in the file before anything is built, so a corrupt or hostile one
+    /// cannot make construction allocate more elements than the file holds.
+    ///
     /// # Errors
     ///
-    /// Invalid/missing config, model state conversion, exact state-dict
-    /// matching, reader-limit, and filesystem errors propagate.
+    /// [`Error::Persistence`] if the config is missing or invalid, disagrees
+    /// with the file's tensors, or if those tensors do not share one float dtype
+    /// or cannot be placed on `device`. Construction, reader-limit, and
+    /// filesystem errors propagate.
     pub fn load_checkpoint(
         path: impl AsRef<Path>,
         device: &Device,
@@ -666,9 +745,25 @@ impl DecoderTransformer {
             .section("config")
             .ok_or_else(|| Error::persistence("checkpoint has no config section"))?;
         let config = TransformerConfig::decode(encoded)?;
+        config.check_tensors(&envelope)?;
         let mut model = Self::new(config, device, &mut Rng::seed(0))?;
-        let options = LoadOptions::strict().with_limits(*limits);
-        crate::persist::load_model_state(&mut model, &envelope, &options)?;
+        // Every parameter is replaced by the stored tensor as it is, dtype
+        // included. Layers are constructed in F32, and casting them first would
+        // tie loading to the casts a device happens to implement.
+        init::apply(&mut model, |path, _| {
+            let host = envelope.tensor(path).ok_or_else(|| {
+                Error::persistence(format!("missing tensor `{path}` in the checkpoint"))
+            })?;
+            crate::checkpoint::from_host_tensor(host, device).map_err(|source| {
+                Error::persistence_with(
+                    format!(
+                        "cannot place tensor `{path}` of dtype {} on {device}",
+                        host.dtype()
+                    ),
+                    source,
+                )
+            })
+        })?;
         Ok(model)
     }
 }
@@ -707,6 +802,7 @@ fn checked_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtype::DType;
     use crate::nn::ModuleExt;
 
     const CPU: Device = Device::Cpu;
@@ -879,6 +975,167 @@ mod tests {
                     (a - b).abs() < 1e-6,
                     "step {position} diverged after a rejected step: {a} vs {b}"
                 );
+            }
+        }
+    }
+
+    /// A scratch checkpoint path, removed when the test ends however it ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            Scratch(std::env::temp_dir().join(format!(
+                "rstorch-transformer-{tag}-{}.safetensors",
+                std::process::id()
+            )))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The config section is as untrusted as the tensors: a few digits in it
+    /// must not be able to request memory the file does not back up.
+    #[test]
+    fn a_config_the_tensors_do_not_back_is_rejected_before_construction() {
+        let model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(5)).unwrap();
+        let mut honest = Envelope::new();
+        crate::persist::save_model_state(&model, &mut honest).unwrap();
+
+        const MAX: usize = usize::MAX;
+        let hostile = [
+            ("vocab", config().with_vocab_size(MAX / 8)),
+            ("vocab overflow", config().with_vocab_size(MAX)),
+            ("sequence", config().with_max_seq_len(MAX / 8)),
+            ("layers", config().with_num_layers(MAX)),
+            ("one layer too many", config().with_num_layers(3)),
+            ("feed-forward", config().with_feed_forward_dim(MAX / 8)),
+            ("width", config().with_embed_dim(MAX / 8).with_num_heads(1)),
+            (
+                "everything",
+                TransformerConfig::new(MAX, MAX, MAX, MAX, MAX).with_feed_forward_dim(MAX),
+            ),
+        ];
+        let limits = Limits::default().with_max_total_bytes(1 << 20);
+        let file = Scratch::new("hostile");
+        for (name, config) in hostile {
+            for mut envelope in [honest.clone(), Envelope::new()] {
+                envelope.set_section("config", config.encode()).unwrap();
+                envelope.save(&file.0, &limits).unwrap();
+                let result = DecoderTransformer::load_checkpoint(&file.0, &CPU, &limits);
+                assert!(
+                    matches!(result, Err(Error::Persistence { .. })),
+                    "{name}: {:?}",
+                    result.err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reduced_precision_model_round_trips_in_its_own_dtype() {
+        let file = Scratch::new("dtype");
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(6)).unwrap();
+            model.to_dtype(dtype).unwrap();
+            model.save_checkpoint(&file.0, &Limits::default()).unwrap();
+
+            let restored =
+                DecoderTransformer::load_checkpoint(&file.0, &CPU, &Limits::default()).unwrap();
+            let (mut saved, mut loaded) = (Envelope::new(), Envelope::new());
+            crate::persist::save_model_state(&model, &mut saved).unwrap();
+            crate::persist::save_model_state(&restored, &mut loaded).unwrap();
+            assert_eq!(loaded, saved, "{dtype}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_mixing_float_dtypes_is_rejected() {
+        let mut model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(7)).unwrap();
+        let mut envelope = Envelope::new();
+        crate::persist::save_model_state(&model, &mut envelope).unwrap();
+        model.to_dtype(DType::F16).unwrap();
+        let mut half = Envelope::new();
+        crate::persist::save_model_state(&model, &mut half).unwrap();
+        let path = "output.weight";
+        envelope.insert_tensor(path, half.tensor(path).unwrap().clone());
+        envelope.set_section("config", config().encode()).unwrap();
+
+        let file = Scratch::new("mixed");
+        envelope.save(&file.0, &Limits::default()).unwrap();
+        let error = DecoderTransformer::load_checkpoint(&file.0, &CPU, &Limits::default())
+            .err()
+            .expect("mixed dtypes must not load");
+        assert!(matches!(error, Error::Persistence { .. }), "{error}");
+        assert!(error.to_string().contains(path), "{error}");
+    }
+
+    /// Extra tensors must be refused from the file alone. Building the model
+    /// first and letting the state dict disagree afterwards gives the same
+    /// verdict at the cost of a whole model.
+    #[test]
+    fn tensors_the_config_does_not_account_for_are_rejected_before_construction() {
+        let model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(10)).unwrap();
+        let mut envelope = Envelope::new();
+        crate::persist::save_model_state(&model, &mut envelope).unwrap();
+
+        let error = config()
+            .with_num_layers(1)
+            .check_tensors(&envelope)
+            .unwrap_err();
+        assert!(matches!(error, Error::Persistence { .. }), "{error}");
+        assert!(error.to_string().contains("blocks.1."), "{error}");
+
+        // Optimizer tensors share the envelope without belonging to the model.
+        let moment = envelope.tensor("output.bias").unwrap().clone();
+        envelope.insert_tensor("optim.output.bias.m", moment);
+        config().check_tensors(&envelope).unwrap();
+    }
+
+    /// The loader never casts, so any dtype the device can store loads, and the
+    /// calling thread's fusion setting cannot change the outcome.
+    #[test]
+    fn an_f64_checkpoint_loads_the_same_with_and_without_fusion() {
+        let model = DecoderTransformer::new(config(), &CPU, &mut Rng::seed(11)).unwrap();
+        let mut envelope = Envelope::new();
+        for (path, tensor) in model.state_dict().unwrap() {
+            let wide = tensor.to_vec::<f32>().unwrap();
+            let wide = wide.into_iter().map(f64::from).collect();
+            let wide = Tensor::from_vec(wide, tensor.dims(), &CPU).unwrap();
+            envelope.insert_tensor(path, crate::checkpoint::to_host_tensor(&wide).unwrap());
+        }
+        envelope.set_section("config", config().encode()).unwrap();
+        let file = Scratch::new("f64");
+        envelope.save(&file.0, &Limits::default()).unwrap();
+
+        for fusion in [false, true] {
+            let _guard = crate::lazy::set_fusion(fusion);
+            let mut restored =
+                DecoderTransformer::load_checkpoint(&file.0, &CPU, &Limits::default()).unwrap();
+            let ids = Tensor::from_vec(vec![1i64, 2, 3], [1, 3], &CPU).unwrap();
+            let logits = restored.logits(&ids, Mode::EVAL).unwrap();
+            assert_eq!(logits.to_vec::<f64>().unwrap().len(), 3 * 11);
+            let mut loaded = Envelope::new();
+            crate::persist::save_model_state(&restored, &mut loaded).unwrap();
+            assert_eq!(loaded.tensors(), envelope.tensors(), "fusion {fusion}");
+
+            // Metal cannot store F64: the refusal says which dtype and device.
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            {
+                let metal = Device::Metal(0);
+                if Tensor::zeros([1], DType::F32, &metal).is_err() {
+                    continue; // no usable Metal device on this machine
+                }
+                let error =
+                    DecoderTransformer::load_checkpoint(&file.0, &metal, &Limits::default())
+                        .err()
+                        .expect("Metal has no F64 storage");
+                assert!(matches!(error, Error::Persistence { .. }), "{error}");
+                let text = error.to_string();
+                assert!(text.contains("f64") && text.contains("metal"), "{text}");
             }
         }
     }
