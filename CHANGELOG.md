@@ -22,6 +22,25 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   and float casting is opt-in. A failed import leaves the model unchanged.
 - `HostTensor::from_tensor` and `HostTensor::to_tensor` convert between live
   tensors and their persisted form.
+- `data::hub::HfRepo` (feature `hub`) downloads files of any Hugging Face Hub
+  repository into the local cache. Bodies are streamed to disk, checked against
+  the published size and hash, and resumed after an interruption.
+- `DataLoader::prefetch(workers, depth)` builds batches on background threads,
+  in the same order and with the same contents as the plain loader. `Arc<D>` is
+  a `Dataset` when `D` is.
+- `DataLoader::with_sampler` and the `Sampler` trait choose what an epoch
+  visits, with sequential, shuffled, subset, and weighted samplers built in.
+- `data::pad_sequences` stacks sequences of different lengths and returns the
+  padding mask that attention layers take.
+- `data::transforms` wraps any dataset with per-item transforms: `RandomCrop`,
+  `RandomHorizontalFlip`, `Normalize`, or a closure. Their randomness depends
+  only on the seed, the epoch, and the item, never on batching or threads.
+  `Dataset::batch_for_epoch` carries the epoch to them. It is a provided
+  method, so a wrapper dataset that only forwards `batch` keeps compiling but
+  shows epoch 0 forever to a `Transformed` inside it: forward `batch_for_epoch`
+  as well.
+- `data::hub::Cifar10Dataset`, `data::CsvDataset` for numeric tables, and
+  `data::TextLineDataset`.
 - `Tensor::into_backward` runs backward while consuming the loss, so each saved
   activation is freed as soon as its op is differentiated instead of living
   through the optimizer step.

@@ -299,6 +299,30 @@ fn empty_axis_sum_matches_cpu_instead_of_panicking() -> Result<()> {
     Ok(())
 }
 
+/// Prefetch workers encode their gathers into the same command queue as the
+/// training thread, which must neither lose nor mix up a batch.
+#[test]
+fn prefetched_metal_batches_match_the_serial_ones() -> Result<()> {
+    if !gpu::available() {
+        return Ok(());
+    }
+    let x: Vec<f32> = (0..400).map(|v| v as f32).collect();
+    let dataset = TensorDataset::new(
+        Tensor::from_vec(x, [200, 2], &METAL)?,
+        Tensor::from_vec((0..200i64).collect(), [200], &METAL)?,
+    )?;
+    let loader = DataLoader::new(dataset, 3).shuffle(1).prefetch(4, 8);
+    for (ahead, serial) in loader.batches().zip(loader.loader().batches()) {
+        let ((ahead_x, ahead_y), (serial_x, serial_y)) = (ahead?, serial?);
+        assert_eq!(
+            ahead_x.mul_scalar(2.0)?.to_vec::<f32>()?,
+            serial_x.mul_scalar(2.0)?.to_vec::<f32>()?
+        );
+        assert_eq!(ahead_y.to_vec::<i64>()?, serial_y.to_vec::<i64>()?);
+    }
+    Ok(())
+}
+
 /// Metal has no `F64`, so the conversion pass fails before anything commits.
 #[test]
 fn a_failed_model_cast_leaves_the_model_untouched() {
