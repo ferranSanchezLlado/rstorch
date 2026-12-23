@@ -23,7 +23,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   the corpus: 1000 merges over 200 KB of prose take about 40 ms instead of
   several seconds. `encode` no longer scans the text once per merge when the
   vocabulary has more than 64 of them: on English text it is about 2x faster
-  with 65 merges and 5x with 256. Merges and ids are unchanged.
+  with 65 merges and 5x with 256. Text that is one long run of a character is
+  the exception: with a vocabulary trained on such runs it is 2x to 16x slower,
+  at up to 40 ns per byte. Merges and ids are unchanged.
 - The minimum `serde_json` is 1.0.157. Tokenizer files are parsed into
   `serde_json::Value`, which a crafted file could use to overflow the stack in
   earlier releases (RUSTSEC-2026-0650).
