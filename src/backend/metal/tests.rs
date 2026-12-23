@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
 use crate::backend::conformance::{self, Call, generated};
@@ -14,21 +14,14 @@ const METAL: Device = Device::Metal(0);
 static HARDWARE_LANE: Mutex<()> = Mutex::new(());
 
 /// Serialize hardware tests, but make ordinary no-GPU development runs
-/// pass cleanly. A poisoned lane means an earlier hardware test already
-/// reported the real failure; skipping the rest avoids a misleading
-/// cascade of `PoisonError`s.
+/// pass cleanly. A panic in one hardware test does not stop the others: a test
+/// that skipped itself for it would be reported as passed.
 pub(crate) fn hardware_lane() -> Option<MutexGuard<'static, ()>> {
     if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_some() {
         eprintln!("skipping Metal hardware test: RSTORCH_SKIP_METAL_TESTS is set");
         return None;
     }
-    let guard = match HARDWARE_LANE.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            eprintln!("skipping Metal hardware test: shared hardware lane is poisoned");
-            return None;
-        }
-    };
+    let guard = HARDWARE_LANE.lock().unwrap_or_else(PoisonError::into_inner);
     Tensor::zeros([1], DType::F32, &METAL).unwrap_or_else(|error| {
         panic!(
             "Metal is enabled but device initialization failed: {error}. Set \
