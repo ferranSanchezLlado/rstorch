@@ -8,9 +8,10 @@
 //! These are integration tests because they exercise the public API and the
 //! finite-difference helper used by downstream code.
 
-use rstorch::nn::{Mode, Param};
+use rstorch::nn::{Forward, Linear, Mode, ModuleExt, Param};
+use rstorch::optim::Sgd;
 use rstorch::testing::check_grad;
-use rstorch::{Device, Error, Result, Tensor};
+use rstorch::{DType, Device, Error, Result, Rng, Tensor};
 
 const CPU: Device = Device::Cpu;
 
@@ -561,4 +562,63 @@ fn analytic_silu_and_softplus_and_elu_match_hand_computed_values() {
     let neg_one = t(&[-1.0], [1]);
     let want = (-1.0f32).exp() - 1.0;
     assert!((v(&neg_one.elu(1.0).unwrap())[0] - want).abs() < 1e-6);
+}
+
+// ===========================================================================
+// Singular points
+// ===========================================================================
+
+/// One all-zero row used to turn the whole weight into NaN on the first step,
+/// behind a perfectly finite loss.
+#[test]
+fn a_step_through_a_zero_row_leaves_the_weights_finite() {
+    let x = t(&[0.0, 0.0, 1.0, -2.0], [2, 2]);
+    let mut layer = Linear::new(2, 2, &CPU, &mut Rng::seed(0))
+        .unwrap()
+        .without_bias();
+    let mut sgd = Sgd::new(0.1);
+    let h = layer.forward(&x, Mode::TRAIN).unwrap();
+    let loss = h
+        .norm(1, 2.0)
+        .unwrap()
+        .add(&h.std(1).unwrap())
+        .unwrap()
+        .sum_all()
+        .unwrap();
+    assert!(loss.item().unwrap().is_finite());
+    sgd.step(&mut layer, loss.backward().unwrap()).unwrap();
+    for (path, value) in layer.state_dict().unwrap() {
+        assert!(v(&value).iter().all(|w| w.is_finite()), "{path}: {value:?}");
+    }
+}
+
+// ===========================================================================
+// F64
+// ===========================================================================
+
+#[test]
+fn f64_losses_and_layers_match_finite_differences() {
+    let t64 = |data: &[f64], shape: [usize; 2]| Tensor::from_vec(data.to_vec(), shape, &CPU);
+    let logits = t64(&[1.0, -0.5, 2.0, 0.25, 1.5, -1.0], [2, 3]).unwrap();
+    let labels = Tensor::from_vec(vec![2i64, 0], [2], &CPU).unwrap();
+    let padded = Tensor::from_vec(vec![2i64, -100], [2], &CPU).unwrap();
+
+    // Tolerances only double precision can meet.
+    let (eps, tol) = (1e-5, 1e-8);
+    let x = std::slice::from_ref(&logits);
+    check_grad(|i| i[0].cross_entropy(&labels), x, eps, tol).unwrap();
+    check_grad(
+        |i| i[0].cross_entropy_ignore_index(&padded, -100),
+        x,
+        eps,
+        tol,
+    )
+    .unwrap();
+
+    let mut layer = Linear::new(3, 2, &CPU, &mut Rng::seed(0)).unwrap();
+    layer.to_dtype(DType::F64).unwrap();
+    let out = layer.forward(&logits, Mode::TRAIN).unwrap();
+    assert_eq!(out.dtype(), DType::F64);
+    let grads = out.cross_entropy(&labels.clamp(0.0, 1.0).unwrap()).unwrap();
+    assert_eq!(grads.backward().unwrap().len(), 2);
 }

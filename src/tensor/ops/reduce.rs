@@ -32,9 +32,11 @@
 //!
 //! # Numerics
 //!
-//! - Accumulation happens in the wide [`Acc`](crate::dtype::Element::Acc)
-//!   type inside the kernel, with a single cast at output, so a long `f16`
-//!   sum cannot saturate to infinity on its way to an in-range total.
+//! - Accumulation happens in at least the wide
+//!   [`Acc`](crate::dtype::Element::Acc) type inside the kernel, with a single
+//!   cast at output, so a long `f16` sum cannot saturate to infinity on its way
+//!   to an in-range total. The CPU totals `sum`/`mean` in `f64`, because an
+//!   `f32` total of ones stops growing at 2²⁴.
 //! - `var`/`std` use **`correction = 1`** (Bessel's correction), `PyTorch`'s
 //!   default, and are float-only.
 //! - `softmax`/`log_softmax` use the standard max-shifted formulas, so a row
@@ -53,7 +55,7 @@
 //! | `mean(axis)` | the same, scaled by `1/n` |
 //! | `max`/`min(axis)` | route to the winners, splitting ties evenly; a line whose extremum is `NaN` has no winner and gets an all-`NaN` cotangent |
 //! | `prod(axis)` | the leave-one-out product ∏_{j≠k} xⱼ, built from the product over the *non-zero* elements so that a line containing a zero is finite and correct rather than `0/0` |
-//! | `var`/`std`, `norm`, `log_softmax` | none of their own — they are *composed* from recorded ops (`mean`/`sub`/`mul`/`sum`/`sqrt`/`exp`/`div`), so the engine differentiates the composition |
+//! | `var`/`std`, `norm`, `log_softmax` | *composed* from recorded ops (`mean`/`sub`/`mul`/`sum`/`exp`/`div`), so the engine differentiates the composition; the outer root of `std` and `norm` is the exception, a node of its own whose gradient at zero is zero |
 //! | `softmax` | the fused last-axis `F32`/`F64` path records one node with `y · (g − Σ(g · y))`; other variants retain the composed path |
 //! | `argmax`/`argmin` | not differentiable ([`I64`](crate::DType::I64) output); they never reach the record seam |
 //!
@@ -64,7 +66,7 @@
 
 use crate::autograd::{BackwardFn, record};
 use crate::backend::{ArgReduceOp, FusedOp, ReduceOp, dispatch};
-use crate::dtype::DType;
+use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::tensor::Tensor;
@@ -341,28 +343,39 @@ fn fold_all_wide(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor>
     if !matches!(kind, ReduceOp::Sum) {
         require_non_empty_all(op, x)?;
     }
-    let accumulation_dtype = x.dtype().accumulation_dtype();
-    let mut cur = if accumulation_dtype != x.dtype() {
-        x.to_dtype(accumulation_dtype)?
-    } else {
-        x.clone()
-    };
+    let mut cur = x.to_dtype(x.dtype().accumulation_dtype())?;
     for axis in (0..x.rank()).rev() {
         cur = axis_reduce(op, kind, &cur, axis, false)?;
     }
     Ok(cur)
 }
 
-fn narrow_all(value: Tensor, dtype: DType) -> Result<Tensor> {
-    if value.dtype() == dtype {
-        Ok(value)
-    } else {
-        value.to_dtype(dtype)
-    }
+fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
+    fold_all_wide(op, kind, x)?.to_dtype(x.dtype())
 }
 
-fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
-    narrow_all(fold_all_wide(op, kind, x)?, x.dtype())
+/// The sum of every element, or their mean, as a rank-0 scalar with one
+/// recorded backward. The CPU totals the whole tensor in one go; other devices
+/// reduce axis by axis in the accumulation dtype.
+pub(crate) fn total_all(op: &'static str, x: &Tensor, mean: bool) -> Result<Tensor> {
+    let n = x.num_elements() as f64;
+    let storage = match dispatch::backend(x.device()).total(x.ready_view()?, mean) {
+        Ok(storage) => storage,
+        Err(Error::Unsupported { .. }) if x.device() != Device::Cpu => {
+            let sum = fold_all_wide(op, ReduceOp::Sum, x)?;
+            let total = if mean { sum.div_scalar(n)? } else { sum };
+            return total.to_dtype(x.dtype());
+        }
+        Err(e) => return Err(e.with_op(op)),
+    };
+    let out = Tensor::from_parts(storage, Layout::contiguous(())?);
+    let src_dims = x.dims().to_vec();
+    Ok(record(op, out, &[x], |_| {
+        move |_, g| {
+            let g = if mean { g.div_scalar(n)? } else { g.clone() };
+            Ok(vec![Some(g.broadcast_to(src_dims.clone())?)])
+        }
+    }))
 }
 
 /// The shared body of `var`/`var_keepdim`/`std`/`std_keepdim`: the mean of the
@@ -370,10 +383,15 @@ fn fold_all(op: &'static str, kind: ReduceOp, x: &Tensor) -> Result<Tensor> {
 /// the gradient — including the path through the mean, which is what makes it
 /// exactly `2(xᵢ − x̄)/(n−1)` — comes out of the engine, not a hand-written
 /// closure).
-fn variance(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+///
+/// The result stays in the accumulation dtype: a squared `f16` deviation
+/// overflows from 256 up, long before the variance or its root need to. The
+/// callers narrow once, at the end.
+fn variance_wide(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
     require_float(op, x)?;
     let n = x.dims()[axis];
     require_correction(op, n)?;
+    let x = x.to_dtype(x.dtype().accumulation_dtype())?;
     let deviation = x.sub(&x.mean_keepdim(axis as isize)?)?;
     let squares = deviation.mul(&deviation)?;
     let summed = if keepdim {
@@ -384,17 +402,52 @@ fn variance(op: &'static str, x: &Tensor, axis: usize, keepdim: bool) -> Result<
     summed.div_scalar((n - 1) as f64)
 }
 
-/// The whole-tensor variance, same contract as [`variance`].
+/// The whole-tensor variance, same contract as [`variance_wide`].
 fn variance_all_wide(op: &'static str, x: &Tensor) -> Result<Tensor> {
     require_float(op, x)?;
     let n = x.num_elements();
     require_correction(op, n)?;
+    let x = x.to_dtype(x.dtype().accumulation_dtype())?;
     let deviation = x.sub(&x.mean_all()?)?;
-    fold_all_wide(op, ReduceOp::Sum, &deviation.mul(&deviation)?)?.div_scalar((n - 1) as f64)
+    total_all(op, &deviation.mul(&deviation)?, false)?.div_scalar((n - 1) as f64)
 }
 
 fn variance_all(op: &'static str, x: &Tensor) -> Result<Tensor> {
-    narrow_all(variance_all_wide(op, x)?, x.dtype())
+    variance_all_wide(op, x)?.to_dtype(x.dtype())
+}
+
+/// `total^(1/p)`, the outer root of `norm` (over `Σ|x|ᵖ`) and `std` (over the
+/// variance, with `p = 2`).
+///
+/// Not a plain `sqrt`/`pow`, because of the gradient at zero: the root's slope
+/// is infinite there, and the chain rule multiplies it by the zero slope of the
+/// powers underneath into a NaN. Zero is the minimum of both statistics, so
+/// zero is a valid subgradient, and it is the one `PyTorch` returns.
+fn root(op: &'static str, total: &Tensor, p: f64) -> Result<Tensor> {
+    let total_d = total.detach();
+    let out = if p == 2.0 {
+        total_d.sqrt()?
+    } else {
+        total_d.pow(1.0 / p)?
+    };
+    let out_d = out.detach();
+    Ok(record(op, out, &[total], |_| {
+        move |_, g| {
+            // d(t^(1/p))/dt = 1 / (p · t^(1 − 1/p)), and that power is the
+            // output itself for a square root.
+            let divisor = if p == 2.0 {
+                out_d.clone()
+            } else {
+                total_d.pow(1.0 - 1.0 / p)?
+            };
+            let singular = total_d.eq(&total_d.zeros_like()?)?;
+            Ok(vec![Some(
+                g.div(&divisor)?
+                    .div_scalar(p)?
+                    .masked_fill(&singular, 0.0)?,
+            )])
+        }
+    }))
 }
 
 /// The shared, numerically stable core of `softmax`/`log_softmax`.
@@ -533,7 +586,7 @@ impl Tensor {
     /// # Errors
     /// [`Error::Unsupported`] on a dtype without a sum.
     pub fn sum_all(&self) -> Result<Tensor> {
-        fold_all("sum_all", ReduceOp::Sum, self)
+        total_all("sum_all", self, false)
     }
 
     // ---- mean ------------------------------------------------------------
@@ -562,8 +615,9 @@ impl Tensor {
 
     /// Mean of every element, as a rank-0 scalar.
     ///
-    /// Computed as `sum_all / n` (one division at the end) rather than as a
-    /// cascade of per-axis means.
+    /// Computed as one total divided once at the end, rather than as a cascade
+    /// of per-axis means. On the CPU the total cannot overflow where the mean
+    /// would not.
     ///
     /// # Errors
     /// [`Error::InvalidArg`] on an empty tensor, [`Error::Unsupported`] on a
@@ -571,10 +625,7 @@ impl Tensor {
     pub fn mean_all(&self) -> Result<Tensor> {
         const OP: &str = "mean_all";
         require_non_empty_all(OP, self)?;
-        narrow_all(
-            fold_all_wide(OP, ReduceOp::Sum, self)?.div_scalar(self.num_elements() as f64)?,
-            self.dtype(),
-        )
+        total_all(OP, self, true)
     }
 
     // ---- max / min -------------------------------------------------------
@@ -719,7 +770,7 @@ impl Tensor {
     pub fn var(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "var";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, false)
+        variance_wide(OP, self, ax, false)?.to_dtype(self.dtype())
     }
 
     /// Variance over `axis` (`correction = 1`), keeping the axis at size 1.
@@ -729,7 +780,7 @@ impl Tensor {
     pub fn var_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "var_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, true)
+        variance_wide(OP, self, ax, true)?.to_dtype(self.dtype())
     }
 
     /// Variance of every element (`correction = 1`), as a rank-0 scalar.
@@ -742,14 +793,15 @@ impl Tensor {
     }
 
     /// Standard deviation over `axis` (`correction = 1`), dropping the axis —
-    /// the square root of [`var`](Tensor::var).
+    /// the square root of [`var`](Tensor::var). The gradient of a constant
+    /// line is zero.
     ///
     /// # Errors
     /// As [`var`](Tensor::var).
     pub fn std(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, false)?.sqrt()
+        root(OP, &variance_wide(OP, self, ax, false)?, 2.0)?.to_dtype(self.dtype())
     }
 
     /// Standard deviation over `axis` (`correction = 1`), keeping the axis at
@@ -760,7 +812,7 @@ impl Tensor {
     pub fn std_keepdim(&self, axis: isize) -> Result<Tensor> {
         const OP: &str = "std_keepdim";
         let ax = self.shape().resolve_axis(axis, OP)?;
-        variance(OP, self, ax, true)?.sqrt()
+        root(OP, &variance_wide(OP, self, ax, true)?, 2.0)?.to_dtype(self.dtype())
     }
 
     /// Standard deviation of every element (`correction = 1`), as a rank-0
@@ -769,7 +821,8 @@ impl Tensor {
     /// # Errors
     /// As [`var`](Tensor::var).
     pub fn std_all(&self) -> Result<Tensor> {
-        narrow_all(variance_all_wide("std_all", self)?.sqrt()?, self.dtype())
+        const OP: &str = "std_all";
+        root(OP, &variance_all_wide(OP, self)?, 2.0)?.to_dtype(self.dtype())
     }
 
     // ---- softmax ---------------------------------------------------------
@@ -825,10 +878,10 @@ impl Tensor {
     /// the Euclidean/L2 norm the crate's own `RMSNorm` and a manual RoPE need
     /// most).
     ///
-    /// Composed from ops the engine already differentiates, so the gradient
-    /// comes from that composition rather than a hand-written formula.
+    /// Composed from ops the engine already differentiates. The gradient of a
+    /// line of zeros is zero, the subgradient `PyTorch` picks too.
     /// `p == 1` is [`abs`](Tensor::abs) + [`sum`](Tensor::sum) and `p == 2` is
-    /// [`mul`](Tensor::mul) + `sum` + [`sqrt`](Tensor::sqrt) — both available
+    /// [`mul`](Tensor::mul) + `sum` + a square root — both available
     /// on every backend. Any other `p` goes through [`pow`](Tensor::pow),
     /// which today has a CPU kernel only.
     ///
@@ -902,13 +955,16 @@ impl Tensor {
                 t.sum(ax as isize)
             }
         };
-        if p == 1.0 {
-            return reduce_axis(&self.abs()?);
-        }
-        if p == 2.0 {
-            return reduce_axis(&self.mul(self)?)?.sqrt();
-        }
-        reduce_axis(&self.abs()?.pow(p)?)?.pow(1.0 / p)
+        // The powers are what outgrow a narrow dtype, not the norm itself.
+        let x = self.to_dtype(self.dtype().accumulation_dtype())?;
+        let norm = if p == 1.0 {
+            reduce_axis(&x.abs()?)?
+        } else if p == 2.0 {
+            root(op, &reduce_axis(&x.mul(&x)?)?, p)?
+        } else {
+            root(op, &reduce_axis(&x.abs()?.pow(p)?)?, p)?
+        };
+        norm.to_dtype(self.dtype())
     }
 
     // ---- argmax / argmin -------------------------------------------------

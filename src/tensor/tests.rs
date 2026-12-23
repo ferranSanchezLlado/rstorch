@@ -190,6 +190,43 @@ fn rand_is_in_unit_interval_and_reproducible() {
     assert_eq!(b.to_vec::<f32>().unwrap(), values);
 }
 
+/// A draw is the `f64` sample rounded to the dtype, as it always was, except
+/// where that rounding would reach `1.0`.
+#[test]
+fn rand_never_rounds_up_to_one() {
+    let mut capped = 0;
+    for (dtype, below) in [
+        (DType::F16, 1.0 - 2f64.powi(-11)),
+        (DType::BF16, 1.0 - 2f64.powi(-8)),
+        (DType::F32, 1.0 - 2f64.powi(-24)),
+        (DType::F64, 1.0 - 2f64.powi(-53)),
+    ] {
+        assert_eq!(below_one(dtype), below, "{dtype}");
+        let stored = Tensor::full([1], below, dtype, &CPU).unwrap();
+        assert_eq!(stored.item().unwrap(), below, "{dtype}");
+
+        let x = Tensor::rand([100_000], dtype, &CPU, &mut Rng::seed(0)).unwrap();
+        let x = x.to_dtype(DType::F64).unwrap().to_vec::<f64>().unwrap();
+        let mut rng = Rng::seed(0);
+        for got in x {
+            let draw = rng.uniform(0.0, 1.0);
+            let rounded = match dtype {
+                DType::F16 => half::f16::from_f64(draw).to_f64(),
+                DType::BF16 => half::bf16::from_f64(draw).to_f64(),
+                DType::F32 => f64::from(draw as f32),
+                _ => draw,
+            };
+            if rounded == 1.0 {
+                assert_eq!(got, below, "{dtype}: {draw}");
+                capped += 1;
+            } else {
+                assert_eq!(got, rounded, "{dtype}: {draw}");
+            }
+        }
+    }
+    assert!(capped > 100, "the seed should reach the cap: {capped}");
+}
+
 #[test]
 fn randn_is_roughly_standard_normal() {
     let mut rng = Rng::seed(7);
@@ -459,11 +496,11 @@ fn to_dtype_casts_explicitly_and_never_promotes_implicitly() {
             .unwrap(),
         vec![1.8984375, -1.8984375, 0.0]
     );
-    // F64 cast scope remains deferred and loud.
-    assert!(matches!(
-        f.to_dtype(DType::F64),
-        Err(Error::Unsupported { op: "to_dtype", .. })
-    ));
+    let wide = f.to_dtype(DType::F64).unwrap();
+    assert_eq!(
+        wide.to_vec::<f64>().unwrap(),
+        vec![f64::from(1.9f32), f64::from(-1.9f32), 0.0]
+    );
 }
 
 #[test]

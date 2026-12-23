@@ -58,9 +58,52 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- Scalar arithmetic on an `I64` tensor (`add_scalar`, `sub_scalar`,
+  `mul_scalar`, `div_scalar`) returns `Error::InvalidArg` for a NaN, infinite,
+  or out-of-range scalar, and `masked_fill` does for NaN; the operator forms
+  panic with the same message, as they do for any invalid operand. NaN used to
+  act as `0`, and an infinity as the nearest limit. Finite fractions are still
+  truncated toward zero, as before.
+- `clamp` on an `I64` tensor rounds fractional bounds inwards, so the result
+  stays in the interval: `clamp(2.5, 5.0)` could return `2`.
 - A model load that allows missing paths no longer rewrites the leaves the
   checkpoint omits, and a rolled-back load restores buffers with their autograd
   history. Both used to detach traced buffers.
+- `LayerNorm` on Metal and WGPU, and `softmax` on WGPU, could return rows with
+  wrong values. Two reductions share workgroup memory without a barrier between
+  them, so the second could overwrite the first's result before every thread
+  had read it. The race depends on timing: on Metal it hit 9 rows in 23,520
+  forwards of 1.0.0, and none with the barrier in place. **CUDA `softmax` and
+  `LayerNorm` have the same race and are still affected**; that fix needs the
+  precompiled PTX regenerated on a machine with the CUDA toolkit.
+- `softplus` and `elu` keep their precision for small results:
+  `softplus(-20)` is `2.06e-9` and `elu(-1e-9)` is `-1e-9`, both formerly `0`.
+- `Tensor::rand` stays below `1.0` in `F16`, `BF16` and `F32`. A draw that
+  rounded up to `1.0` is now the largest value below it; every other seeded
+  value is unchanged.
+- `cumsum` is a real scan: linear on the CPU and `n log n` elsewhere, instead of
+  a product with an `n`-by-`n` matrix. An infinity no longer turns the totals
+  before it into NaN, each `F16`/`BF16` total is rounded once, and `I64` is
+  supported wherever its addition is.
+- `norm`, `var`, `std`, `mse_loss`, `RMSNorm`, `BatchNorm2d` and multi-axis
+  `LayerNorm` square `F16`/`BF16` values in `F32` and narrow the result once.
+  Inputs above 255 used to overflow to infinity or normalize to zeros. The
+  dtypes of parameters, buffers and outputs are unchanged.
+- The gradients of `norm` at a line of zeros, `std` at a constant line, and
+  `pow(0.0)` at zero are zero instead of NaN. One all-zero row no longer turns
+  the weights into NaN behind a finite loss.
+- `to_dtype` converts between every pair of dtypes on the CPU, `F64` included,
+  so `F64` classification losses can be differentiated and modules converted
+  to `F64`. Accelerators have no `F64` and still return `Error::Unsupported`.
+- `sum`, `mean` and everything built on them no longer lose precision over long
+  `F32` axes on the CPU. The running total is `f64` now, across every axis for
+  the whole-tensor forms; in `f32` the sum of 20 million ones stopped at
+  16 777 216.
+- `Grads::norm` and `clip_norm` handle every finite gradient. Squares that
+  overflow or underflow `f32` used to give an infinite or zero norm, and a clip
+  factor below the range of `f32` cleared the gradients.
+- `tril` and `triu` no longer overflow on diagonals far outside the matrix;
+  `tril(isize::MAX)` keeps every element.
 - `DecoderTransformer::load_checkpoint` checks the stored configuration against
   the tensors in the file before it builds the model. A corrupt or hostile
   configuration is now an `Error::Persistence`; it used to panic or abort the

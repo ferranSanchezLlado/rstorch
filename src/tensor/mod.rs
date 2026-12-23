@@ -563,7 +563,12 @@ impl Tensor {
         device: &Device,
         rng: &mut Rng,
     ) -> Result<Tensor> {
-        Tensor::sampled("rand", shape, dtype, device, rng, |r| r.uniform(0.0, 1.0))
+        // Narrowing rounds, and would take the topmost draws up to 1.0. The
+        // cap touches no other draw: anything else above it rounds down to it.
+        let cap = below_one(dtype);
+        Tensor::sampled("rand", shape, dtype, device, rng, |r| {
+            r.uniform(0.0, 1.0).min(cap)
+        })
     }
 
     /// Standard-normal samples (float `dtype` only). Consumes randomness from
@@ -864,8 +869,12 @@ impl Tensor {
     /// backward pass casts the cotangent back to the input dtype (meaningful
     /// for float↔float; the engine drops gradients for integer/bool inputs).
     ///
+    /// The CPU casts between every pair of dtypes; an accelerator only between
+    /// the ones it stores (none of them has [`F64`](crate::DType::F64)).
+    ///
     /// # Errors
     ///
+    /// [`Error::Unsupported`](crate::Error::Unsupported) if this tensor's
     /// dtype cannot be cast to `dtype` on the current backend.
     pub fn to_dtype(&self, dtype: DType) -> Result<Tensor> {
         if self.dtype() == dtype {
@@ -1011,6 +1020,14 @@ impl Tensor {
             return Ok(self.clone());
         }
 
+        if target_dims.iter().all(|&t| t == 1) {
+            // Everything collapses, so there is one total to round. Errors are
+            // named after the kernel, as on the axis-by-axis path.
+            let total = ops::reduce::total_all("reduce", &self.detach(), false)?;
+            let layout = Layout::contiguous(target_dims)?;
+            return Ok(Tensor::from_parts(total.storage().clone(), layout));
+        }
+
         let dtype = self.dtype();
         let accumulation_dtype = dtype.accumulation_dtype();
         let mut cur = self.clone();
@@ -1042,6 +1059,18 @@ impl Tensor {
         debug_assert_eq!(layout.num_elements(), cur.num_elements());
         Ok(Tensor::from_parts(cur.storage().clone(), layout))
     }
+}
+
+/// The largest value below `1.0` that the float `dtype` holds: `1 − 2⁻ᵖ` for a
+/// `p`-bit significand.
+fn below_one(dtype: DType) -> f64 {
+    let bits = match dtype {
+        DType::F16 => half::f16::MANTISSA_DIGITS,
+        DType::BF16 => half::bf16::MANTISSA_DIGITS,
+        DType::F32 => f32::MANTISSA_DIGITS,
+        _ => f64::MANTISSA_DIGITS,
+    };
+    1.0 - 1.0 / (1u64 << bits) as f64
 }
 
 // `Tensor` must be `Send + Sync`. This fails to compile if
