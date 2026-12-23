@@ -25,3 +25,11 @@ fn transformer_matches_cpu() -> Result<()> {
     }
     workloads::transformer_matches_cpu(&DEVICE)
 }
+
+#[test]
+fn bad_labels_are_reported() {
+    if !gpu::available() {
+        return;
+    }
+    workloads::bad_labels_are_reported(&DEVICE);
+}

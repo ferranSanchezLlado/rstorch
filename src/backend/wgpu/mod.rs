@@ -1110,6 +1110,13 @@ impl BackendOps for WgpuBackend {
         )
     }
 
+    fn inherit_checks(&self, dst: &mut Storage, src: &Storage) -> Result<()> {
+        if let (Storage::Wgpu(target), Storage::Wgpu(source)) = (dst, src) {
+            target.validations = merge_validations(&[&target.validations, &source.validations]);
+        }
+        Ok(())
+    }
+
     fn copy_into(&self, src: View<'_>, dst: &mut Storage, dst_layout: &Layout) -> Result<()> {
         let Storage::Wgpu(target) = dst else {
             return Err(Error::DeviceMismatch {

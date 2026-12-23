@@ -342,6 +342,15 @@ pub(crate) trait BackendOps: Send + Sync {
     /// `reshape`).
     fn copy_strided(&self, x: View<'_>) -> Result<Storage>;
 
+    /// Make reading `dst` also report any deferred bounds check that reading
+    /// `src` would, for a value whose validity depends on `src` although it is
+    /// not computed from it. Only a backend that attaches pending checks to
+    /// storages has anything to do; elsewhere a check is reported at once or by
+    /// the next synchronization, whatever is read.
+    fn inherit_checks(&self, _dst: &mut Storage, _src: &Storage) -> Result<()> {
+        Ok(())
+    }
+
     /// Copy `src` into an equally shaped region of an existing destination.
     /// This construction-only primitive is the device-resident assembly path
     /// for `cat` and `stack`; callers do not publish `dst` until all copies

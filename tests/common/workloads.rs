@@ -6,6 +6,7 @@
 //! updated parameters are compared against the CPU reference.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
@@ -202,13 +203,72 @@ fn run_transformer(device: &Device) -> Result<Trace> {
     Ok(trace)
 }
 
+/// Takes one optimizer step on a batch with an out-of-range label, then reads
+/// `target` of the result: the loss, or one parameter.
+fn step_on_a_bad_label(device: &Device, ignore: bool, target: Option<&str>) -> Result<()> {
+    let mut rng = Rng::seed(3);
+    let mut model = Mlp {
+        fc1: Linear::new(4, 5, device, &mut rng)?,
+        fc2: Linear::new(5, 3, device, &mut rng)?,
+    };
+    let x = Tensor::ones([3, 4], DType::F32, device)?;
+    let y = Tensor::from_vec(vec![0i64, 7, 2], [3], device)?;
+    let logits = model.forward(&x, Mode::TRAIN)?;
+    let loss = if ignore {
+        logits.cross_entropy_ignore_index(&y, 0)?
+    } else {
+        logits.cross_entropy(&y)?
+    };
+    AdamW::new(0.01, 0.01).step(&mut model, loss.backward()?)?;
+    match target {
+        None => loss.item().map(drop),
+        Some(path) => {
+            let state = model.state_dict()?;
+            state.get(path).unwrap().to_vec::<f32>().map(drop)
+        }
+    }
+}
+
+/// A label no class has must not train anything silently. Devices may notice it
+/// late, but no later than the first read of the loss or of any parameter it
+/// updated, and as the same kind of error.
+pub(crate) fn bad_labels_are_reported(device: &Device) {
+    let _exclusive = exclusive();
+    for ignore in [false, true] {
+        for target in [
+            None,
+            Some("fc1.weight"),
+            Some("fc1.bias"),
+            Some("fc2.weight"),
+            Some("fc2.bias"),
+        ] {
+            for device in [&Device::Cpu, device] {
+                let result = step_on_a_bad_label(device, ignore, target);
+                assert!(
+                    matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })),
+                    "{device}, ignore {ignore}, first read of {target:?}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Some backends collect failed bounds checks per device, so whichever test
+/// synchronizes next receives them. The workloads of one binary take turns.
+fn exclusive() -> MutexGuard<'static, ()> {
+    static DEVICE: Mutex<()> = Mutex::new(());
+    DEVICE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The README classifier: MLP, cross-entropy, Adam, and on-device accuracy.
 pub(crate) fn classifier_matches_cpu(device: &Device) -> Result<()> {
+    let _exclusive = exclusive();
     assert_matches_cpu(run_classifier, device)
 }
 
 /// `DecoderTransformer`: embeddings, causal attention, ignored labels, global
 /// norm clipping, and `AdamW`.
 pub(crate) fn transformer_matches_cpu(device: &Device) -> Result<()> {
+    let _exclusive = exclusive();
     assert_matches_cpu(run_transformer, device)
 }

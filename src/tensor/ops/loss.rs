@@ -49,6 +49,7 @@
 
 use super::{require_dtype, same_device, same_dtype};
 use crate::autograd::{self, BackwardFn};
+use crate::backend::dispatch;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
@@ -224,6 +225,13 @@ fn cross_entropy_impl(
             None,
         ),
     };
+    // The backward rebuilds the one-hot matrix from the labels and never reads
+    // the gathered values, which are what a label check deferred to the device
+    // is attached to. Its divisor is a factor of every gradient, so attaching
+    // the check there keeps an update from going through on a bad label.
+    let mut checked = divisor.storage().clone();
+    dispatch::backend(device).inherit_checks(&mut checked, nll.storage())?;
+    let divisor = Tensor::from_parts(checked, divisor.layout().clone());
     let out = nll.sum_all()?.div(&divisor)?;
     let out = if reduced { out.to_dtype(dtype)? } else { out };
 
