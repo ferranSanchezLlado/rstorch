@@ -10,11 +10,10 @@
 //! Its state is saved in the same checkpoint file as the model, and a resumed
 //! run continues exactly where the first one stopped.
 //!
-//! What `Sgd` and `Adam` do beyond this: they keep the updates of `F16`/`BF16`
-//! parameters in `F32` throughout (`Grads::wrt` rounds the gradient to the
-//! parameter's dtype), never hold two copies of the model, and take
-//! hyperparameters per group of paths. The path is right there in `step`, so
-//! groups are one `if` away.
+//! What `Sgd` and `Adam` do beyond this: they use the gradient of an `F16` or
+//! `BF16` parameter before it is rounded to that dtype, which `Grads::wrt`
+//! does, never hold two copies of the model, and take hyperparameters per group
+//! of paths. The path is right there in `step`, so groups are one `if` away.
 //!
 //! Run it with `cargo run --example custom_optimizer`.
 
@@ -25,6 +24,15 @@ use rstorch::prelude::*;
 
 /// The prefix that keeps the optimizer's tensors apart from the model's.
 const PREFIX: &str = "rmsprop.";
+
+/// The dtype to compute an update of a `dtype` parameter in. In 16 bits a small
+/// `g²` and the `ε` that guards the division both round to zero.
+fn wide(dtype: DType) -> DType {
+    match dtype {
+        DType::F16 | DType::BF16 => DType::F32,
+        other => other,
+    }
+}
 
 /// `v ← α·v + (1−α)·g²`, `w ← w − lr·g/(√v + ε)`.
 struct Rmsprop {
@@ -55,12 +63,13 @@ impl Rmsprop {
             }
             // Skipping a parameter without a gradient would hide a layer that
             // never trains, so name it instead.
-            let grad = grads.wrt(param).map_err(|error| {
-                Error::invalid_arg(
-                    "Rmsprop::step",
-                    format!("no gradient for `{path}`: {error}"),
-                )
+            let grad = grads.wrt(param).map_err(|error| match error {
+                Error::NotTraced { .. } => Error::missing_grad("Rmsprop::step", path),
+                error => error,
             })?;
+            let dtype = param.value().dtype();
+            let value = param.value().to_dtype(wide(dtype))?;
+            let grad = grad.to_dtype(wide(dtype))?;
             let fresh = grad.mul(&grad)?.mul_scalar(1.0 - self.alpha)?;
             let square = match self.squares.get(path) {
                 Some(square) => square.mul_scalar(self.alpha)?.add(&fresh)?,
@@ -69,7 +78,9 @@ impl Rmsprop {
             let step = grad
                 .div(&square.sqrt()?.add_scalar(self.eps)?)?
                 .mul_scalar(self.lr)?;
-            updates.insert(path.to_owned(), (param.value().sub(&step)?, square));
+            // Narrowed once, at the very end.
+            let next = value.sub(&step)?.to_dtype(dtype)?;
+            updates.insert(path.to_owned(), (next, square));
             Ok(())
         })?;
         model.for_each_param_mut(&mut |path, param| {
@@ -174,5 +185,19 @@ fn main() -> Result<()> {
     let bias = model.bias().unwrap().value().to_vec::<f32>()?;
     train(&mut model, &mut optimizer, (&x, &y), 10)?;
     assert_eq!(model.bias().unwrap().value().to_vec::<f32>()?, bias);
+
+    // Small gradients train a half-precision model too. The first step moves
+    // every weight by lr/√(1−α), whatever the size of its gradient.
+    let mut half = Linear::new(2, 2, &device, &mut rng)?;
+    half.to_dtype(DType::F16)?;
+    let before = half.weight().value().to_dtype(DType::F32)?;
+    let x = Tensor::full([1, 2], 1e-4, DType::F16, &device)?;
+    let loss = half.forward(&x, Mode::TRAIN)?.sum_all()?;
+    Rmsprop::new(0.02).step(&mut half, loss.into_backward()?)?;
+    let after = half.weight().value().to_dtype(DType::F32)?;
+    for moved in before.sub(&after)?.to_vec::<f32>()? {
+        assert!((moved - 0.0632).abs() < 1e-3, "moved by {moved}");
+    }
+    println!("an F16 model takes a finite step for gradients of 1e-4");
     Ok(())
 }
