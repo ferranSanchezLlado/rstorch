@@ -1,8 +1,10 @@
 //! Ready-to-train model assemblies built from the neural-network layers, and
 //! the token generation they share.
 
+mod cache;
 mod generate;
 mod transformer;
 
+pub use cache::KvCache;
 pub use generate::{GenerateOptions, generate_tokens, sample};
-pub use transformer::{DecoderTransformer, KvCache, TransformerConfig};
+pub use transformer::{DecoderTransformer, TransformerConfig};

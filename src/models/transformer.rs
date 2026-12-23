@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
+use crate::models::cache::KvCache;
 use crate::models::generate::{GenerateOptions, generate_tokens};
 use crate::nn::{
     Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, init,
@@ -364,69 +365,29 @@ impl Block {
         x.add(&self.feed_forward2.forward(&hidden, mode)?)
     }
 
-    /// One cached pass over the positions in `x`, which follow the cached ones.
+    /// One pass over the positions in `x`, which follow the ones in `cache`.
     ///
-    /// Reads the previous prefix but does **not** write it back: the extended
-    /// cache is returned so the caller can commit every layer at once. A
-    /// rejected step must leave the cache exactly as it was — extending some
-    /// layers and not others would silently corrupt every later step, and it is
-    /// this function's fallible tail (`cat`, attention, the output projection)
-    /// that makes that reachable.
+    /// Adds their keys and values to the cache's layer `layer`, for the caller
+    /// to commit once every layer has succeeded.
     fn forward_cached(
         &mut self,
         x: &Tensor,
-        cache: Option<&LayerCache>,
+        cache: &mut KvCache,
+        layer: usize,
         mask: Option<&Tensor>,
         mode: Mode,
-    ) -> Result<(Tensor, LayerCache)> {
+    ) -> Result<Tensor> {
         let normalized = self.norm1.forward(x, mode)?;
         let query = self.attention.project_query(&normalized, mode)?;
-        let (new_keys, new_values) = self.attention.project_keys_values(&normalized, mode)?;
-        let (keys, values) = match cache {
-            Some(previous) => (
-                Tensor::cat(&[&previous.keys, &new_keys], -2)?,
-                Tensor::cat(&[&previous.values, &new_values], -2)?,
-            ),
-            None => (new_keys, new_values),
-        };
+        let (keys, values) = self.attention.project_keys_values(&normalized, mode)?;
+        let (keys, values) = cache.append(layer, &keys, &values, mode)?;
         let context = scaled_dot_product_attention(&query, &keys, &values, mask)?;
         let attended = self.attention.project_output(&context, mode)?;
 
         let x = x.add(&attended)?;
         let normalized = self.norm2.forward(&x, mode)?;
         let hidden = self.feed_forward1.forward(&normalized, mode)?.gelu()?;
-        let out = x.add(&self.feed_forward2.forward(&hidden, mode)?)?;
-        Ok((out, LayerCache { keys, values }))
-    }
-}
-
-struct LayerCache {
-    keys: Tensor,
-    values: Tensor,
-}
-
-/// Per-layer projected keys and values used for incremental decoding.
-///
-/// Construct a cache with [`DecoderTransformer::empty_cache`]. Each call to
-/// [`prefill`](DecoderTransformer::prefill) or
-/// [`logits_cached`](DecoderTransformer::logits_cached) appends its tokens to
-/// every layer; the existing prefix is attended to directly and is never
-/// projected again.
-pub struct KvCache {
-    layers: Vec<Option<LayerCache>>,
-    len: usize,
-    model_id: Arc<()>,
-}
-
-impl KvCache {
-    /// Number of token positions currently cached in every layer.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether the cache contains no token positions.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+        x.add(&self.feed_forward2.forward(&hidden, mode)?)
     }
 }
 
@@ -505,11 +466,11 @@ impl DecoderTransformer {
     /// [`logits_cached`](Self::logits_cached), and is tied to this model
     /// instance.
     pub fn empty_cache(&self) -> KvCache {
-        KvCache {
-            layers: (0..self.blocks.len()).map(|_| None).collect(),
-            len: 0,
-            model_id: Arc::clone(&self.cache_id),
-        }
+        KvCache::new(
+            self.blocks.len(),
+            self.config.max_seq_len,
+            Arc::clone(&self.cache_id),
+        )
     }
 
     /// Compute causal language-model logits for an `I64` token-id tensor of
@@ -615,26 +576,11 @@ impl DecoderTransformer {
         cache: &mut KvCache,
         mode: Mode,
     ) -> Result<Tensor> {
-        let max_seq_len = self.config.max_seq_len;
-        let (_batch, sequence) = checked_tokens(token_ids, max_seq_len, op)?;
-        if !Arc::ptr_eq(&cache.model_id, &self.cache_id) {
-            return Err(Error::InvalidArg {
-                op,
-                msg: "expected a cache created by this model".to_string(),
-            });
-        }
-        let end = cache.len + sequence;
-        if end > max_seq_len {
-            return Err(Error::InvalidArg {
-                op,
-                msg: format!(
-                    "{sequence} more tokens after {} cached ones exceed max_seq_len {max_seq_len}",
-                    cache.len
-                ),
-            });
-        }
+        let (_batch, sequence) = checked_tokens(token_ids, self.config.max_seq_len, op)?;
+        cache.check(op, &self.cache_id, sequence)?;
+        let (start, end) = (cache.len(), cache.len() + sequence);
         let device = token_ids.device();
-        let positions: Vec<usize> = (cache.len..end).collect();
+        let positions: Vec<usize> = (start..end).collect();
         let positions = Tensor::index_vec(&positions, &device)?;
         let mut hidden = self
             .token_embedding
@@ -644,33 +590,21 @@ impl DecoderTransformer {
         // blocked from what comes after it. A single one needs no mask. Built on
         // the host because WGPU has no kernel for `Tensor::causal_mask`.
         let mask = if sequence > 1 {
-            let blocked = (cache.len..end)
+            let blocked = (start..end)
                 .flat_map(|query| (0..end).map(move |key| key > query))
                 .collect::<Vec<bool>>();
             Some(Tensor::from_vec(blocked, [sequence, end], &device)?)
         } else {
             None
         };
-        // Stage every layer's extended cache, then commit once the whole step
-        // has succeeded. Writing each layer as it is computed would leave the
-        // cache half-advanced (and `cache.len` stale) on any error below, and
-        // the next otherwise-valid step would return wrong logits with no error
-        // to explain them.
-        let mut staged = Vec::with_capacity(self.blocks.len());
-        for (block, layer_cache) in self.blocks.iter_mut().zip(&cache.layers) {
-            let (next, extended) =
-                block.forward_cached(&hidden, layer_cache.as_ref(), mask.as_ref(), mode)?;
-            hidden = next;
-            staged.push(extended);
+        for (layer, block) in self.blocks.iter_mut().enumerate() {
+            hidden = block.forward_cached(&hidden, cache, layer, mask.as_ref(), mode)?;
         }
         let last = hidden.narrow(1, sequence - 1, 1)?;
         let normalized = self.final_norm.forward(&last, mode)?;
         let logits = self.output.forward(&normalized, mode)?;
 
-        for (slot, extended) in cache.layers.iter_mut().zip(staged) {
-            *slot = Some(extended);
-        }
-        cache.len = end;
+        cache.commit(sequence);
         Ok(logits)
     }
 
@@ -714,8 +648,8 @@ impl DecoderTransformer {
         max_new_tokens: usize,
         op: &'static str,
     ) -> Result<(Tensor, KvCache)> {
-        self.check_generation(prompt, max_new_tokens, op)?;
-        let mut cache = self.empty_cache();
+        let total = self.check_generation(prompt, max_new_tokens, op)?;
+        let mut cache = self.empty_cache().with_capacity(total);
         let mut tokens = prompt.clone();
         let mut logits = self.prefill(prompt, &mut cache, Mode::EVAL)?;
         for _ in 0..max_new_tokens {
@@ -777,12 +711,12 @@ impl DecoderTransformer {
         rng: &mut Rng,
         on_token: Option<&mut dyn FnMut(usize, i64) -> ControlFlow<()>>,
     ) -> Result<Vec<Vec<i64>>> {
-        self.check_generation(
+        let total = self.check_generation(
             prompt,
             options.max_new_tokens(),
             "DecoderTransformer::generate_with",
         )?;
-        let mut cache = self.empty_cache();
+        let mut cache = self.empty_cache().with_capacity(total);
         generate_tokens(prompt, options, rng, on_token, |ids| {
             self.prefill(ids, &mut cache, Mode::EVAL)
         })
@@ -1131,7 +1065,7 @@ mod tests {
             if position == 2 {
                 // Batch 2, sequence 1: this passes every up-front guard, so it
                 // reaches the per-layer loop and fails inside it, when the
-                // batch-2 projection is concatenated onto the batch-1 prefix.
+                // batch-2 projection is appended to the batch-1 prefix.
                 // That is the only window in which a partially updated cache
                 // can survive, so it is the case worth pinning.
                 let wide = Tensor::from_vec(vec![4i64, 5], [2, 1], &CPU).unwrap();
