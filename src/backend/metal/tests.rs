@@ -233,6 +233,14 @@ fn row_kernels_match_cpu_however_they_are_scheduled() {
     }
 }
 
+/// A documented divergence from the CPU, here so that a change is noticed.
+#[test]
+fn subnormals_count_as_zero() {
+    let Some(_lane) = hardware_lane() else { return };
+    let zero = conformance::treats_subnormals_as_zero(METAL).unwrap();
+    assert_eq!(zero, [true, true, true]);
+}
+
 /// A dtype this backend cannot honor must be an `Unsupported`, never any
 /// other error.
 ///

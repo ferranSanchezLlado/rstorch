@@ -397,6 +397,17 @@ fn row_kernels_match_cpu_however_they_are_scheduled() {
     }
 }
 
+/// A documented divergence from the CPU, here so that a change is noticed. WGSL
+/// leaves the choice to the driver, so only Metal's is pinned.
+#[test]
+fn subnormals_count_as_zero_except_in_casts() {
+    let device = Device::Wgpu(0);
+    if adapter_available() && runs_on_metal(device) {
+        let zero = conformance::treats_subnormals_as_zero(device).unwrap();
+        assert_eq!(zero, [true, true, false]);
+    }
+}
+
 /// Two selected elements, the second through index `bad`.
 fn selected(bad: i64) -> crate::Tensor {
     let device = Device::Wgpu(0);

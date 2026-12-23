@@ -56,6 +56,20 @@
 //! - A kernel this machine's dispatch never picks is excused by name, with the
 //!   reason, where the backend's test calls `generated::check`.
 //!
+//! # What is not generated
+//!
+//! - `total` and `cumsum`: only the CPU implements them, so they have no `Call`
+//!   variant and nothing to compare with. The op layer composes them elsewhere.
+//! - Rank 5 and up. The table has a few rank-5 rows; WGPU stops at rank 8.
+//! - Operands above 257 x 5 x 5 x 5 elements, which would make the suite slow.
+//!   Limits on dispatch and buffer sizes have tests of their own per backend.
+//! - Empty index lists, which the table covers, and indices that are negative
+//!   or out of range. Those are errors, deferred differently by each backend,
+//!   and tested there.
+//! - F32 subnormals. The GPUs treat them as zero in arithmetic, comparisons and
+//!   arg-reductions, and the CPU does not. That difference is documented in the
+//!   README and pinned through [`treats_subnormals_as_zero`].
+//!
 //! A bug that cannot be fixed at once gets an entry in `known_bug` and the
 //! smallest row that shows it in `push_known_bugs`.
 
@@ -69,6 +83,7 @@ use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::shape::Shape;
 use crate::storage::{CpuStorage, Storage};
+use crate::tensor::Tensor;
 
 pub(crate) mod coverage;
 pub(crate) mod generated;
@@ -787,6 +802,19 @@ fn any_float(operand: &Operand, test: impl Fn(f64) -> bool) -> bool {
         CpuStorage::F32(values) => values.iter().any(|&v| test(f64::from(v))),
         _ => false,
     }
+}
+
+/// Where `device` takes the F32 subnormal `1e-40` for zero: when it compares it
+/// with zero, looks for the maximum of the two, and casts it to `Bool`. The
+/// generated cases leave subnormals out, so each backend pins its answers.
+pub(crate) fn treats_subnormals_as_zero(device: Device) -> Result<[bool; 3]> {
+    let tensor = |data: &[f32]| Tensor::from_vec(data.to_vec(), [data.len()], &device);
+    let (tiny, zero) = (tensor(&[1e-40])?, tensor(&[0.0])?);
+    Ok([
+        tiny.eq(&zero)?.to_vec::<bool>()? == [true],
+        tensor(&[0.0, 1e-40])?.argmax(0)?.to_vec::<i64>()? == [0],
+        tiny.to_dtype(DType::Bool)?.to_vec::<bool>()? == [false],
+    ])
 }
 
 /// Run the suite against the backend registered for `device`.
@@ -3521,6 +3549,12 @@ mod tests {
             )
             .collect();
         assert_eq!(skipped, expected);
+    }
+
+    #[test]
+    fn the_cpu_keeps_subnormals() {
+        let zero = treats_subnormals_as_zero(Device::Cpu).unwrap();
+        assert_eq!(zero, [false, false, false]);
     }
 
     /// Every case name is unique, so a failure report identifies exactly one

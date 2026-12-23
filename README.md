@@ -146,8 +146,10 @@ Metal accumulates the gradients of repeated indices with unordered atomic adds,
 and so does CUDA for dense F32 tables, so an embedding gradient can differ in
 its last bits from one run to the next. CPU results do not.
 
-Metal arithmetic and comparisons treat F32 subnormals (below about `1.2e-38`)
-as zero. Sorting does not, and orders them as the CPU does.
+Metal treats F32 subnormals (below about `1.2e-38`) as zero, and so does WGPU
+where its driver does. `1e-40` equals `0` there, `argmax` of `[0, 1e-40]` is `0`
+instead of `1`, and on Metal, but not on WGPU, casting `1e-40` to `Bool` gives
+`false`. Sorting on Metal orders them as the CPU does.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU
