@@ -115,6 +115,11 @@ impl GenerateOptions {
         self.max_new_tokens
     }
 
+    /// Whether every choice is the most likely token, which takes no randomness.
+    fn is_greedy(&self) -> bool {
+        self.temperature == 0.0 || self.top_k == Some(1)
+    }
+
     fn validate(&self, op: &'static str) -> Result<()> {
         let invalid = |msg: String| Err(Error::InvalidArg { op, msg });
         if !self.temperature.is_finite() || self.temperature < 0.0 {
@@ -146,6 +151,11 @@ impl GenerateOptions {
 /// the repetition penalty. It may be empty when there is none to consider.
 /// Token limits and stop tokens in `options` play no part here.
 ///
+/// A logit of negative infinity bans its token: it is never picked, whatever the
+/// options, and does not count towards top-k. So
+/// [`masked_fill`](Tensor::masked_fill) with `f64::NEG_INFINITY` restricts the
+/// choice to the tokens left unmasked.
+///
 /// The choice depends only on the logits, the options and `rng`. A temperature
 /// of 0 or a top-k of 1 returns the highest logit, the lowest id on a tie, and
 /// leaves `rng` untouched. Otherwise each row takes one draw, in row order.
@@ -154,7 +164,8 @@ impl GenerateOptions {
 ///
 /// [`Error::InvalidArg`] if an option is out of range, `logits` has another
 /// rank, an empty vocabulary or a non-float dtype, `history` does not match the
-/// rows or holds an id outside the vocabulary, or a logit is NaN or infinite.
+/// rows or holds an id outside the vocabulary, a logit is NaN or positive
+/// infinity, or every logit of a row is negative infinity.
 ///
 /// # Examples
 ///
@@ -233,8 +244,14 @@ pub fn sample(
 /// row is kept, so a last token that is a stop token tells why it ended.
 ///
 /// The result holds the new ids of each row, without the prompt. Rows may differ
-/// in length: one that has ended draws nothing more from `rng` and is no longer
-/// reported, while the others continue.
+/// in length: one that has ended is no longer reported, while the others
+/// continue.
+///
+/// Each row samples from a stream of its own, [split](Rng::split) off `rng` in
+/// row order before the first token. What a row draws therefore depends on the
+/// seed and the row's position, not on the size of the batch or on when other
+/// rows end. It also means that a [`sample`] loop drawing from the same `rng`
+/// directly picks other tokens. Greedy options leave `rng` untouched.
 ///
 /// # Errors
 ///
@@ -286,6 +303,15 @@ pub fn generate_tokens(
         .chunks_exact(prompt_len)
         .map(<[i64]>::to_vec)
         .collect();
+    let mut streams: Vec<Rng> = (0..batch)
+        .map(|_| {
+            if options.is_greedy() {
+                rng.clone() // never drawn from
+            } else {
+                rng.split()
+            }
+        })
+        .collect();
     let mut ended = vec![false; batch];
     let mut input = prompt.clone();
     for _ in 0..options.max_new_tokens {
@@ -305,7 +331,7 @@ pub fn generate_tokens(
             if ended[row] {
                 continue;
             }
-            let id = sample_row(OP, logits, &rows[row], options, rng)?;
+            let id = sample_row(OP, logits, &rows[row], options, &mut streams[row])?;
             rows[row].push(id);
             let quit = on_token
                 .as_mut()
@@ -350,30 +376,26 @@ fn sample_row(
     options: &GenerateOptions,
     rng: &mut Rng,
 ) -> Result<i64> {
-    if options.repetition_penalty != 1.0 {
-        for id in seen.iter().copied().collect::<HashSet<i64>>() {
-            let vocab = logits.len();
-            let logit = usize::try_from(id)
-                .ok()
-                .and_then(|id| logits.get_mut(id))
-                .ok_or_else(|| Error::InvalidArg {
-                    op,
-                    msg: format!("history holds token {id}, outside a vocabulary of {vocab}"),
-                })?;
-            if *logit > 0.0 {
-                *logit /= options.repetition_penalty;
-            } else {
-                *logit *= options.repetition_penalty;
-            }
+    let vocab = logits.len();
+    for id in seen.iter().copied().collect::<HashSet<i64>>() {
+        let logit = usize::try_from(id)
+            .ok()
+            .and_then(|id| logits.get_mut(id))
+            .ok_or_else(|| Error::InvalidArg {
+                op,
+                msg: format!("history holds token {id}, outside a vocabulary of {vocab}"),
+            })?;
+        if *logit > 0.0 {
+            *logit /= options.repetition_penalty;
+        } else {
+            *logit *= options.repetition_penalty;
         }
     }
-    if let Some(id) = logits.iter().position(|logit| !logit.is_finite()) {
+    let bad = |logit: &f64| logit.is_nan() || *logit == f64::INFINITY;
+    if let Some(id) = logits.iter().position(bad) {
         return Err(Error::InvalidArg {
             op,
-            msg: format!(
-                "the logit of token {id} is {}, not a finite number",
-                logits[id]
-            ),
+            msg: format!("the logit of token {id} is {}", logits[id]),
         });
     }
 
@@ -385,12 +407,15 @@ fn sample_row(
             .unwrap_or(Ordering::Equal)
             .then(a.cmp(b))
     };
-    let mut kept: Vec<usize> = (0..logits.len()).collect();
-    let best = *kept
-        .iter()
-        .min_by(|a, b| rank(a, b))
-        .expect("the caller rejects an empty vocabulary");
-    if options.temperature == 0.0 || options.top_k == Some(1) {
+    // Banned tokens are out before any filter counts what is left.
+    let mut kept: Vec<usize> = (0..vocab).filter(|&id| logits[id].is_finite()).collect();
+    let Some(&best) = kept.iter().min_by(|a, b| rank(a, b)) else {
+        return Err(Error::InvalidArg {
+            op,
+            msg: "every logit is negative infinity, which leaves no token to pick".to_string(),
+        });
+    };
+    if options.is_greedy() {
         return Ok(best as i64);
     }
     if let Some(top_k) = options.top_k.filter(|&top_k| top_k < kept.len()) {

@@ -75,9 +75,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   `ceil`, `round`, and `erf`. Sorting is still unsupported there.
 - `DecoderTransformer::generate_with` samples text. `GenerateOptions` sets the
   temperature, top-k, top-p, repetition penalty and stop tokens, and an optional
-  callback receives each token as it is chosen and can end the output.
+  callback receives each token as it is chosen and can end the output. Each row
+  of a batch draws from its own random stream, so its choices do not depend on
+  the other rows.
 - `models::sample` and `models::generate_tokens` are the same sampler and
-  generation loop for any other model that produces logits.
+  generation loop for any other model that produces logits. A logit of negative
+  infinity bans its token.
 - `DecoderTransformer::prefill` runs a whole prompt through the model in one
   pass and fills the key/value cache.
 

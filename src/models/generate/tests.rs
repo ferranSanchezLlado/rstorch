@@ -168,10 +168,54 @@ fn assert_invalid(logits: &Tensor, history: &[Vec<i64>], options: &GenerateOptio
 }
 
 #[test]
-fn non_finite_logits_are_errors() {
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        for options in [options(), options().with_temperature(0.0)] {
-            assert_invalid(&row(&[0.0, bad, 1.0]), &[], &options);
+fn nan_positive_infinity_and_fully_banned_rows_are_errors() {
+    let banned = f32::NEG_INFINITY;
+    for bad in [
+        [0.0, f32::NAN, 1.0],
+        [0.0, f32::INFINITY, 1.0],
+        [banned, f32::NAN, banned],
+        [banned; 3],
+    ] {
+        for options in [
+            options(),
+            options().with_temperature(0.0),
+            options().with_top_k(2).with_top_p(0.5),
+        ] {
+            assert_invalid(&row(&bad), &[], &options);
+        }
+    }
+}
+
+#[test]
+fn negative_infinity_bans_a_token_under_every_option() {
+    let banned = f32::NEG_INFINITY;
+    let logits = row(&[banned, 1.0, banned, 0.0, banned]);
+    let left = softmax(&[1.0, 0.0], 1.0);
+    let expected = [0.0, left[0], 0.0, left[1], 0.0];
+    for unfiltered in [
+        options(),
+        options().with_top_k(4), // more than are left
+        options().with_top_p(0.999),
+    ] {
+        let seen = frequencies(&logits, &unfiltered, 40_000);
+        assert_close(&seen, &expected);
+        assert_eq!([seen[0], seen[2], seen[4]], [0.0; 3], "{unfiltered:?}");
+    }
+    // The likeliest remaining token holds 0.73, whatever was banned.
+    let top_p = frequencies(&logits, &options().with_top_p(0.7), 1_000);
+    assert_eq!(top_p, [0.0, 1.0, 0.0, 0.0, 0.0]);
+
+    let mut rng = Rng::seed(0);
+    let greedy = options().with_temperature(0.0);
+    let pick = |options: &GenerateOptions, history: &[i64], rng: &mut Rng| {
+        sample(&logits, &[history.to_vec()], options, rng).unwrap()[0]
+    };
+    assert_eq!(pick(&greedy, &[], &mut rng), 1);
+    // A penalty of either direction leaves a banned token banned.
+    for penalty in [0.01, 100.0] {
+        let penalized = options().with_repetition_penalty(penalty);
+        for _ in 0..200 {
+            assert!([1, 3].contains(&pick(&penalized, &[0, 2, 4], &mut rng)));
         }
     }
 }
@@ -193,9 +237,11 @@ fn options_and_operands_out_of_range_are_errors() {
     ] {
         assert_invalid(&logits, &[], &bad);
     }
-    let penalized = options().with_repetition_penalty(1.5);
-    for history in [vec![vec![2]], vec![vec![-1]], vec![vec![0], vec![0]]] {
-        assert_invalid(&logits, &history, &penalized);
+    for penalty in [1.0, 1.5] {
+        let options = options().with_repetition_penalty(penalty);
+        for history in [vec![vec![2]], vec![vec![-1]], vec![vec![0], vec![0]]] {
+            assert_invalid(&logits, &history, &options);
+        }
     }
     let ids = Tensor::from_vec(vec![1i64, 2], [2], &Device::Cpu).unwrap();
     assert_invalid(&ids, &[], &options());
@@ -238,12 +284,58 @@ fn rows_end_independently_and_the_model_sees_only_new_ids() {
     assert_eq!(rows, [vec![0, 1], vec![3, 4, 5]]);
     assert_eq!(streamed, [(0, 0), (1, 3), (0, 1), (1, 4), (1, 5)]);
     assert_eq!(inputs, [vec![5, 5, 6, 6], vec![0, 3], vec![1, 4]]);
-    // One draw per token, none for a row that has ended.
+    // The caller's generator only gives each row its stream.
     let mut expected = Rng::seed(3);
-    for _ in 0..5 {
-        expected.uniform(0.0, 1.0);
-    }
+    let _ = (expected.split(), expected.split());
     assert_eq!(rng.state(), expected.state());
+}
+
+/// Rows of prompt `[row]` over uniform logits, so that the output shows nothing
+/// but the draws. Row `r` ends after `lengths[r]` tokens.
+fn draw_rows(lengths: &[usize], options: &GenerateOptions, rng: &mut Rng) -> Vec<Vec<i64>> {
+    let batch = lengths.len();
+    let prompt = (0..batch as i64).collect();
+    let prompt = Tensor::from_vec(prompt, [batch, 1], &Device::Cpu).unwrap();
+    let mut left = lengths.to_vec();
+    let mut on_token = |row: usize, _id: i64| {
+        left[row] -= 1;
+        if left[row] == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    generate_tokens(&prompt, options, rng, Some(&mut on_token), |ids| {
+        Tensor::zeros([ids.dims()[0], 1, 50], DType::F32, &Device::Cpu)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_row_draws_the_same_tokens_whatever_the_other_rows_do() {
+    let options = GenerateOptions::new(12);
+    let full = draw_rows(&[12, 12, 12], &options, &mut Rng::seed(9));
+    assert_ne!(full[0], full[1]);
+    for lengths in [
+        &[12][..],
+        &[12, 12],
+        &[1, 12, 12],
+        &[12, 3, 12],
+        &[5, 1, 12],
+        &[2, 12, 1, 12],
+    ] {
+        let rows = draw_rows(lengths, &options, &mut Rng::seed(9));
+        for (row, &length) in lengths.iter().enumerate().take(3) {
+            assert_eq!(rows[row], full[row][..length], "{lengths:?}, row {row}");
+        }
+    }
+
+    // Further calls continue the caller's generator, except for greedy ones.
+    let mut rng = Rng::seed(9);
+    draw_rows(&[1, 1], &options.clone().with_top_k(1), &mut rng);
+    assert_eq!(rng.state(), Rng::seed(9).state());
+    assert_eq!(draw_rows(&[12], &options, &mut rng), full[..1]);
+    assert_ne!(draw_rows(&[12], &options, &mut rng), full[..1]);
 }
 
 #[test]
