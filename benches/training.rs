@@ -1,5 +1,6 @@
 //! End-to-end model benchmarks: a tiny decoder-only transformer's forward,
-//! forward+backward and `AdamW` training step; an MNIST-shaped MLP training
+//! forward+backward and `AdamW` training step; text generation (prefill, decode,
+//! time to first token); an MNIST-shaped MLP training
 //! epoch; autograd overhead (no-recording vs recorded vs recorded+backward on
 //! the same graph); Conv2d/pooling forward and backward at small image sizes;
 //! and a whole-tensor-reduction rank scan.
@@ -21,8 +22,9 @@
 //! the steady state a real training loop measures.
 
 use std::hint::black_box;
+use std::time::{Duration, Instant};
 
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use rstorch::prelude::*;
 
 fn benchmark_devices() -> Vec<Device> {
@@ -264,6 +266,74 @@ fn bench_transformer(c: &mut Criterion) {
         });
 
         group.finish();
+    }
+}
+
+/// Text generation with a `DecoderTransformer`: the prompt pass, the time until
+/// the first sampled token, and cached decoding. `prefill` and `decode` report
+/// their throughput in tokens per second.
+///
+/// `small` is 4 layers of width 128. `gpt2` has GPT-2's shape, 12 layers of
+/// width 768 and 50257 tokens, with random weights. It takes minutes, so it only
+/// runs when `RSTORCH_BENCH_GPT2` is set.
+fn bench_generation(c: &mut Criterion) {
+    const PROMPT: usize = 128;
+    const NEW: usize = 32;
+    let mut sizes = vec![("small", TransformerConfig::new(256, 512, 128, 4, 4))];
+    if std::env::var_os("RSTORCH_BENCH_GPT2").is_some() {
+        sizes.push(("gpt2", TransformerConfig::new(50257, 1024, 768, 12, 12)));
+    }
+    for dev in benchmark_devices() {
+        for (name, config) in &sizes {
+            let mut group = c.benchmark_group(format!("generation/{dev}/{name}"));
+            group.sample_size(10);
+            let mut rng = Rng::seed(7);
+            let mut model = DecoderTransformer::new(config.clone(), &dev, &mut rng).unwrap();
+            let ids = (0..PROMPT as i64).map(|i| i * 7 % 256).collect();
+            let prompt = Tensor::from_vec(ids, [1, PROMPT], &dev).unwrap();
+
+            let options = GenerateOptions::new(1).with_top_k(40).with_top_p(0.95);
+            group.bench_function(format!("first_token/{PROMPT}"), |b| {
+                b.iter(|| {
+                    let rows = model.generate_with(&prompt, &options, &mut rng, None);
+                    black_box(rows.unwrap());
+                });
+            });
+
+            group.throughput(Throughput::Elements(PROMPT as u64));
+            group.bench_function(format!("prefill/{PROMPT}"), |b| {
+                b.iter(|| {
+                    let mut cache = model.empty_cache();
+                    let logits = model.prefill(&prompt, &mut cache, Mode::EVAL).unwrap();
+                    logits.realize().unwrap();
+                });
+            });
+
+            let mut cache = model.empty_cache();
+            let first = model.prefill(&prompt, &mut cache, Mode::EVAL).unwrap();
+            let first = first.argmax(-1).unwrap();
+            group.throughput(Throughput::Elements(NEW as u64));
+            group.bench_function(format!("decode/{NEW}_after_{PROMPT}"), |b| {
+                b.iter_custom(|iterations| {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let mut cache = model.empty_cache();
+                        let prefilled = model.prefill(&prompt, &mut cache, Mode::EVAL).unwrap();
+                        prefilled.realize().unwrap();
+                        let start = Instant::now();
+                        let mut next = first.clone();
+                        for _ in 0..NEW {
+                            let logits = model.logits_cached(&next, &mut cache, Mode::EVAL);
+                            next = logits.unwrap().argmax(-1).unwrap();
+                            black_box(next.to_vec::<i64>().unwrap());
+                        }
+                        elapsed += start.elapsed();
+                    }
+                    elapsed
+                });
+            });
+            group.finish();
+        }
     }
 }
 
@@ -522,6 +592,7 @@ fn bench_reduce_all(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_transformer,
+    bench_generation,
     bench_mlp_epoch,
     bench_autograd_overhead,
     bench_conv_pool,

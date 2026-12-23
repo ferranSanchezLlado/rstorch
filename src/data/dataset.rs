@@ -94,6 +94,24 @@ pub trait Dataset {
     /// [`Error::IndexOutOfBounds`] for a position at or past
     /// [`len`](Dataset::len) and [`Error::InvalidArg`] for an empty slice.
     fn batch(&self, indices: &[usize]) -> Result<Self::Batch>;
+
+    /// The batch at `indices` as epoch `epoch` sees it. This is what the
+    /// loader calls.
+    ///
+    /// The default ignores the epoch. Override it for a dataset that varies
+    /// from one epoch to the next, such as one with
+    /// [random augmentation](crate::data::transforms), and derive the variation
+    /// from the arguments so that `batch_for_epoch` stays as pure as
+    /// [`batch`](Dataset::batch). A dataset that wraps another should pass the
+    /// epoch on.
+    ///
+    /// # Errors
+    ///
+    /// As [`batch`](Dataset::batch).
+    fn batch_for_epoch(&self, epoch: u64, indices: &[usize]) -> Result<Self::Batch> {
+        let _ = epoch;
+        self.batch(indices)
+    }
 }
 
 /// A borrowed dataset is a dataset, so one split can back several loaders
@@ -109,12 +127,34 @@ impl<D: Dataset + ?Sized> Dataset for &D {
     fn batch(&self, indices: &[usize]) -> Result<Self::Batch> {
         (**self).batch(indices)
     }
+
+    fn batch_for_epoch(&self, epoch: u64, indices: &[usize]) -> Result<Self::Batch> {
+        (**self).batch_for_epoch(epoch, indices)
+    }
+}
+
+/// A shared dataset is a dataset, for loaders that outlive the scope that made
+/// it, such as a [prefetching](crate::data::DataLoader::prefetch) one.
+impl<D: Dataset + ?Sized> Dataset for std::sync::Arc<D> {
+    type Batch = D::Batch;
+
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    fn batch(&self, indices: &[usize]) -> Result<Self::Batch> {
+        (**self).batch(indices)
+    }
+
+    fn batch_for_epoch(&self, epoch: u64, indices: &[usize]) -> Result<Self::Batch> {
+        (**self).batch_for_epoch(epoch, indices)
+    }
 }
 
 /// Validate a batch index slice against a dataset length: non-empty, every
-/// position in range. Shared by both provided datasets so their diagnostics
+/// position in range. Shared by the provided datasets so their diagnostics
 /// name the dataset method rather than the tensor op underneath.
-fn check_indices(op: &'static str, indices: &[usize], len: usize) -> Result<()> {
+pub(super) fn check_indices(op: &'static str, indices: &[usize], len: usize) -> Result<()> {
     if indices.is_empty() {
         return Err(Error::InvalidArg {
             op,
@@ -145,8 +185,9 @@ type Transform = Box<dyn Fn(&Tensor) -> Result<Tensor> + Send + Sync>;
 /// inputs and for targets) — the default collation is
 /// [`Tensor::stack`], which requires it — and
 /// [`new`](VecDataset::new) checks that up front rather than at batch 47. A
-/// ragged corpus (variable-length sequences needing a padding collate) is
-/// precisely the case that should implement [`Dataset`] directly.
+/// ragged corpus (variable-length sequences) is precisely the case that should
+/// implement [`Dataset`] directly, with
+/// [`pad_sequences`](crate::data::pad_sequences) as its collation.
 ///
 /// ```
 /// use rstorch::data::{Dataset, VecDataset};
@@ -208,10 +249,9 @@ impl VecDataset {
     /// dataset is cheaper than a transform that recomputes it every epoch.
     ///
     /// The closure is `Fn`, not `FnMut`: batching is pure and shareable across
-    /// threads. A *stochastic* transform therefore has to carry its own
-    /// synchronized [`Rng`](crate::Rng) (a `Mutex<Rng>` capture), which is the
-    /// honest cost of randomness in a `&self` method — the alternative is to
-    /// implement [`Dataset`] yourself and own the stream.
+    /// threads. For a *random* transform wrap the dataset in
+    /// [`Transformed`](crate::data::transforms::Transformed) instead, which
+    /// hands each item its own reproducible [`Rng`](crate::Rng).
     ///
     /// Calling it twice replaces the previous transform.
     ///
@@ -411,6 +451,19 @@ impl Dataset for TensorDataset {
 /// Reject a tensor that disagrees with `first` on shape, dtype or device — the
 /// three things [`Tensor::stack`] requires of a [`VecDataset`]'s items.
 fn check_uniform(op: &'static str, first: &Tensor, other: &Tensor) -> Result<()> {
+    check_same_kind(op, first, other)?;
+    if first.dims() != other.dims() {
+        return Err(Error::ShapeMismatch {
+            op,
+            lhs: first.shape().clone(),
+            rhs: other.shape().clone(),
+        });
+    }
+    Ok(())
+}
+
+/// The dtype and device half of [`check_uniform`].
+pub(super) fn check_same_kind(op: &'static str, first: &Tensor, other: &Tensor) -> Result<()> {
     if first.dtype() != other.dtype() {
         return Err(Error::DTypeMismatch {
             op,
@@ -423,13 +476,6 @@ fn check_uniform(op: &'static str, first: &Tensor, other: &Tensor) -> Result<()>
             op,
             expected: first.device(),
             got: other.device(),
-        });
-    }
-    if first.dims() != other.dims() {
-        return Err(Error::ShapeMismatch {
-            op,
-            lhs: first.shape().clone(),
-            rhs: other.shape().clone(),
         });
     }
     Ok(())

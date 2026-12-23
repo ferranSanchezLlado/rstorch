@@ -65,9 +65,9 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 | Higher-order derivatives | Differentiable gradients to any order; `grad`, `vjp`, `jvp`, `hvp`, `jacobian`, and `hessian` of a function |
 | `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, and `#[derive(Module)]` |
 | `optim` | `Sgd`, `Adam`, `AdamW`, parameter groups, and learning-rate schedules |
-| `data` | `Dataset`, `DataLoader`, in-memory datasets, MNIST, and Tiny Shakespeare |
+| `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
 | `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |
-| `models` | `DecoderTransformer` and its generation cache |
+| `models` | `DecoderTransformer`, its key/value cache, and token sampling with streaming output for any language model |
 | `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
 
 Model checkpoints contain model state. The transformer convenience checkpoint
@@ -99,6 +99,7 @@ cargo run --release --example lstm
 cargo run --example import_weights
 cargo run --example typed --features typed
 cargo run --release --example mnist --features hub
+cargo run --release --example cifar10 --features hub
 cargo run --release --example tiny_shakespeare --features hub
 cargo run --release --example typed_mnist --features typed,hub
 ```
@@ -113,7 +114,7 @@ The examples that download data need network access. The hub cache uses
 | `typed` | off | Experimental compile-time checked rank, dimensions, dtype, and placement over the same `Tensor` |
 | `rayon` | off | Parallel CPU kernels |
 | `accelerate` | off | Apple's Accelerate BLAS under F32/F64 CPU matmul and convolution. macOS only, a no-op elsewhere; results can also differ with the thread count |
-| `hub` | off | Dataset downloads |
+| `hub` | off | Dataset downloads, and files from any Hugging Face Hub repository |
 | `metal` | on | Metal on macOS |
 | `cuda` | off | Native NVIDIA CUDA on Linux and Windows, including WSL; F16/F32 compute and lossless I64/Bool storage on supported GPUs |
 | `wgpu` | off | Portable WebGPU; F32 compute, optional native F16, exact I64 elementwise operations, and lossless I64/Bool storage |
