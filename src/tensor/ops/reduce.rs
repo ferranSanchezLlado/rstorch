@@ -1021,7 +1021,9 @@ impl Tensor {
     /// overflows or underflows on the way is not recovered by later ones. It is
     /// kept in the dtype of the tensor, or for `F16` and `BF16` in
     /// [`F64`](crate::DType::F64) on the CPU and in [`F32`](crate::DType::F32)
-    /// elsewhere.
+    /// elsewhere. The result has to fit the dtype all the same: a few dozen
+    /// random elements around 1 in size often multiply to less than `6e-8`,
+    /// which `F16` rounds to zero.
     ///
     /// # Errors
     /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty

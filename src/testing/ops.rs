@@ -4,7 +4,9 @@
 //! [`table`] holds an [`Entry`] per operation: its name, the function, and what
 //! to feed it. The tests below run each entry through
 //!
-//! - finite differences of its gradient, and of the gradient of that gradient;
+//! - finite differences of its gradient, and of the gradient of that gradient,
+//!   in `F64`;
+//! - `F32` against the `F64` result narrowed, for gradients of both orders;
 //! - strided operands against dense ones, forward and backward;
 //! - `F16` and `BF16` against the `F32` result narrowed, over eight decades of
 //!   inputs and six of cotangents. This is what holds an operation to the
@@ -17,9 +19,11 @@
 //! Add a line to [`table`], named after the public method or layer. Anything
 //! after a space or a comma in the name tells variants apart. Without a line the
 //! tests at the end of this file fail: they compare the table with the public
-//! methods in `src/tensor/ops`, with the layers in `src/nn`, and with the names
-//! that reach [`record`](crate::autograd::record) while the table runs. What has
-//! no gradient goes in [`NOT_DIFFERENTIABLE`] instead.
+//! functions of `src/tensor`, `src/nn` and `src/models` that return tensors,
+//! with the types there that implement `Forward`, and with the names that reach
+//! [`record`](crate::autograd::record) while the table runs. What has no gradient
+//! goes in [`NOT_DIFFERENTIABLE`] instead, and what is written so that a scan of
+//! the source misses it in [`REQUIRED`] as well.
 //!
 //! The function takes only tensors and must not capture. It gets inputs of
 //! every float dtype and on every device, so constants it needs are made from
@@ -31,12 +35,14 @@
 //! its own. An operation made of several rounded ones cannot promise that:
 //! [`Entry::composite`] measures against the largest element instead, and says
 //! up to what magnitude of input the steps in between are in range.
+//! [`Entry::cancels`] is for a gradient that is what remains of larger terms.
 
 use super::{check_grad, check_second_grad, from_f64_vec, to_f64_vec};
 use crate::autograd::{BackwardOptions, recorded_during};
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::Result;
+use crate::models::{Activation, DecoderTransformer, TransformerConfig};
 use crate::nn::{self, Forward, Mode, Module, ModuleExt};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
@@ -456,6 +462,21 @@ fn table() -> Vec<Entry> {
             layer(&x[0], build, |l| l.attend(&x[0], None, Mode::TRAIN))
         })
         .composite(5.0, 16.0),
+        // ---- models ----
+        // GPT-2's options. The parameters are no inputs of the table, so the
+        // logits are what is checked, through the gradient of the input.
+        on("DecoderTransformer", &[&[1, 3, 11]], |x| {
+            let build = |rng: &mut Rng| {
+                let config = TransformerConfig::new(11, 4, 8, 2, 1)
+                    .with_attention_bias(true)
+                    .with_tied_output(true)
+                    .with_activation(Activation::GeluTanh);
+                DecoderTransformer::new(config, &CPU, rng)
+            };
+            let ids = ids(&x[0], &[3, 1, 7], &[1, 3])?;
+            layer(&x[0], build, |l| l.logits(&ids, Mode::TRAIN)?.mul(&x[0]))
+        })
+        .composite(1.0, 16.0),
         // ---- recurrence ----
         on("RnnCell", &[&[2, 3]], |x| {
             let build = |rng: &mut Rng| nn::RnnCell::new(3, 2, &CPU, rng);
@@ -532,8 +553,9 @@ fn batch_norm(x: &[Tensor], mode: Mode) -> Result<Tensor> {
     Ok(out.0)
 }
 
-/// Public methods returning tensors that no gradient flows through, with
-/// integer or boolean results.
+/// Public functions returning tensors that need no entry: no gradient flows
+/// through their integer or boolean results, they make a tensor out of nothing
+/// traced, or the gradient is the caller's (`with_gradient`).
 const NOT_DIFFERENTIABLE: &[&str] = &[
     "eq",
     "ne",
@@ -549,6 +571,45 @@ const NOT_DIFFERENTIABLE: &[&str] = &[
     "index_vec",
     "causal_mask",
     "one_hot",
+    // Constructors, and `nn::init`.
+    "zeros",
+    "ones",
+    "full",
+    "zeros_like",
+    "ones_like",
+    "full_like",
+    "from_vec",
+    "rand",
+    "randn",
+    "arange",
+    "kaiming_uniform",
+    "kaiming_normal",
+    "xavier_uniform",
+    "xavier_normal",
+    // Graph plumbing, and rules the caller writes.
+    "traced",
+    "detach",
+    "with_gradient",
+    "with_differentiable_gradient",
+    // Token ids.
+    "sample",
+    "generate_tokens",
+];
+
+/// What needs an entry whether or not the scans below find it. They cannot see
+/// the recurrent layers, whose `Forward` a macro implements for a `$layer`, nor
+/// the cells, which have `step` instead. Attention and the model they do find,
+/// but by where and how it is written today.
+const REQUIRED: &[&str] = &[
+    "Rnn",
+    "Lstm",
+    "Gru",
+    "RnnCell",
+    "LstmCell",
+    "GruCell",
+    "scaled_dot_product_attention",
+    "MultiHeadAttention",
+    "DecoderTransformer",
 ];
 
 // ---------------------------------------------------------------------------
@@ -645,8 +706,7 @@ fn compare_with_floor(
             input => format!("gradient {}", input - 1),
         };
         let wants: Vec<f64> = want.iter().map(|&w| narrowed(dtype, w)).collect();
-        let finite = wants.iter().filter(|w| w.is_finite());
-        let peak = finite.fold(0.0f64, |peak, w| peak.max(w.abs()));
+        let peak = finite_peak(want);
         let peak = if peak < floor * overall {
             overall
         } else {
@@ -1012,7 +1072,8 @@ fn source_lines(dir: &str) -> Vec<String> {
     let mut lines = Vec::new();
     for file in std::fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
-        if path.extension().is_some_and(|extension| extension == "rs") {
+        let is_tests = path.file_stem().is_some_and(|stem| stem == "tests");
+        if path.extension().is_some_and(|extension| extension == "rs") && !is_tests {
             let source = std::fs::read_to_string(path).unwrap();
             let code = source.split("#[cfg(test)]").next().unwrap();
             lines.extend(code.lines().map(str::to_owned));
@@ -1025,34 +1086,76 @@ fn source_lines(dir: &str) -> Vec<String> {
 fn name_after<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = line.strip_prefix(prefix)?;
     let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
-    Some(&rest[..end.unwrap_or(rest.len())])
+    Some(&rest[..end.unwrap_or(rest.len())]).filter(|name| !name.is_empty())
 }
 
-#[test]
-fn every_public_operation_and_layer_has_an_entry() {
-    let methods = methods();
-    let missing = |names: Vec<&str>| -> Vec<String> {
-        let known = |name: &str| methods.contains(name) || NOT_DIFFERENTIABLE.contains(&name);
-        let missing = names.into_iter().filter(|name| !known(name));
-        missing.map(str::to_owned).collect()
-    };
-    let ops = source_lines("src/tensor/ops");
-    let ops: Vec<&str> = ops
-        .iter()
-        .filter_map(|line| name_after(line, "    pub fn "))
-        .collect();
-    assert!(ops.len() > 90, "{ops:?}");
-    assert_eq!(missing(ops), Vec::<String>::new());
+/// The public functions and methods in the files below `dir` that return a
+/// tensor, at any indentation. A free function only counts at the top level.
+fn functions_returning_tensors(dir: &str, methods: bool) -> Vec<String> {
+    let lines = source_lines(dir);
+    let mut names = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let Some(name) = name_after(trimmed, "pub fn ") else {
+            continue;
+        };
+        if !methods && trimmed.len() != line.len() {
+            continue;
+        }
+        // The signature, up to the body.
+        let signature: String = lines[i..]
+            .iter()
+            .take_while(|line| !line.contains('{'))
+            .chain(lines[i..].iter().find(|line| line.contains('{')))
+            .map(String::as_str)
+            .collect();
+        // The last arrow: one before it can be that of a closure argument.
+        let head = signature.split('{').next().unwrap_or("");
+        let head = head.split(" where").next().unwrap_or("");
+        let returns = head.rsplit_once("->").map_or("", |(_, returns)| returns);
+        if returns.contains("Tensor") {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
 
-    let nn = source_lines("src/nn");
-    let layers: Vec<&str> = nn
+/// The types below `dir` that implement `Forward`, at any indentation.
+fn layers(dir: &str) -> Vec<String> {
+    let lines = source_lines(dir);
+    lines
         .iter()
+        .map(|line| line.trim_start())
         .filter(|line| line.starts_with("impl") && line.contains(" for "))
         .filter(|line| line.split(" for ").next().unwrap().contains("Forward"))
         .filter_map(|line| name_after(line.split(" for ").nth(1)?, ""))
         // The blanket implementation behind `Sequential`.
         .filter(|name| *name != "T")
-        .collect();
-    assert!(layers.len() >= 15, "{layers:?}");
-    assert_eq!(missing(layers), Vec::<String>::new());
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn every_public_operation_and_layer_has_an_entry() {
+    let methods = methods();
+    let missing = |names: &[String]| -> Vec<String> {
+        let known = |name: &str| methods.contains(name) || NOT_DIFFERENTIABLE.contains(&name);
+        names.iter().filter(|name| !known(name)).cloned().collect()
+    };
+    let ops = functions_returning_tensors("src/tensor/ops", true);
+    assert!(ops.len() > 90, "{ops:?}");
+    let tensor = functions_returning_tensors("src/tensor", true);
+    assert!(tensor.len() > 10, "{tensor:?}");
+    let free = [
+        functions_returning_tensors("src/nn", false),
+        functions_returning_tensors("src/models", false),
+    ]
+    .concat();
+    assert!(free.contains(&"scaled_dot_product_attention".to_owned()));
+    let layers = [layers("src/nn"), layers("src/models")].concat();
+    assert!(layers.len() >= 16, "{layers:?}");
+    let required: Vec<String> = REQUIRED.iter().map(|&name| name.to_owned()).collect();
+    for names in [ops, tensor, free, layers, required] {
+        assert_eq!(missing(&names), Vec::<String>::new());
+    }
 }
