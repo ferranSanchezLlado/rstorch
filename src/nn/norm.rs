@@ -55,7 +55,7 @@ use crate::layout::Layout;
 use crate::nn::{Forward, Mode, Param};
 use crate::shape::Shape;
 use crate::tensor::Tensor;
-use crate::tensor::ops::same_dtype;
+use crate::tensor::ops::{same_dtype, widened};
 
 // ---------------------------------------------------------------------------
 // Shared arithmetic
@@ -131,11 +131,12 @@ fn composed_layer_norm(
     let axes = weight.rank();
     let weight = widen_with(OP, x, weight)?;
     let bias = bias.map(|bias| widen_with(OP, x, bias)).transpose()?;
-    let wide = widen(x)?;
-    let centered = wide.sub(&mean_last(&wide, axes)?)?;
-    let var = mean_last(&centered.mul(&centered)?, axes)?;
-    let xhat = centered.div(&scale_from_var(&var, eps)?)?;
-    affine(&xhat, &weight, bias.as_ref())?.to_dtype(x.dtype())
+    widened(x, |x| {
+        let centered = x.sub(&mean_last(x, axes)?)?;
+        let var = mean_last(&centered.mul(&centered)?, axes)?;
+        let xhat = centered.div(&scale_from_var(&var, eps)?)?;
+        affine(&xhat, &weight, bias.as_ref())
+    })
 }
 
 /// The detached values needed for the input gradient of the single-node fused
@@ -326,10 +327,11 @@ pub(crate) fn layer_norm_forward(
 /// of the last `weight.rank()` axes — no mean subtraction, no bias.
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     let weight = widen_with("RMSNorm::forward", x, weight)?;
-    let wide = widen(x)?;
-    let ms = mean_last(&wide.mul(&wide)?, weight.rank())?;
-    let xhat = wide.div(&scale_from_var(&ms, eps)?)?;
-    affine(&xhat, &weight, None)?.to_dtype(x.dtype())
+    widened(x, |x| {
+        let ms = mean_last(&x.mul(x)?, weight.rank())?;
+        let xhat = x.div(&scale_from_var(&ms, eps)?)?;
+        affine(&xhat, &weight, None)
+    })
 }
 
 /// `RMSNorm` over a caller-owned parameter tensor.

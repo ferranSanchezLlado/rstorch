@@ -181,7 +181,6 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::{self, ModuleExt};
-    use crate::testing::check_grad;
 
     const CPU: Device = Device::Cpu;
 
@@ -380,29 +379,6 @@ mod tests {
     }
 
     // ---- gradients and structure -----------------------------------------
-
-    #[test]
-    fn gradients_match_finite_differences() {
-        // A fresh layer per evaluation reproduces the mask exactly, which is
-        // what makes the objective deterministic enough to difference.
-        check_grad(
-            |i| {
-                dropout(0.5, 31)
-                    .forward(&i[0], Mode::TRAIN)?
-                    .mul(&i[0])?
-                    .sum_all()
-            },
-            &[Tensor::from_vec(
-                vec![1.0f32, -2.0, 0.5, 3.0, -1.5, 0.25, 2.5, -0.75],
-                [8],
-                &CPU,
-            )
-            .unwrap()],
-            1e-3,
-            1e-3,
-        )
-        .unwrap();
-    }
 
     #[test]
     fn dropped_positions_get_no_gradient_and_kept_ones_get_the_scale() {

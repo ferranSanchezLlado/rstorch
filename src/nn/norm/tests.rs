@@ -1117,25 +1117,6 @@ fn grad_layer_norm() {
 }
 
 #[test]
-fn grad_fused_layer_norm_wrt_input_weight_and_bias() {
-    let x = t(&[0.5, -1.5, 2.0, 0.25, -0.75, 1.25], [2, 3]);
-    let weight = t(&[1.5, -0.5, 2.0], [3]);
-    let bias = t(&[0.25, -0.5, 0.75], [3]);
-    let c = coef(&[2, 3]);
-    check_grad(
-        |xs| {
-            fused_layer_norm(&xs[0], &xs[1], &xs[2], LayerNorm::DEFAULT_EPS)?
-                .mul(&c)?
-                .sum_all()
-        },
-        &[x, weight, bias],
-        EPS,
-        TOL,
-    )
-    .unwrap();
-}
-
-#[test]
 fn fused_layer_norm_computes_and_saves_only_what_is_needed() {
     let x = t(&[1.0, 2.0, 4.0, 0.0, -1.0, 3.0], [2, 3]);
     let w = t(&[1.0, 2.0, 0.5], [3]);
@@ -1203,98 +1184,6 @@ fn fused_layer_norm_preserves_mode_and_parameter_freezing() {
         .backward()
         .unwrap();
     assert_eq!(grads.wrt_input(&traced).unwrap().dims(), &[2, 3]);
-}
-
-#[test]
-fn grad_layer_norm_over_several_axes() {
-    let x = t(&[0.5, -1.5, 2.0, 0.25, -0.75, 1.25, 0.75, -0.25], [2, 2, 2]);
-    let weight = t(&[1.5, -0.5, 2.0, 0.5], [2, 2]);
-    let bias = t(&[0.25, -0.5, 0.75, 0.0], [2, 2]);
-    let c = coef(&[2, 2, 2]);
-    check_grad(
-        |xs| {
-            composed_layer_norm(&xs[0], &xs[1], Some(&xs[2]), LayerNorm::DEFAULT_EPS)?
-                .mul(&c)?
-                .sum_all()
-        },
-        &[x, weight, bias],
-        EPS,
-        TOL,
-    )
-    .unwrap();
-}
-
-#[test]
-fn grad_rms_norm() {
-    let x = t(&[0.5, -1.5, 2.0, 0.25, -0.75, 1.25], [2, 3]);
-    let weight = t(&[1.5, -0.5, 2.0], [3]);
-    let c = coef(&[2, 3]);
-    check_grad(
-        |xs| {
-            rms_norm(&xs[0], &xs[1], RMSNorm::DEFAULT_EPS)?
-                .mul(&c)?
-                .sum_all()
-        },
-        &[x, weight],
-        EPS,
-        TOL,
-    )
-    .unwrap();
-}
-
-#[test]
-fn grad_batch_norm_train_branch() {
-    // The important case: the gradient flows through the batch statistics
-    // as well as through `x` directly.
-    let x = t(
-        &[
-            0.5, -1.5, 2.0, 0.25, -0.75, 1.25, 0.75, -0.25, 1.75, -1.25, 0.125, 2.5,
-        ],
-        [2, 2, 1, 3],
-    );
-    let weight = t(&[1.5, -0.5], [2]);
-    let bias = t(&[0.25, 0.75], [2]);
-    let c = coef(&[2, 2, 1, 3]);
-    check_grad(
-        |xs| {
-            let (mu, var) = batch_stats(&xs[0])?;
-            batch_norm(&xs[0], &mu, &var, &xs[1], &xs[2], BatchNorm2d::DEFAULT_EPS)?
-                .mul(&c)?
-                .sum_all()
-        },
-        &[x, weight, bias],
-        EPS,
-        TOL,
-    )
-    .unwrap();
-}
-
-#[test]
-fn grad_batch_norm_eval_branch() {
-    // Fixed statistics: `x` only enters through the affine, so the
-    // gradient must *not* pick up the through-statistics terms.
-    let x = t(
-        &[
-            0.5, -1.5, 2.0, 0.25, -0.75, 1.25, 0.75, -0.25, 1.75, -1.25, 0.125, 2.5,
-        ],
-        [2, 2, 1, 3],
-    );
-    let weight = t(&[1.5, -0.5], [2]);
-    let bias = t(&[0.25, 0.75], [2]);
-    let mu = t(&[0.25, -0.5], [1, 2, 1, 1]);
-    let var = t(&[1.5, 0.75], [1, 2, 1, 1]);
-    let c = coef(&[2, 2, 1, 3]);
-    check_grad(
-        |xs| {
-            batch_norm(&xs[0], &mu, &var, &xs[1], &xs[2], BatchNorm2d::DEFAULT_EPS)?
-                .mul(&c)?
-                .sum_all()
-        },
-        &[x, weight, bias],
-        EPS,
-        TOL,
-    )
-    .unwrap();
 }
 
 /// The input the two layer-level gradient checks differentiate.

@@ -184,6 +184,7 @@ fn is_wanted(wanted: Option<&HashSet<usize>>, node: &Arc<Node>) -> bool {
 ///
 /// Only the detached value is held, and it can only be read through the
 /// [`BackwardCtx`], which knows whether this walk needs it traced.
+#[derive(Clone)]
 pub(crate) struct Saved {
     value: Tensor,
     /// The input it is, or `None` for the output.
@@ -205,6 +206,37 @@ impl Saved {
             value: value.untraced(),
             input: None,
         }
+    }
+
+    /// Capture what [`wide_output`](Self::wide_output) needs of an op with the
+    /// one input `input`: the output, or the input in a dtype the output was
+    /// rounded to.
+    pub(crate) fn for_wide_output(input: &Tensor, output: &Tensor) -> Saved {
+        if output.dtype().accumulation_dtype() == output.dtype() {
+            Saved::output(output)
+        } else {
+            Saved::input(0, input)
+        }
+    }
+
+    /// The output in the accumulation dtype, without the rounding to a narrow
+    /// one: `tanh(5)` is 1 in `F16`, and the derivative `1 - tanh²` is not 0.
+    /// Where the input is what was captured, `recompute` has to give it.
+    pub(crate) fn wide_output(
+        &self,
+        ctx: &BackwardCtx<'_>,
+        recompute: impl FnOnce() -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        match self.input {
+            None => Ok(self.get(ctx)),
+            Some(_) => recompute(),
+        }
+    }
+
+    /// [`get`](Self::get) in the accumulation dtype.
+    pub(crate) fn wide(&self, ctx: &BackwardCtx<'_>) -> Result<Tensor> {
+        self.get(ctx)
+            .to_dtype(self.value.dtype().accumulation_dtype())
     }
 
     /// The captured value, traced if and only if the walk creates a graph and
@@ -405,6 +437,8 @@ where
     if parents.iter().all(Option::is_none) {
         return output;
     }
+    #[cfg(test)]
+    RECORDED.with_borrow_mut(|log| log.extend([op]));
     let backward = build(&BackwardCtx {
         parents: &parents,
         wanted: None,
@@ -417,6 +451,21 @@ where
         backward: Some(Box::new(backward)),
     });
     Tensor::from_parts_traced(output.storage().clone(), output.layout().clone(), node)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The names of the ops recorded on this thread.
+    static RECORDED: RefCell<std::collections::BTreeSet<&'static str>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// The names of the ops that `f` records.
+#[cfg(test)]
+pub(crate) fn recorded_during(f: impl FnOnce()) -> std::collections::BTreeSet<&'static str> {
+    RECORDED.take();
+    f();
+    RECORDED.take()
 }
 
 /// The engine half of [`Tensor::with_gradient`] and its differentiable sibling:
@@ -715,12 +764,9 @@ impl BackwardOptions {
     /// overlap.
     ///
     /// The gradients agree with the ordinary ones up to rounding, not always
-    /// bit for bit: [`prod`](crate::Tensor::prod) and
-    /// [`LayerNorm`](crate::nn::LayerNorm) take a formula that can be
-    /// differentiated. In `F32` the difference stays within about 1e-5 of the
-    /// largest entry of the gradient, except where a product leaves the range
-    /// of the dtype on the way: there the ordinary gradient of `prod`
-    /// overflows or underflows and this one does not.
+    /// bit for bit: [`LayerNorm`](crate::nn::LayerNorm) takes a formula that can
+    /// be differentiated. In `F32` the difference stays within about 1e-5 of the
+    /// largest entry of the gradient.
     ///
     /// # Examples
     ///
@@ -930,7 +976,8 @@ fn walk(
     let seed = seed.inheriting_checks(&t)?;
 
     let mut cotangents: HashMap<usize, Accumulated> = HashMap::new();
-    accumulate(op, &mut cotangents, node_id(&root), Accumulated::new(seed)?)?;
+    let seed = Accumulated::from_tensor(seed);
+    accumulate(op, &mut cotangents, node_id(&root), seed)?;
     drop(t);
     let order = topological_order(Arc::clone(&root), target);
     let wanted = wanted_nodes(&order, target);
@@ -1018,7 +1065,7 @@ fn walk(
             // Nor may it lose the checks on the cotangent it answers, which a
             // rule returning a constant would.
             let contribution = contribution.inheriting_checks(&cotangent)?;
-            let contribution = Accumulated::new(contribution)?;
+            let contribution = Accumulated::from_tensor(contribution);
             let summed = accumulate(op, &mut cotangents, node_id(parent), contribution)?;
             if let Some(sum) = summed
                 && detect_anomaly
@@ -1105,7 +1152,8 @@ fn topological_order(root: Arc<Node>, end: Option<&Arc<Node>>) -> Vec<Arc<Node>>
     post_order
 }
 
-/// One node's fan-in cotangent. Reduced values are held in F32 until every
+/// One node's fan-in cotangent. The first contribution is kept as it came; a
+/// second one makes a sum, which for a reduced dtype is held in F32 until every
 /// incoming edge has contributed. Interior-node values narrow once before the
 /// backward closure runs; leaf values remain wide inside [`Grads`] until they
 /// are observed or consumed. Keeping the original dtype beside the tensor
@@ -1121,12 +1169,6 @@ impl Accumulated {
             dtype: value.dtype(),
             value,
         }
-    }
-
-    fn new(value: Tensor) -> Result<Accumulated> {
-        let mut accumulated = Accumulated::from_tensor(value);
-        accumulated.ensure_wide()?;
-        Ok(accumulated)
     }
 
     fn ensure_wide(&mut self) -> Result<()> {
