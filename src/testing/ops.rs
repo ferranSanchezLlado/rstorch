@@ -48,6 +48,7 @@ use crate::models::{Activation, DecoderTransformer, TransformerConfig};
 use crate::nn::{self, Forward, Mode, Module, ModuleExt};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
+use crate::tensor::ops::loss::{CrossEntropyOptions, Reduction};
 use std::collections::BTreeSet;
 
 const CPU: Device = Device::Cpu;
@@ -176,6 +177,15 @@ fn embedding(x: &Tensor, run: impl FnOnce(&mut nn::Embedding) -> Result<Tensor>)
 
 fn ids(like: &Tensor, values: &[i64], dims: &[usize]) -> Result<Tensor> {
     Tensor::from_vec(values.to_vec(), dims, &like.device())
+}
+
+/// A weight for each of three classes, in values every float dtype holds.
+fn class_weights(like: &Tensor) -> Result<Tensor> {
+    from_f64_vec(&[0.5, 2.0, 1.25], &like.detach().narrow(0, 0, 1)?)?.reshape([3])
+}
+
+fn weighted_classes(like: &Tensor) -> Result<CrossEntropyOptions> {
+    Ok(CrossEntropyOptions::new().with_class_weights(class_weights(like)?))
 }
 
 fn is_positive(x: &Tensor) -> Result<Tensor> {
@@ -356,6 +366,64 @@ fn table() -> Vec<Entry> {
             x[0].cross_entropy_ignore_index(&ids(&x[0], &[2, -100], &[2])?, -100)
         }),
         on("mse_loss", &[&[2, 3], &[2, 3]], |x| x[0].mse_loss(&x[1])),
+        unary("cross_entropy_with, everything", |x| {
+            let options = weighted_classes(&x[0])?
+                .with_label_smoothing(0.1)
+                .with_ignore_index(-100);
+            let x = Tensor::cat(&[&x[0], &x[0].neg()?], 0)?;
+            x.cross_entropy_with(&ids(&x, &[2, -100, 0, 1], &[4])?, &options)
+        }),
+        unary("cross_entropy_with, weighted rows", |x| {
+            let options = weighted_classes(&x[0])?.with_reduction(Reduction::None);
+            x[0].cross_entropy_with(&ids(&x[0], &[2, 0], &[2])?, &options)
+        }),
+        on("cross_entropy_with, soft", &[&[2, 3], &[2, 3]], |x| {
+            x[0].cross_entropy_with(&x[1], &CrossEntropyOptions::new())
+        }),
+        on(
+            "cross_entropy_with, soft and weighted",
+            &[&[2, 3], &[2, 3]],
+            |x| {
+                let options = weighted_classes(&x[0])?
+                    .with_label_smoothing(0.1)
+                    .with_reduction(Reduction::None);
+                x[0].cross_entropy_with(&x[1], &options)
+            },
+        ),
+        unary("nll_loss", |x| {
+            let options = weighted_classes(&x[0])?;
+            x[0].nll_loss(&ids(&x[0], &[2, 0], &[2])?, &options)
+        }),
+        on("nll_loss, soft", &[&[2, 3], &[2, 3]], |x| {
+            let options = CrossEntropyOptions::new().with_reduction(Reduction::Sum);
+            x[0].nll_loss(&x[1], &options)
+        }),
+        on(
+            "binary_cross_entropy_with_logits",
+            &[&[2, 3], &[2, 3]],
+            |x| x[0].binary_cross_entropy_with_logits(&x[1], None, Reduction::Mean),
+        ),
+        on(
+            "binary_cross_entropy_with_logits, weighted",
+            &[&[2, 3], &[2, 3]],
+            |x| {
+                let weight = class_weights(&x[0])?;
+                x[0].binary_cross_entropy_with_logits(&x[1], Some(&weight), Reduction::None)
+            },
+        ),
+        on("l1_loss", &[&[2, 3], &[2, 3]], |x| {
+            x[0].l1_loss(&x[1], Reduction::Mean)
+        }),
+        on("huber_loss", &[&[2, 3], &[2, 3]], |x| {
+            x[0].huber_loss(&x[1], 1.5, Reduction::Mean)
+        }),
+        on("huber_loss, rows", &[&[2, 3], &[2, 3]], |x| {
+            x[0].huber_loss(&x[1], 0.7, Reduction::None)
+        }),
+        on("kl_div", &[&[2, 3], &[2, 3]], |x| {
+            x[0].kl_div(&x[1], Reduction::Sum)
+        })
+        .positive(),
         // ---- convolution and pooling ----
         on("conv2d", &[&[1, 2, 4, 3], &[2, 2, 2, 2]], |x| {
             x[0].conv2d(&x[1], (1, 1), (0, 0), (1, 1))
