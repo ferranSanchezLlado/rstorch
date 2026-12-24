@@ -35,6 +35,10 @@ const BATCH_DISPATCHES: usize = 64;
 /// takes about a tenth of a second on an Apple M4 Pro, which leaves room for a
 /// far slower adapter; a single dispatch above it still runs, but alone.
 const BATCH_WORK: u64 = 1 << 31;
+/// How many ordinary iterations one step of an in-order loop counts for. Its
+/// steps wait for each other, so a single line takes as long as this many side
+/// by side: about 0.1 microseconds an element on an Apple M4 Pro.
+const SERIAL_STEP: u64 = 4096;
 /// Unread bounds verdicts a storage may depend on before they are read early.
 const MAX_PENDING_VALIDATIONS: usize = 256;
 /// Most workgroups one dispatch dimension may hold.
@@ -937,6 +941,9 @@ impl Context {
     }
 }
 
+/// The code of `ReduceOp::Prod` in the shaders.
+const PRODUCT: u32 = 4;
+
 /// Inner-loop iterations of one dispatch, from the parameters its kernel reads:
 /// output elements times the loop each of them runs.
 fn estimated_work(entry: &str, params: &[u32; PARAM_WORDS]) -> u64 {
@@ -946,17 +953,24 @@ fn estimated_work(entry: &str, params: &[u32; PARAM_WORDS]) -> u64 {
         })
     };
     match entry.strip_prefix("f16_").unwrap_or(entry) {
+        "reduce" if params[2] == PRODUCT => {
+            u64::from(params[0]).max(SERIAL_STEP) * u64::from(params[4])
+        }
         "matmul" | "index_add" | "scatter_add" | "reduce" | "arg_reduce" => product(&[0, 4]),
         // Long division, a bit at a time.
         "i64_binary" | "i64_binary_scalar" if params[2] == 3 => product(&[0]).saturating_mul(64),
         // Slots: 3 batch, 4 input channels, 7 output channels, 14-15 kernel
-        // size, 16-17 output size.
+        // size, 16-17 output size, 22-23 stride.
         "conv" => match params[2] {
             0 => product(&[0, 4, 14, 15]),
             1 | 2 => product(&[0, 14, 15]),
-            3 => product(&[0, 7, 14, 15, 16, 17]),
+            3 => product(&[0, 7, 14, 15]),
             4 => product(&[0, 3, 16, 17]),
-            _ => product(&[0, 14, 15, 16, 17]),
+            // Every window over an element, and all of each.
+            _ => [(14, 22), (15, 23)]
+                .iter()
+                .map(|&(kernel, stride)| u64::from(params[kernel].div_ceil(params[stride].max(1))))
+                .fold(product(&[0, 14, 15]), u64::saturating_mul),
         },
         "validate_indices" => product(&[1]),
         "first_bad_index" => 1,
@@ -1045,6 +1059,89 @@ impl WgpuBackend {
                 entry, &values, output, len, len, dtype, &params, validate, None,
             )
             .map(Storage::Wgpu)
+    }
+
+    /// One reduction dispatch. With `resume`, a product carries on from what
+    /// `output` holds.
+    fn reduce_into(
+        &self,
+        op: ReduceOp,
+        x: View<'_>,
+        axis: usize,
+        output: Arc<::wgpu::Buffer>,
+        resume: bool,
+    ) -> Result<Storage> {
+        let layout = x.layout();
+        let count = layout.dims()[axis];
+        let len = layout.num_elements() / count;
+        let mut p = [0; 64];
+        p[2] = match op {
+            ReduceOp::Sum => 0,
+            ReduceOp::Mean => 1,
+            ReduceOp::Max => 2,
+            ReduceOp::Min => 3,
+            ReduceOp::Prod => PRODUCT,
+        };
+        p[3] = axis as u32;
+        p[4] = u32_checked(count, "reduce")?;
+        p[5] = u32::from(axis + 1 == layout.rank() && layout.is_contiguous());
+        p[6] = u32::from(resume);
+        p[0] = u32_checked(len, "reduce")?;
+        descriptor(&mut p, 8, layout, "reduce")?;
+        let context = context(self.ordinal)?;
+        let input = storage(x, "reduce", self.ordinal)?;
+        if !Arc::ptr_eq(&input.context, &context) {
+            return Err(Error::DeviceMismatch {
+                op: "reduce",
+                expected: Device::Wgpu(self.ordinal),
+                got: input.device(),
+            });
+        }
+        context
+            .dispatch(
+                if x.dtype() == DType::F16 {
+                    "f16_reduce"
+                } else {
+                    "reduce"
+                },
+                &[input],
+                output,
+                len,
+                len,
+                x.dtype(),
+                &p,
+                false,
+                Some(p[0]),
+            )
+            .map(Storage::Wgpu)
+    }
+
+    /// `prod` along an axis too long for one dispatch: every `segment` elements
+    /// get their own, which multiplies on from the last one's result. The factors
+    /// keep their order, so the result has the bits a single dispatch would give.
+    fn long_product(&self, x: View<'_>, axis: usize, segment: usize) -> Result<Storage> {
+        let layout = x.layout();
+        let count = layout.dims()[axis];
+        let len = layout.num_elements() / count;
+        let output = context(self.ordinal)?.allocate("reduce", len, DType::F32)?;
+        let mut product = None;
+        for start in (0..count).step_by(segment) {
+            let part = layout.narrow(axis, start, segment.min(count - start))?;
+            let part = View::new(x.storage(), &part);
+            // F16 products run in F32 and are rounded once, at the end.
+            let wide = (x.dtype() == DType::F16)
+                .then(|| self.cast(part, DType::F32))
+                .transpose()?;
+            let dense = Layout::contiguous(part.layout().dims())?;
+            let part = wide.as_ref().map_or(part, |wide| View::new(wide, &dense));
+            let output = Arc::clone(&output);
+            product = Some(self.reduce_into(ReduceOp::Prod, part, axis, output, start != 0)?);
+        }
+        let product = product.expect("an axis too long for one dispatch is not empty");
+        if x.dtype() == DType::F16 {
+            return self.cast(View::new(&product, &Layout::contiguous([len])?), DType::F16);
+        }
+        Ok(product)
     }
 
     /// The dtype all `views` share, if it is one of `allowed` and this adapter
@@ -1580,46 +1677,15 @@ impl BackendOps for WgpuBackend {
             let checked = self.inherit_checks(&filled, x.storage())?;
             return Ok(checked.unwrap_or(filled));
         }
-        let mut p = [0; 64];
-        p[2] = match op {
-            ReduceOp::Sum => 0,
-            ReduceOp::Mean => 1,
-            ReduceOp::Max => 2,
-            ReduceOp::Min => 3,
-            ReduceOp::Prod => 4,
-        };
-        p[3] = axis as u32;
-        p[4] = u32_checked(count, "reduce")?;
-        p[5] = u32::from(axis + 1 == x.layout().rank() && x.layout().is_contiguous());
-        p[0] = u32_checked(len, "reduce")?;
-        descriptor(&mut p, 8, x.layout(), "reduce")?;
         let context = context(self.ordinal)?;
-        let input = storage(x, "reduce", self.ordinal)?;
-        if !Arc::ptr_eq(&input.context, &context) {
-            return Err(Error::DeviceMismatch {
-                op: "reduce",
-                expected: Device::Wgpu(self.ordinal),
-                got: input.device(),
-            });
+        if op == ReduceOp::Prod {
+            let segment = context.batch_work / SERIAL_STEP.max(len as u64);
+            if count as u64 > segment {
+                return self.long_product(x, axis, segment.max(1) as usize);
+            }
         }
         let output = context.allocate("reduce", len, dtype)?;
-        context
-            .dispatch(
-                if dtype == DType::F16 {
-                    "f16_reduce"
-                } else {
-                    "reduce"
-                },
-                &[input],
-                output,
-                len,
-                len,
-                dtype,
-                &p,
-                false,
-                Some(u32_checked(len, "reduce")?),
-            )
-            .map(Storage::Wgpu)
+        self.reduce_into(op, x, axis, output, false)
     }
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         let dtype = self.float_dtype("arg_reduce", &[x])?;

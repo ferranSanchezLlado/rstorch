@@ -1,5 +1,6 @@
-// Scalar F32 arithmetic shared by the F32 and F16 kernels: appended to both
-// modules, which differ only in how they load and store an element.
+// Scalar F32 arithmetic and window arithmetic shared by the F32 and F16 kernels:
+// appended to both modules, which differ only in how they load and store an
+// element.
 
 const INFINITY_BITS: u32 = 0x7f800000u;
 const NAN_BITS: u32 = 0x7fc00000u;
@@ -137,4 +138,25 @@ fn reduce_combine(op: u32, x: f32, y: f32) -> f32 {
         case 4u: { return x * y; }
         default: { return x + y; }
     }
+}
+
+// Backward windows. A gradient kernel asks which windows cover its input
+// position instead of trying every output position, so its cost per position is
+// the kernel's footprint and not the image.
+
+const NO_WINDOW: u32 = 0xffffffffu;
+// The output position whose window reads input position `at` at `tap`.
+fn window_pos(at: u32, tap: u32, stride: u32, dilation: u32, pad: u32, out_size: u32) -> u32 {
+    let shifted = at + pad;
+    let reach = tap * dilation;
+    if (shifted < reach || (shifted - reach) % stride != 0u) { return NO_WINDOW; }
+    let pos = (shifted - reach) / stride;
+    return select(NO_WINDOW, pos, pos < out_size);
+}
+// The first output position whose undilated window covers `at`, and the one
+// after the last.
+fn windows_over(at: u32, stride: u32, pad: u32, extent: u32, out_size: u32) -> vec2<u32> {
+    let shifted = at + pad;
+    let first = select(0u, 1u + (shifted - extent) / stride, shifted >= extent);
+    return vec2<u32>(first, min(shifted / stride + 1u, out_size));
 }

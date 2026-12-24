@@ -184,10 +184,19 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product. With the
   other changes here, a small transformer's training step is 8-11x faster on an
   M4 Pro. Other GPUs keep the previous 16x16 tiled kernel.
+- `conv2d` and its gradients on F16 and F32 run as `simdgroup` matrix products
+  on Apple silicon: 5-60x faster from a few channels up, without a buffer for the
+  unfolded image. The training step of a three-layer convolutional network is 10x
+  faster on an M4 Pro. Results differ from 1.0.0 in the last bits. Other GPUs
+  keep the previous kernels.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 - WGPU records operations into batches and submits them together, instead of
   one submission per operation. A chain of 600 small operations runs about
   thirteen times faster.
+- The gradients of `conv2d` with respect to its input and of max and average
+  pooling on WGPU visit only the windows over each input element. They used to
+  try every output position, so their cost grew with the square of the image: on
+  a 56x56 image the convolution's is over 100x faster. Results are unchanged.
 
 ### Fixed
 
@@ -318,7 +327,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `prod` on WGPU multiplies in order, as the CPU and Metal do. It used to
   multiply halves first, so `[1e30, 1e-30, 1e30, 1e-30]` gave NaN instead of 1.
   A product along one very long axis is slower for it: 65,536 elements take
-  15 ms instead of 2 ms on an Apple M4 Pro.
+  10 ms instead of 2 ms on an Apple M4 Pro.
+- `prod` along a very long axis on WGPU and Metal is split over several
+  submissions of a tenth of a second or less. A line of 16.7 million elements
+  was one dispatch of 2-3 seconds, which a driver may kill (Windows does after
+  two). The factors are still multiplied in order, so results are unchanged.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, every gradient reports an out-of-range index or class label behind
