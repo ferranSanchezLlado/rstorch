@@ -735,6 +735,83 @@ fn f16_gradients_survive_their_intermediate_steps_on_metal() {
     }
 }
 
+/// The gradient of a broadcast operand sums thousands of terms. The CPU sums
+/// them a few rows at a time in `F32`: every run has to count, the last and
+/// shorter one included.
+#[test]
+fn reduced_gradients_of_broadcast_operands_sum_every_term() {
+    type Op = fn(&Tensor, &Tensor) -> Result<Tensor>;
+    // Between 0.5 and 1.5, so that no sum cancels and one unit in the last
+    // place of each element is a fair bound.
+    let positive = |dims: &[usize], seed: u64| -> Result<Tensor> {
+        let x = Tensor::rand(
+            dims.to_vec(),
+            DType::F32,
+            &Device::Cpu,
+            &mut Rng::seed(seed),
+        )?;
+        x.add_scalar(0.5)
+    };
+    // Runs of 31 rows of 67, and of 128 matrices of 16: a dozen or so runs,
+    // and a last one that is shorter.
+    let cases: [(&str, &[usize], &[usize], Op); 6] = [
+        ("mul, a row", &[400, 67], &[67], |a, b| a.mul(b)),
+        ("mul, a column", &[400, 67], &[400, 1], |a, b| a.mul(b)),
+        ("div, a row", &[400, 67], &[67], |a, b| a.div(b)),
+        ("div, a column", &[400, 67], &[400, 1], |a, b| a.div(b)),
+        (
+            "matmul, a matrix on the left",
+            &[300, 4, 4],
+            &[4, 4],
+            |a, b| b.matmul(a),
+        ),
+        ("matmul, a weight", &[300, 4, 4], &[4, 4], |a, b| {
+            a.matmul(b)
+        }),
+    ];
+    for (name, a_dims, b_dims, op) in cases {
+        let (a, b) = (positive(a_dims, 1).unwrap(), positive(b_dims, 2).unwrap());
+        let gradients = |dtype: DType| -> Result<Vec<Vec<f64>>> {
+            let (a, b) = (a.to_dtype(dtype)?.traced()?, b.to_dtype(dtype)?.traced()?);
+            let grads = op(&a, &b)?.backward()?;
+            [&a, &b]
+                .iter()
+                .map(|x| grads.wrt_input(x)?.to_dtype(DType::F64)?.to_vec::<f64>())
+                .collect()
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            // The inputs are those of the narrow dtype, in both runs.
+            let narrow = |x: &Tensor| x.to_dtype(dtype)?.to_dtype(DType::F32);
+            let (a, b) = (narrow(&a).unwrap(), narrow(&b).unwrap());
+            let wide = {
+                let (a, b) = (a.traced().unwrap(), b.traced().unwrap());
+                let grads = op(&a, &b).unwrap().backward().unwrap();
+                [&a, &b].map(|x| {
+                    let gradient = grads.wrt_input(x).unwrap().to_dtype(dtype).unwrap();
+                    gradient
+                        .to_dtype(DType::F64)
+                        .unwrap()
+                        .to_vec::<f64>()
+                        .unwrap()
+                })
+            };
+            let got = gradients(dtype).unwrap();
+            let spacing = |w: f64| {
+                let digits = if dtype == DType::F16 { 10 } else { 7 };
+                2f64.powi(w.abs().log2().floor() as i32 - digits)
+            };
+            for (input, (got, want)) in got.iter().zip(&wide).enumerate() {
+                for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= spacing(*w),
+                        "{name}, {dtype}, input {input} element {i}: {g} vs {w}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Widening inside a layer must not turn into an implicit promotion.
 #[test]
 fn normalization_layers_still_reject_mixed_dtypes() {
