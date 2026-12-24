@@ -236,7 +236,7 @@ fn a_reduced_precision_step_peaks_well_below_an_f32_one() -> Result<()> {
     };
     // Ceilings just above what each takes now. Lower them when it gets cheaper.
     for (name, wide, narrow, ceiling) in [
-        ("MLP", mlp(DType::F32)?, mlp(DType::F16)?, 155),
+        ("MLP", mlp(DType::F32)?, mlp(DType::F16)?, 80),
         (
             "transformer",
             transformer(DType::F32)?,

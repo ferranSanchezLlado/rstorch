@@ -84,9 +84,11 @@ fn each<const N: usize>(
     Ok(tensors)
 }
 
-/// How many of the `rows` of `x` to compute at once: on the CPU enough to keep a
-/// kernel busy, and so few that a dozen wide copies of them are small beside a
-/// narrow copy of all. An accelerator would pay for every piece.
+/// How many of the `rows` of `x` to compute at once: on the CPU a 64th of them,
+/// so that a dozen wide copies are small beside a narrow copy of all, but at
+/// least 512 elements, below which the calls cost more than the arithmetic. A
+/// smaller tensor is computed in one piece, and its wide copies can then take
+/// more memory than `F32` would have. An accelerator would pay for every piece.
 ///
 /// With the `rayon` feature, a tensor large enough to be computed in parallel at
 /// all is cut into runs large enough for that too: a task of the smallest size
@@ -98,7 +100,7 @@ fn rows_at_once(x: &Tensor, rows: usize, width: usize) -> usize {
         return rows;
     }
     // One row at a time in the tests of this crate, whose tensors are small.
-    let elements: usize = if cfg!(test) { 1 } else { 2048 };
+    let elements: usize = if cfg!(test) { 1 } else { 512 };
     let elements = elements.max(parallel_run(x.num_elements()));
     let busy = elements.div_ceil(width.max(1));
     rows.div_ceil(64).max(busy).min(rows)

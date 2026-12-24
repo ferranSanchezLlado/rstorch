@@ -353,8 +353,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   the last also compute their `F16` and `BF16` values in `F32`. The loss of a
   confident prediction used to round to zero.
 - On the CPU those `F32` values exist for a few rows at a time, so an `F16`
-  backward pass peaks lower than it did: 28% for a small transformer and 18% for
-  a small MLP.
+  backward pass usually peaks lower than it did. Measured: a two-layer
+  transformer of width 64 on a batch of 4 × 32 tokens from 1307 to 1123 KiB
+  (1299 KiB with `rayon`), and a 64-128-10 MLP with GELU on a batch of 64 from
+  168 to 75 KiB. The peak of a model whose activations have fewer than 512
+  elements can be somewhat above the old figure, and stays below that of `F32`.
 - The gradient of `prod` on the CPU is right wherever it is representable, at
   every float dtype. It was derived from the product of the whole line, so
   `[1e-25, 1e-25, 1]` had a zero gradient and `[1e25, 1e25, 1]` an infinite one
