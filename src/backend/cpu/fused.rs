@@ -271,21 +271,21 @@ fn softmax(inputs: &[View<'_>], scalars: &[f64]) -> Result<Storage> {
     validate_view(OP, x)?;
 
     let values = cpu_storage(x);
-    if x.dtype() == DType::F32 && x.layout().is_contiguous() {
-        // The one dtype with a dedicated flat-slice kernel.
-        return Ok(f32::storage(softmax_contiguous_f32(
-            f32::slice(values),
-            x.layout(),
-        )));
+    if x.dtype() == DType::F32 {
+        // The one dtype with a dedicated flat-slice kernel. It takes a strided
+        // view as a dense copy, because `softmax_generic` rounds differently
+        // and a view has to give the bits its copy does.
+        let width = x.layout().dims()[x.layout().rank() - 1];
+        let values = dense_elements(f32::slice(values), x.layout());
+        return Ok(f32::storage(softmax_dense_f32(&values, width)));
     }
     Ok(dispatch_float!(x.dtype(), E => {
         E::storage(softmax_generic::<E>(E::slice(values), x.layout()))
     }))
 }
 
-fn softmax_contiguous_f32(values: &[f32], layout: &Layout) -> Vec<f32> {
-    let width = layout.dims()[layout.rank() - 1];
-    let mut output = vec![0.0; layout.num_elements()];
+fn softmax_dense_f32(values: &[f32], width: usize) -> Vec<f32> {
+    let mut output = vec![0.0; values.len()];
     // Rows are independent, so windows are whole rows and each row's three
     // passes stay in one task — nothing is reassociated across a split.
     crate::backend::parallel::for_each_window_mut(
@@ -336,6 +336,7 @@ fn softmax_contiguous_f32(values: &[f32], layout: &Layout) -> Vec<f32> {
 /// row width.
 const ROW_PASS_COST: usize = 32;
 
+/// Softmax of any layout, for every dtype but F32.
 fn softmax_generic<E>(values: &[E], layout: &Layout) -> Vec<E>
 where
     E: Element,

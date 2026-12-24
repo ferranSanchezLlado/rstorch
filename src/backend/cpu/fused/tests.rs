@@ -111,6 +111,35 @@ fn softmax_reads_a_strided_last_axis_and_writes_contiguous_output() {
     assert!(got[5] > 0.9999);
 }
 
+/// Special values included, in every dtype.
+#[test]
+fn a_strided_softmax_gives_the_bits_of_a_dense_one() {
+    let mut rng = crate::rng::Rng::seed(0);
+    let mut rows: Vec<Vec<f32>> = (0..6)
+        .map(|_| (0..37).map(|_| rng.normal(0.0, 3.0) as f32).collect())
+        .collect();
+    rows[1].fill(f32::NEG_INFINITY);
+    rows[2][5] = f32::NEG_INFINITY;
+    rows[3][7] = f32::NAN;
+    rows[4][0] = f32::INFINITY;
+    let device = crate::Device::Cpu;
+    let dense = crate::Tensor::from_vec(rows.concat(), [6, 37], &device).unwrap();
+    let columns = (0..37).flat_map(|col| rows.iter().map(move |row| row[col]));
+    let columns = crate::Tensor::from_vec(columns.collect(), [37, 6], &device).unwrap();
+    for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+        let dense = dense.to_dtype(dtype).unwrap();
+        let view = columns.to_dtype(dtype).unwrap().transpose(0, 1).unwrap();
+        let bits = |x: &crate::Tensor| -> Vec<u64> {
+            let y = x.softmax(-1).unwrap().to_dtype(DType::F64).unwrap();
+            let y = y.to_vec::<f64>().unwrap().into_iter();
+            // Every NaN counts as the same one.
+            y.map(|v| if v.is_nan() { u64::MAX } else { v.to_bits() })
+                .collect()
+        };
+        assert_eq!(bits(&view), bits(&dense), "{dtype}");
+    }
+}
+
 #[test]
 fn contiguous_f32_softmax_preserves_special_value_policy() {
     let layout = Layout::contiguous([3, 3]).unwrap();
