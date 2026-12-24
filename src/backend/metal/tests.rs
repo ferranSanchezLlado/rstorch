@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
 use crate::backend::conformance::{self, Call, generated};
-use crate::backend::{FusedOp, View, dispatch};
+use crate::backend::{BackendOps as _, FusedOp, View, dispatch};
 use crate::layout::Layout;
 use crate::nn::{Forward, Linear, Mode, Module, Param, Visitor, VisitorMut};
 use crate::optim::{Adam, AdamW, Sgd};
 use crate::rng::Rng;
+use crate::storage::CpuStorage;
 use crate::{DType, Device, Error, Tensor};
 
 const METAL: Device = Device::Metal(0);
@@ -168,14 +169,31 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
         &[
             ("gemm_f16", "needs simdgroup matrices"),
             ("gemm_f32", "needs simdgroup matrices"),
+            ("conv_gemm_f16", "needs simdgroup matrices"),
+            ("conv_gemm_f16_to_f32", "needs simdgroup matrices"),
+            ("conv_gemm_f32", "needs simdgroup matrices"),
         ]
     };
     generated::check(METAL, &declared_kernels(), excused, |seeds| {
-        let matmuls = seeds.filter(|&seed| matches!(generated::generate(seed).call, Call::Matmul));
-        generated::run(METAL, matmuls, |_, views| {
+        let matmuls = seeds
+            .clone()
+            .filter(|&seed| matches!(generated::generate(seed).call, Call::Matmul));
+        let mut failures = generated::run(METAL, matmuls, |_, views| {
             let product = metal.matmul_with(views[0], views[1], false)?;
             Ok(vec![product])
-        })
+        });
+        for product in [false, true] {
+            let convs = seeds
+                .clone()
+                .filter(|&seed| matches!(generated::generate(seed).call, Call::Conv(..)));
+            failures.extend(generated::run(METAL, convs, |call, views| {
+                let Call::Conv(op, params) = call else {
+                    unreachable!()
+                };
+                Ok(vec![metal.conv_with(*op, views, params, Some(product))?])
+            }));
+        }
+        failures
     });
 }
 
@@ -1618,6 +1636,53 @@ fn prod_stays_finite_where_the_cpu_product_is() {
             assert_floats_match(&label, &run(&Device::Cpu), &run(&METAL), 1e-3);
         }
     }
+}
+
+/// A split product has the bits of a single dispatch, along any axis and with
+/// F16 rounded once. The factors make every regrouping round differently.
+#[test]
+fn a_long_product_is_split_without_changing_it() {
+    const N: usize = 100_000;
+    let Some(_lane) = hardware_lane() else { return };
+    let metal = super::MetalBackend { ordinal: 0 };
+    let mut rng = Rng::seed(11);
+    let factors: Vec<f32> = (0..2 * N)
+        .map(|_| rng.uniform(0.99, 1.0101) as f32)
+        .collect();
+    let odd: Vec<i64> = (0..2 * N as i64).map(|i| 2 * i + 1).collect();
+    for dtype in [DType::F32, DType::F16, DType::I64] {
+        for (dims, axis) in [([2, N], 1), ([N, 2], 0)] {
+            let x = if dtype == DType::I64 {
+                Tensor::from_vec(odd.clone(), dims, &METAL)
+            } else {
+                Tensor::from_vec(factors.clone(), dims, &METAL).and_then(|x| x.to_dtype(dtype))
+            }
+            .unwrap();
+            x.realize().unwrap();
+            let bits = |segment: usize| -> Vec<i64> {
+                let product = metal.long_product(x.view(), axis, segment).unwrap();
+                assert_eq!((product.dtype(), product.len()), (dtype, 2));
+                let layout = Layout::contiguous([2]).unwrap();
+                match metal.transfer_out(View::new(&product, &layout)).unwrap() {
+                    CpuStorage::F32(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
+                    CpuStorage::F16(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
+                    CpuStorage::I64(v) => v.to_vec(),
+                    _ => unreachable!(),
+                }
+            };
+            let whole = bits(N);
+            for segment in [N - 1, N / 2, 30_011] {
+                assert_eq!(bits(segment), whole, "{dtype} {dims:?} by {segment}");
+            }
+        }
+    }
+    // The public path, one element past the real segment.
+    let commits = || INSTRUMENTATION.commits.load(Ordering::Relaxed);
+    let line = Tensor::full([1, super::PRODUCT_SEGMENT + 1], 1.0, DType::F32, &METAL).unwrap();
+    line.realize().unwrap();
+    let before = commits();
+    assert_eq!(line.prod(1).unwrap().to_vec::<f32>().unwrap(), [1.0]);
+    assert!(commits() - before >= 2);
 }
 
 /// `gather` lets the index be smaller than `x` on the other axes. A dense index
