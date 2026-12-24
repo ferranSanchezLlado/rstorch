@@ -20,8 +20,10 @@
 //! clock.fc1.weight=7
 //! ```
 //!
-//! A tensor under `optim.@` belongs to an optimizer that wraps this one, and is
-//! left to it (see [`OptimizerState`](crate::persist::OptimizerState)).
+//! One more line, `unstarted.<path>=1`, marks a parameter that has been updated
+//! but has no buffer yet although its next update will read one: SGD whose
+//! momentum was turned on after plain steps. Without it a missing buffer is a
+//! truncated file.
 //!
 //! Reads are strict: an unknown key, an unparseable number, a wrong `kind` or a
 //! stale `version` is an [`Error::Persistence`](crate::Error::Persistence)
@@ -49,8 +51,6 @@ use crate::checkpoint::{from_host_tensor, to_host_tensor};
 const SECTION: &str = "optimizer";
 /// Reserved tensor-key namespace for optimizer buffers.
 const TENSOR_PREFIX: &str = "optim.";
-/// What follows [`TENSOR_PREFIX`] in the keys of an optimizer wrapping this one.
-const WRAPPER_MARK: char = '@';
 /// Encoding version of the section text (independent of the envelope's own
 /// format version, which covers the file, not this section's grammar).
 const ENCODING_VERSION: u32 = 1;
@@ -60,6 +60,7 @@ const ENCODING_VERSION: u32 = 1;
 pub(crate) struct OutgoingParam<'a> {
     pub(crate) path: &'a str,
     pub(crate) clock: u64,
+    pub(crate) unstarted: bool,
     pub(crate) buffers: Vec<(&'static str, &'a Tensor)>,
 }
 
@@ -130,6 +131,9 @@ fn save(
             )));
         }
         let _ = writeln!(text, "clock.{}={}", param.path, param.clock);
+        if param.unstarted {
+            let _ = writeln!(text, "unstarted.{}=1", param.path);
+        }
         for (name, tensor) in &param.buffers {
             let key = format!("{TENSOR_PREFIX}{}.{name}", param.path);
             if !buffer_keys.insert(key.clone()) {
@@ -159,16 +163,21 @@ pub(crate) fn store<R: Rule>(
     hypers: &[(&'static str, f64)],
     steps: u64,
     model: &dyn Module,
+    groups: &Groups<R::Hyper>,
     state: &States<R::Buffers>,
 ) -> Result<()> {
     let paths = engine::param_paths(model);
+    let values = engine::param_values(model);
     let outgoing: Vec<OutgoingParam<'_>> = paths
         .iter()
         .filter_map(|(path, key)| {
             let entry = state.get(key)?;
+            let dtype = values[path].dtype();
             Some(OutgoingParam {
                 path,
                 clock: entry.clock,
+                unstarted: entry.clock > 0
+                    && R::is_unstarted(&entry.buffers, groups.resolve(path), dtype),
                 buffers: R::buffers(&entry.buffers),
             })
         })
@@ -180,6 +189,8 @@ pub(crate) fn store<R: Rule>(
 #[derive(Debug)]
 pub(crate) struct IncomingParam {
     pub(crate) clock: u64,
+    /// The next update starts the buffers, so their absence is no damage.
+    pub(crate) unstarted: bool,
     pub(crate) buffers: BTreeMap<String, HostTensor>,
 }
 
@@ -240,6 +251,7 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
     let mut steps = None;
     let mut hypers = BTreeMap::new();
     let mut clocks: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unstarted: Vec<&str> = Vec::new();
     let mut keys = std::collections::BTreeSet::new();
 
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -275,6 +287,8 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
                 )));
             }
             clocks.insert(path.to_string(), value);
+        } else if let (Some(path), "1") = (key.strip_prefix("unstarted."), value) {
+            unstarted.push(path);
         } else {
             return Err(Error::persistence(format!(
                 "unknown optimizer state key `{key}`"
@@ -313,6 +327,7 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
                 path,
                 IncomingParam {
                     clock,
+                    unstarted: false,
                     buffers: BTreeMap::new(),
                 },
             )
@@ -324,15 +339,7 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
             // A model weight sharing the envelope: not this layer's business.
             continue;
         };
-        let split = rest.rsplit_once('.');
-        // A hand-written module may start a path like that too. Its buffers
-        // have a clock.
-        if rest.starts_with(WRAPPER_MARK)
-            && !split.is_some_and(|(path, _)| params.contains_key(path))
-        {
-            continue;
-        }
-        let (path, name) = split.ok_or_else(|| {
+        let (path, name) = rest.rsplit_once('.').ok_or_else(|| {
             Error::persistence(format!(
                 "optimizer tensor `{key}` has no `<path>.<buffer>` form"
             ))
@@ -344,6 +351,17 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
             ))
         })?;
         entry.buffers.insert(name.to_string(), tensor.clone());
+    }
+    for path in unstarted {
+        match params.get_mut(path) {
+            Some(param) if param.clock > 0 && param.buffers.is_empty() => param.unstarted = true,
+            _ => {
+                return Err(Error::persistence(format!(
+                    "optimizer state says that `{path}` has steps but no buffer yet, which \
+                     its other entries contradict"
+                )));
+            }
+        }
     }
 
     Ok(Incoming {
@@ -468,21 +486,6 @@ mod tests {
     use crate::dtype::DType;
     use crate::optim::testkit::{CPU, t};
 
-    #[test]
-    fn a_wrappers_tensors_are_left_to_it_and_a_parameters_are_not() {
-        let mut envelope = with_section("version=1\nkind=sgd\nsteps=1\nclock.@odd=1\n");
-        let buffer = to_host_tensor(&t(&[1.0])).unwrap();
-        for key in ["optim.@odd.velocity", "optim.@slow", "optim.@slow.@odd.a"] {
-            envelope.insert_tensor(key, buffer.clone());
-        }
-        let incoming = load(&envelope, "sgd").unwrap();
-        assert_eq!(incoming.params().len(), 1);
-        assert_eq!(incoming.params()["@odd"].buffers["velocity"], buffer);
-
-        envelope.insert_tensor("optim.slow.a", buffer);
-        assert!(load(&envelope, "sgd").is_err());
-    }
-
     /// An envelope whose `optimizer` section is exactly `text`.
     fn with_section(text: &str) -> Envelope {
         let mut e = Envelope::new();
@@ -502,11 +505,13 @@ mod tests {
                 OutgoingParam {
                     path: "fc1.weight",
                     clock: 7,
+                    unstarted: false,
                     buffers: vec![("velocity", &velocity)],
                 },
                 OutgoingParam {
                     path: "fc1.bias",
                     clock: 2,
+                    unstarted: false,
                     buffers: Vec::new(),
                 },
             ],
@@ -736,6 +741,7 @@ mod tests {
                 &[OutgoingParam {
                     path,
                     clock: 1,
+                    unstarted: false,
                     buffers: vec![("velocity", &velocity)],
                 }],
             )
@@ -762,11 +768,13 @@ mod tests {
                     OutgoingParam {
                         path: "fine",
                         clock: 1,
+                        unstarted: false,
                         buffers: vec![("velocity", &velocity)],
                     },
                     OutgoingParam {
                         path: "odd=name",
                         clock: 1,
+                        unstarted: false,
                         buffers: vec![("velocity", &velocity)],
                     },
                 ],
@@ -785,6 +793,7 @@ mod tests {
             &[OutgoingParam {
                 path: "fine",
                 clock: 1,
+                unstarted: false,
                 buffers: vec![("velocity", &velocity)],
             }],
         )
@@ -812,6 +821,7 @@ mod tests {
             &[OutgoingParam {
                 path: "w",
                 clock: 1,
+                unstarted: false,
                 buffers: vec![("velocity", &velocity), ("velocity", &velocity)],
             }],
         )

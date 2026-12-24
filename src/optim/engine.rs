@@ -10,7 +10,7 @@
 //! [`Engine`], so the two cannot drift. What each optimizer supplies is one
 //! [`Rule`] impl.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::autograd::{GradKey, Grads};
 use crate::backend::FusedOp;
@@ -79,6 +79,12 @@ pub(crate) trait Rule: Copy {
         hyper: Self::Hyper,
         dtype: DType,
     ) -> [Option<&Tensor>; 2];
+
+    /// Whether the next update of a parameter of `dtype` starts a buffer that an
+    /// updated parameter would normally have.
+    fn is_unstarted(_buffers: &Self::Buffers, _hyper: Self::Hyper, _dtype: DType) -> bool {
+        false
+    }
 
     /// Take a checkpoint's hyperparameters, rejecting a file this optimizer
     /// cannot resume. Called on a *copy* of the optimizer's configuration, so a
@@ -542,7 +548,28 @@ impl<R: Rule> Engine<R> {
     pub(crate) fn save(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
         let mut hypers = vec![("lr", self.lr)];
         hypers.extend(self.rule.hypers(*self.groups.base()));
-        state::store::<R>(envelope, &hypers, self.steps, model, &self.state)
+        let steps = self.steps;
+        state::store::<R>(envelope, &hypers, steps, model, &self.groups, &self.state)
+    }
+
+    /// Refuse a `model` that is not the one this optimizer trained.
+    /// [`save`](Self::save) leaves out what `model` does not have, which for a
+    /// whole training run would lose moments without a word.
+    pub(crate) fn check_trained(&self, model: &dyn Module) -> Result<()> {
+        let known: HashSet<GradKey> = param_paths(model).into_iter().map(|(_, key)| key).collect();
+        let foreign = self.state.keys().filter(|key| !known.contains(key)).count();
+        if foreign > 0 {
+            return Err(Error::invalid_arg(
+                "TrainState::new",
+                format!(
+                    "the optimizer has state for {foreign} parameter(s) that this model does not \
+                     have: it trained another model, or one of the model's `Param`s was replaced \
+                     since. To drop that state, put the optimizer's `save_state` into an \
+                     `Envelope` and give that back to its `load_state`, both with this model"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Restore the state [`save`](Self::save) wrote, resolving paths against

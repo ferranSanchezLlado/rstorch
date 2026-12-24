@@ -206,6 +206,12 @@ impl Rule for SgdRule {
         [velocity.as_ref().filter(|_| read), None]
     }
 
+    /// Plain steps keep no velocity, so turning momentum on after some leaves
+    /// updated parameters without one.
+    fn is_unstarted(velocity: &Velocity, hyper: SgdGroup, dtype: DType) -> bool {
+        velocity.is_none() && hyper.effective_momentum(dtype) != 0.0
+    }
+
     fn adopt(&mut self, base: &mut SgdGroup, incoming: &Incoming) -> Result<()> {
         base.momentum = incoming.hyper("momentum")?;
         base.weight_decay = incoming.hyper("weight_decay")?;
@@ -245,7 +251,7 @@ impl Rule for SgdRule {
         let momentum = groups
             .resolve_with_base(saved_base, path)
             .effective_momentum(value.dtype());
-        if velocity.is_none() && momentum != 0.0 && saved.clock > 0 {
+        if velocity.is_none() && momentum != 0.0 && saved.clock > 0 && !saved.unstarted {
             return Err(Error::persistence(format!(
                 "optimizer state for `{path}` has no velocity buffer, but it was \
                      saved by a momentum run (momentum={momentum}) after {} update(s), \
@@ -417,6 +423,8 @@ impl Sgd {
     /// has already been updated carries no velocity — a momentum step always
     /// writes one, so its absence is a truncated file, and resuming without it
     /// would silently restart that parameter's velocity from its next gradient.
+    /// The file says so when there was none because momentum was turned on after
+    /// the last step.
     pub fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
         self.engine.load(model, envelope)
     }
@@ -916,6 +924,49 @@ mod tests {
         resumed.load_state(&model, &envelope).unwrap();
         close(resumed.lr(), 0.25, 1e-12);
         assert_eq!(resumed.param_steps(&model.trunk.weight), 1);
+    }
+
+    #[test]
+    fn momentum_turned_on_after_plain_steps_can_be_saved_and_resumed() {
+        let mut model = Net::ones();
+        // One group stays plain, so its parameters are not marked.
+        let mut opt = Sgd::new(0.1).group(|path| path.ends_with("bias"), |g| g.momentum(0.0));
+        step(&mut opt, &mut model);
+        opt = opt.momentum(0.9);
+        let mut envelope = Envelope::new();
+        opt.save_state(&model, &mut envelope).unwrap();
+        let section = envelope.section("optimizer").unwrap().to_owned();
+        assert!(section.contains("unstarted.trunk.weight=1\n"), "{section}");
+        assert!(!section.contains("unstarted.trunk.bias"), "{section}");
+
+        let build = || Sgd::new(9.0).group(|path| path.ends_with("bias"), |g| g.momentum(0.0));
+        let mut resumed = build();
+        resumed.load_state(&model, &envelope).unwrap();
+        let mut again = Envelope::new();
+        resumed.save_state(&model, &mut again).unwrap();
+        assert_eq!(again, envelope);
+
+        // The mark is only believed where it can be true.
+        for (from, to) in [
+            ("unstarted.trunk.weight=1\n", ""),
+            ("unstarted.trunk.weight=1", "unstarted.trunk.weight=0"),
+            ("unstarted.trunk.weight=1", "unstarted.trunk.gone=1"),
+            ("clock.trunk.weight=1", "clock.trunk.weight=0"),
+        ] {
+            let mut damaged = Envelope::new();
+            let text = section.replace(from, to);
+            assert_ne!(text, section);
+            damaged.set_section("optimizer", text).unwrap();
+            assert!(build().load_state(&model, &damaged).is_err(), "{to:?}");
+        }
+        step(&mut opt, &mut model);
+        let mut started = Envelope::new();
+        opt.save_state(&model, &mut started).unwrap();
+        assert!(!started.section("optimizer").unwrap().contains("unstarted"));
+        for (key, tensor) in started.tensors() {
+            envelope.insert_tensor(key.clone(), tensor.clone());
+        }
+        assert!(build().load_state(&model, &envelope).is_err());
     }
 
     #[test]
