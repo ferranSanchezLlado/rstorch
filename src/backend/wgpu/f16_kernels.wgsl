@@ -254,7 +254,7 @@ fn addr4(base: u32, n: u32, ch: u32, y: u32, x: u32) -> u32 {
 
 @compute @workgroup_size(256)
 fn f16_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = invocation(gid); if (oi >= p[0]) { return; }
+    let oi = invocation(gid) + p[1]; if (oi >= p[0]) { return; }
     let op=p[2]; let n_size=p[3]; let ic=p[4]; let ih=p[5]; let iw=p[6]; let oc=p[7];
     let kh_size=p[14]; let kw_size=p[15]; let oh_size=p[16]; let ow_size=p[17];
     let sh=p[22]; let sw=p[23]; let ph=p[24]; let pw=p[25]; let dh=p[32]; let dw=p[33];

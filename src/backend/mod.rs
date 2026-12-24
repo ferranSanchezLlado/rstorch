@@ -69,6 +69,11 @@ pub(crate) mod cpu;
 pub(crate) mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) mod metal;
+#[cfg(any(
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    all(feature = "wgpu", not(target_arch = "wasm32"))
+))]
+mod validation;
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub(crate) mod wgpu;
 // The parallelism switch. Always compiled — the `rayon` feature is

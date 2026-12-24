@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::backend::conformance::{self, coverage, generated};
+use crate::backend::conformance::{self, Call, coverage, generated};
+use crate::backend::faults::PRIVATE_ORDINAL;
+use crate::backend::validation::MAX_PENDING_VALIDATIONS;
 
 pub(crate) fn adapter_available() -> bool {
     if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_some() {
@@ -331,8 +333,53 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
             device,
             &declared_kernels(),
             &unused_row_kernels(),
-            |_| vec![],
+            |seeds| {
+                let split = seeds.filter(|&seed| may_split(&generated::generate(seed).call));
+                generated::run(device, split, in_segments)
+            },
         );
+    }
+}
+
+fn may_split(call: &Call) -> bool {
+    matches!(
+        call,
+        Call::Reduce(ReduceOp::Prod, _)
+            | Call::ArgReduce(..)
+            | Call::Matmul
+            | Call::IndexAdd(_)
+            | Call::ScatterAdd(_)
+            | Call::Conv(..)
+    )
+}
+
+/// A call that may take several dispatches, forced to: three steps of the loop
+/// each, or a few output elements.
+fn in_segments(call: &Call, views: &[View<'_>]) -> Result<Vec<Storage>> {
+    const SEGMENT: usize = 3;
+    let wgpu = WgpuBackend { ordinal: 0 };
+    let floats = views.iter().all(|view| {
+        matches!(view.dtype(), DType::F32 | DType::I64)
+            || (view.dtype() == DType::F16 && supports_f16(Device::Wgpu(0)))
+    }) && views[0].dtype() != DType::I64;
+    let empty = views.iter().any(|view| view.layout().num_elements() == 0);
+    let split = match (call, views) {
+        _ if !floats || empty => None,
+        (Call::Reduce(ReduceOp::Prod, axis), [x]) => Some(wgpu.long_product(*x, *axis, SEGMENT)),
+        (Call::ArgReduce(op, axis), [x]) => Some(wgpu.arg_reduce_by(*op, *x, *axis, SEGMENT)),
+        (Call::Matmul, [lhs, rhs]) => Some(wgpu.long_matmul(*lhs, *rhs, SEGMENT)),
+        (Call::IndexAdd(axis), [x, indices, src]) => {
+            Some(wgpu.long_add(true, *x, *axis, *indices, *src, SEGMENT))
+        }
+        (Call::ScatterAdd(axis), [x, indices, src]) => {
+            Some(wgpu.long_add(false, *x, *axis, *indices, *src, SEGMENT))
+        }
+        (Call::Conv(op, params), _) => Some(wgpu.conv_with(*op, views, params, Some(7))),
+        _ => None,
+    };
+    match split {
+        Some(result) => result.map(|storage| vec![storage]),
+        None => call.apply(&wgpu, views),
     }
 }
 
@@ -783,7 +830,7 @@ fn a_tensor_larger_than_a_binding_is_an_error() -> Result<()> {
     if !adapter_available() {
         return Ok(());
     }
-    let context = private_context(|context| context.max_tensor_bytes = 1000);
+    let context = private_context(|context| context.max_tensor_bytes = (1000, "max_buffer_size"));
     // Rounding the allocation up must not carry it past the limit.
     assert_eq!(context.allocate("add", 250, DType::F32)?.size(), 1000);
     for (len, dtype) in [
@@ -797,7 +844,7 @@ fn a_tensor_larger_than_a_binding_is_an_error() -> Result<()> {
 
     // The real device is opened with all the adapter has, not the minimum.
     let offered = u64::from(adapters()[0].limits().max_storage_buffer_binding_size);
-    let granted = private_context(|_| {}).max_tensor_bytes;
+    let granted = private_context(|_| {}).max_tensor_bytes.0;
     assert!(granted / 4 == offered.min(adapters()[0].limits().max_buffer_size) / 4);
     Ok(())
 }
@@ -918,24 +965,131 @@ fn a_long_product_is_split_without_changing_it() -> Result<()> {
     Ok(())
 }
 
+/// The bits of `result`, read back.
+fn bytes(result: Result<Storage>) -> Vec<u8> {
+    let Storage::Wgpu(value) = result.unwrap() else {
+        unreachable!()
+    };
+    let bytes = value.len * element_bytes(value.dtype).unwrap();
+    value.context.read(&[], &value.buffer, bytes).unwrap()
+}
+
+/// Splitting a loop changes no bit of what it computes, whatever the segment.
+#[test]
+fn long_loops_are_split_without_changing_them() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    const N: usize = 20_000;
+    let device = Device::Wgpu(0);
+    let wgpu = WgpuBackend { ordinal: 0 };
+    let mut rng = crate::Rng::seed(12);
+    let mut values =
+        |len: usize| -> Vec<f32> { (0..len).map(|_| rng.normal(0.0, 1.0) as f32).collect() };
+    let (rows, columns, table) = (values(3 * N), values(2 * N), values(12));
+    let picks: Vec<i64> = (0..N as i64).map(|i| i * i % 4).collect();
+    let picks = crate::Tensor::from_vec(picks, [N], &device)?;
+    let grid = picks.unsqueeze(1)?.broadcast_to([N, 3])?.contiguous()?;
+    for dtype in [DType::F32, DType::F16] {
+        if dtype == DType::F16 && !supports_f16(device) {
+            continue;
+        }
+        let on = |values: &[f32], dims: [usize; 2]| {
+            crate::Tensor::from_vec(values.to_vec(), dims, &device)?.to_dtype(dtype)
+        };
+        let (a, b) = (on(&rows, [3, N])?, on(&columns, [N, 2])?);
+        let (x, src) = (on(&table, [4, 3])?, on(&rows, [N, 3])?);
+        // Ties, so that the first of them has to win across segments.
+        let ties = a.mul_scalar(4.0)?.round()?;
+        let run = |segment: usize| {
+            [
+                bytes(wgpu.long_matmul(a.view(), b.view(), segment)),
+                bytes(wgpu.arg_reduce_by(ArgReduceOp::ArgMax, ties.view(), 1, segment)),
+                bytes(wgpu.arg_reduce_by(ArgReduceOp::ArgMin, a.view(), 1, segment)),
+                bytes(wgpu.long_add(true, x.view(), 0, picks.view(), src.view(), segment)),
+                bytes(wgpu.long_add(false, x.view(), 0, grid.view(), src.view(), segment)),
+            ]
+        };
+        let whole = [
+            bytes(wgpu.matmul(a.view(), b.view())),
+            bytes(wgpu.arg_reduce(ArgReduceOp::ArgMax, ties.view(), 1)),
+            bytes(wgpu.arg_reduce(ArgReduceOp::ArgMin, a.view(), 1)),
+            bytes(wgpu.index_add(x.view(), 0, picks.view(), src.view())),
+            bytes(wgpu.scatter_add(x.view(), 0, grid.view(), src.view())),
+        ];
+        for segment in [N, N - 1, N / 2, 3_001] {
+            assert_eq!(run(segment), whole, "{dtype} by {segment}");
+        }
+
+        let image = on(&rows[..2 * 36 * 16], [2 * 36, 16])?.reshape([2, 4, 9, 16])?;
+        let kernel = on(&columns[..5 * 4 * 9], [5, 36])?.reshape([5, 4, 3, 3])?;
+        let params = Conv2dParams {
+            kernel: (3, 3),
+            stride: (2, 1),
+            padding: (1, 1),
+            dilation: (1, 1),
+        };
+        let inputs = [image.view(), kernel.view()];
+        let conv = |part| bytes(wgpu.conv_with(ConvOp::Conv2d, &inputs, &params, part));
+        for part in [1000, 256, 77] {
+            assert_eq!(conv(Some(part)), conv(None), "{dtype} by {part}");
+        }
+    }
+    Ok(())
+}
+
+/// The public calls split what would take too long, and no more than that.
+#[test]
+fn a_long_line_takes_several_submissions() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(0);
+    let context = context(0)?;
+    let submissions = || {
+        let count = &context.submissions;
+        count.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let line = 2 * context.segment(1) + 1;
+    let x = crate::Tensor::full([1, line], 1.0, DType::F32, &device)?;
+    let y = x.transpose(0, 1)?.contiguous()?;
+    y.realize()?;
+    // Two full segments go out alone and the odd element with the read.
+    let before = submissions();
+    assert_eq!(x.matmul(&y)?.to_vec::<f32>()?, [line as f32]);
+    assert!(submissions() - before >= 3);
+    let before = submissions();
+    assert_eq!(x.argmax(1)?.to_vec::<i64>()?, [0]);
+    assert!(submissions() - before >= 3);
+    Ok(())
+}
+
 /// The loops whose length is not visible in the output size.
 #[test]
 fn work_estimates_count_the_inner_loop() {
     let mut params = [1; PARAM_WORDS];
     params[0] = 10;
     params[4] = 1000;
-    for entry in [
-        "matmul",
-        "f16_matmul",
-        "index_add",
-        "f16_scatter_add",
-        "reduce",
-    ] {
-        assert_eq!(estimated_work(entry, &params), 10_000, "{entry}");
-    }
+    assert_eq!(estimated_work("reduce", &params), 10_000);
     assert_eq!(estimated_work("binary", &params), 10);
+    // Few outputs run no faster than one, if each is a loop of its own.
     params[2] = PRODUCT;
-    assert_eq!(estimated_work("reduce", &params), 1000 * SERIAL_STEP);
+    for (outputs, wide) in [(10, SERIAL_STEP), (1 << 20, 1 << 20)] {
+        params[0] = outputs;
+        for entry in [
+            "matmul",
+            "f16_matmul",
+            "index_add",
+            "f16_scatter_add",
+            "reduce",
+        ] {
+            assert_eq!(estimated_work(entry, &params), 1000 * wide, "{entry}");
+        }
+        params[6] = 400;
+        assert_eq!(estimated_work("arg_reduce", &params), 600 * wide);
+    }
+    params = [1; PARAM_WORDS];
+    params[..2].copy_from_slice(&[25, 15]);
 
     // batch 2, 3 -> 5 channels, 7 x 7 kernel, 11 x 13 output, stride 2 x 3.
     params[3..8].copy_from_slice(&[2, 3, 17, 19, 5]);
@@ -970,12 +1124,12 @@ fn staging_buffers_are_shared_and_bounded() -> Result<()> {
     };
     // Outputs just over a mebibyte, as if with a growing number of verdicts.
     for extra in 1..=16 {
-        let staging = context.take_staging((1 << 20) + extra * 256);
+        let staging = context.take_staging((1 << 20) + extra * 256)?;
         context.return_staging(staging);
     }
     assert_eq!(idle(), [2 << 20]);
     for mebibytes in [8, 16, 32, 65] {
-        let staging = context.take_staging(mebibytes << 20);
+        let staging = context.take_staging(mebibytes << 20)?;
         context.return_staging(staging);
         assert!(idle().iter().sum::<u64>() <= STAGING_POOL_BYTES);
     }
@@ -1021,4 +1175,222 @@ fn a_lost_batch_is_reported_as_an_error() {
             ..
         })
     ));
+}
+
+/// Embedding, cross-entropy, backward and `AdamW`, and a step that gathers
+/// repeatedly: a deferred check must not cost a wait.
+#[test]
+fn a_training_step_waits_for_nothing() {
+    use crate::nn::{Forward as _, Mode};
+    use std::sync::atomic::Ordering::Relaxed;
+    if !adapter_available() {
+        return;
+    }
+    let device = Device::Wgpu(PRIVATE_ORDINAL + 2);
+    let context = context(PRIVATE_ORDINAL + 2).unwrap();
+    let dispatches = || context.dispatches.load(Relaxed);
+    let polls = || context.polls.load(Relaxed);
+    let mut rng = crate::Rng::seed(3);
+    let mut table = crate::nn::Embedding::new(32, 32, &device, &mut rng).unwrap();
+    let ids = crate::Tensor::from_vec((0..16i64).collect::<Vec<_>>(), [16], &device).unwrap();
+    let mut optimizer = crate::optim::AdamW::new(0.01, 0.0);
+    let mut step = || {
+        let logits = table.forward(&ids, Mode::TRAIN).unwrap();
+        let loss = logits.cross_entropy(&ids).unwrap();
+        optimizer
+            .step(&mut table, loss.backward().unwrap())
+            .unwrap();
+    };
+    step();
+    let before = (dispatches(), polls());
+    step();
+    eprintln!("training step: {} dispatches", dispatches() - before.0);
+    let x = crate::Tensor::ones([16, 32], DType::F32, &device).unwrap();
+    let x = x.traced().unwrap();
+    let picks = crate::Tensor::zeros([16, 4], DType::I64, &device).unwrap();
+    let start = dispatches();
+    let mut sum = x.gather(1, &picks).unwrap();
+    for _ in 0..15 {
+        sum = sum.add(&x.gather(1, &picks).unwrap()).unwrap();
+    }
+    let grads = sum.sum_all().unwrap().backward().unwrap();
+    let _ = grads.wrt_input(&x).unwrap();
+    eprintln!("gather step: {} dispatches", dispatches() - start);
+    assert_eq!(polls(), before.1);
+}
+
+/// As on Metal: an error of the call that needed the buffer, and the next one
+/// works.
+#[test]
+fn a_failed_allocation_is_an_error_and_leaves_the_device_usable() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(PRIVATE_ORDINAL);
+    let context = context(PRIVATE_ORDINAL)?;
+    let x = crate::Tensor::from_vec(vec![1.0f32, 2.0], [2], &device)?;
+    let cached = || -> usize { lock_cache(&context.buffers).values().map(Vec::len).sum() };
+    // Leaves an idle buffer behind, which is given up before giving up.
+    drop(crate::Tensor::zeros([5000], DType::F32, &device)?);
+    assert_eq!(cached(), 1);
+    context.allocation_fault.arm(0, 1);
+    let big = crate::Tensor::zeros([9000], DType::F32, &device)?;
+    assert_eq!(cached(), 1);
+
+    let ids = crate::Tensor::from_vec(vec![1i64], [1], &device)?;
+    type Op<'a> = &'a dyn Fn() -> Result<crate::Tensor>;
+    let ops: [(&str, Op<'_>); 5] = [
+        ("add", &|| big.add(&big)),
+        ("index_select", &|| big.index_select(0, &ids)),
+        ("full", &|| {
+            crate::Tensor::zeros([20_000], DType::F32, &device)
+        }),
+        ("from_vec", &|| {
+            crate::Tensor::from_vec(vec![0.0f32; 30_000], [30_000], &device)
+        }),
+        ("to_device", &|| big.to_device(&Device::Cpu)),
+    ];
+    for (name, op) in ops {
+        for buffer in 0.. {
+            lock_cache(&context.buffers).clear();
+            lock_cache(&context.readbacks).clear();
+            // Both the first attempt and the one after giving up idle buffers.
+            context.allocation_fault.arm(buffer, 2);
+            let result = op();
+            let struck = result.is_err();
+            context.allocation_fault.disarm();
+            match result {
+                Err(Error::Backend { msg, .. }) => {
+                    assert!(msg.contains("could not allocate"), "{name}: {msg}");
+                }
+                Err(other) => panic!("{name}: {other}"),
+                Ok(_) => assert!(buffer > 0, "{name} allocates nothing"),
+            }
+            assert_eq!(x.add(&x)?.to_vec::<f32>()?, [2.0, 4.0]);
+            if !struck {
+                break;
+            }
+        }
+    }
+    device.synchronize()
+}
+
+/// The errors of a real device reach the same place without a panic: one that
+/// costs a buffer, and one that costs the device.
+#[test]
+fn driver_errors_are_recorded_instead_of_panicking() {
+    if !adapter_available() {
+        return;
+    }
+    let context = private_context(|_| {});
+    // Refused before anything is allocated.
+    let limit = context.device.limits().max_buffer_size;
+    let error = context
+        .new_buffer("test", limit + 4, ::wgpu::BufferUsages::STORAGE)
+        .unwrap_err();
+    assert!(error.to_string().starts_with("wgpu_device: "), "{error}");
+    let again = context.allocate("add", 1, DType::F32).unwrap_err();
+    assert_eq!(again.to_string(), error.to_string());
+}
+
+#[test]
+fn a_tensor_above_the_binding_limit_is_refused_by_name() {
+    if !adapter_available() {
+        return;
+    }
+    let (limit, name) = context(0).unwrap().max_tensor_bytes;
+    let len = limit as usize / 4 + 1;
+    let error = crate::Tensor::zeros([len], DType::F32, &Device::Wgpu(0)).unwrap_err();
+    assert!(matches!(error, Error::InvalidArg { .. }), "{error}");
+    assert!(error.to_string().contains(name), "{error}");
+}
+
+#[test]
+fn a_missing_adapter_is_an_error() {
+    if !adapter_available() {
+        return;
+    }
+    let missing = Device::Wgpu(PRIVATE_ORDINAL - 1);
+    for dtype in [DType::F32, DType::F16, DType::I64] {
+        assert!(crate::Tensor::zeros([1], dtype, &missing).is_err());
+    }
+    assert!(matches!(
+        crate::Tensor::zeros([1], DType::F32, &missing),
+        Err(Error::Backend {
+            op: "wgpu_device",
+            ..
+        })
+    ));
+    assert!(missing.synchronize().is_err());
+    let host = crate::Tensor::zeros([1], DType::F32, &Device::Cpu).unwrap();
+    assert!(host.to_device(&missing).is_err());
+}
+
+/// Once the device is gone, every call says so: none panics or waits forever.
+#[test]
+fn a_lost_device_fails_every_call() -> Result<()> {
+    use crate::nn::{Forward as _, Linear, Mode, ModuleExt as _};
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(PRIVATE_ORDINAL + 1);
+    let context = context(PRIVATE_ORDINAL + 1)?;
+    let mut rng = crate::Rng::seed(1);
+    let mut layer = Linear::new(2, 2, &device, &mut rng)?;
+    let mut optimizer = crate::optim::Adam::new(0.1);
+    let x = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2], &device)?;
+    let ids = crate::Tensor::from_vec(vec![1i64, 0], [2], &device)?;
+    let grads = layer.forward(&x, Mode::TRAIN)?.sum_all()?.backward()?;
+    // Still recorded when the device goes.
+    let open = x.add(&x)?;
+    let checked = x.index_select(0, &ids)?;
+
+    context.device.destroy();
+    let reason = |error: Error| match error {
+        Error::Backend { msg, .. } => msg,
+        other => panic!("{other}"),
+    };
+    let first = reason(open.to_vec::<f32>().unwrap_err());
+    let state = |layer: &Linear| {
+        let state = layer.state_dict()?;
+        state.get("weight").unwrap().to_vec::<f32>().map(drop)
+    };
+    let results: Vec<(&str, Result<()>)> = vec![
+        ("to_vec", open.to_vec::<f32>().map(drop)),
+        ("checked", checked.to_vec::<f32>().map(drop)),
+        ("view", x.narrow(0, 1, 1)?.to_vec::<f32>().map(drop)),
+        ("item", x.sum_all().and_then(|x| x.item()).map(drop)),
+        ("realize", open.realize()),
+        ("realize checked", checked.realize()),
+        ("to_device", x.to_device(&Device::Cpu).map(drop)),
+        (
+            "from_vec",
+            crate::Tensor::from_vec(vec![1.0f32], [1], &device).map(drop),
+        ),
+        (
+            "zeros",
+            crate::Tensor::zeros([4], DType::F32, &device).map(drop),
+        ),
+        ("binary", x.add(&x).map(drop)),
+        ("unary", x.exp().map(drop)),
+        ("compare", x.eq(&x).map(drop)),
+        ("cast", x.to_dtype(DType::I64).map(drop)),
+        ("reduce", x.sum(1).map(drop)),
+        ("argmax", x.argmax(1).map(drop)),
+        ("matmul", x.matmul(&x).map(drop)),
+        ("softmax", x.softmax(1).map(drop)),
+        ("index_select", x.index_select(0, &ids).map(drop)),
+        ("cat", crate::Tensor::cat(&[&x, &x], 0).map(drop)),
+        ("forward", layer.forward(&x, Mode::TRAIN).map(drop)),
+        ("step", optimizer.step(&mut layer, grads)),
+        ("state", state(&layer)),
+        ("synchronize", device.synchronize()),
+    ];
+    for (name, result) in results {
+        assert_eq!(reason(result.expect_err(name)), first, "{name}");
+    }
+    // Nor does any of it reach another device.
+    let other = crate::Tensor::ones([2], DType::F32, &Device::Wgpu(0))?;
+    assert_eq!(other.to_vec::<f32>()?, [1.0, 1.0]);
+    Ok(())
 }
