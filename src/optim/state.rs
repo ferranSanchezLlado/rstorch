@@ -20,6 +20,9 @@
 //! clock.fc1.weight=7
 //! ```
 //!
+//! A tensor under `optim.@` belongs to an optimizer that wraps this one, and is
+//! left to it (see [`OptimizerState`](crate::persist::OptimizerState)).
+//!
 //! Reads are strict: an unknown key, an unparseable number, a wrong `kind` or a
 //! stale `version` is an [`Error::Persistence`](crate::Error::Persistence)
 //! rather than a partially-understood optimizer. Floats are written with `{:?}`,
@@ -46,6 +49,8 @@ use crate::checkpoint::{from_host_tensor, to_host_tensor};
 const SECTION: &str = "optimizer";
 /// Reserved tensor-key namespace for optimizer buffers.
 const TENSOR_PREFIX: &str = "optim.";
+/// What follows [`TENSOR_PREFIX`] in the keys of an optimizer wrapping this one.
+const WRAPPER_MARK: char = '@';
 /// Encoding version of the section text (independent of the envelope's own
 /// format version, which covers the file, not this section's grammar).
 const ENCODING_VERSION: u32 = 1;
@@ -319,7 +324,15 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
             // A model weight sharing the envelope: not this layer's business.
             continue;
         };
-        let (path, name) = rest.rsplit_once('.').ok_or_else(|| {
+        let split = rest.rsplit_once('.');
+        // A hand-written module may start a path like that too. Its buffers
+        // have a clock.
+        if rest.starts_with(WRAPPER_MARK)
+            && !split.is_some_and(|(path, _)| params.contains_key(path))
+        {
+            continue;
+        }
+        let (path, name) = split.ok_or_else(|| {
             Error::persistence(format!(
                 "optimizer tensor `{key}` has no `<path>.<buffer>` form"
             ))
@@ -454,6 +467,21 @@ mod tests {
     use super::*;
     use crate::dtype::DType;
     use crate::optim::testkit::{CPU, t};
+
+    #[test]
+    fn a_wrappers_tensors_are_left_to_it_and_a_parameters_are_not() {
+        let mut envelope = with_section("version=1\nkind=sgd\nsteps=1\nclock.@odd=1\n");
+        let buffer = to_host_tensor(&t(&[1.0])).unwrap();
+        for key in ["optim.@odd.velocity", "optim.@slow", "optim.@slow.@odd.a"] {
+            envelope.insert_tensor(key, buffer.clone());
+        }
+        let incoming = load(&envelope, "sgd").unwrap();
+        assert_eq!(incoming.params().len(), 1);
+        assert_eq!(incoming.params()["@odd"].buffers["velocity"], buffer);
+
+        envelope.insert_tensor("optim.slow.a", buffer);
+        assert!(load(&envelope, "sgd").is_err());
+    }
 
     /// An envelope whose `optimizer` section is exactly `text`.
     fn with_section(text: &str) -> Envelope {

@@ -2,10 +2,11 @@
 //!
 //! The file is an ordinary [`Envelope`]: the model's tensors under their paths
 //! and the optimizer's `optim.*` tensors and `optimizer` section. What this
-//! module adds goes next to them, and only if there is any of it:
+//! module adds goes next to them:
 //!
 //! - application tensors as `@app.<name>`, and
-//! - the `train_state` section, `key=value` lines like the optimizer's:
+//! - the `train_state` section, `key=value` lines like the optimizer's. It is
+//!   always there, since having no `frozen` line says something too:
 //!
 //! ```text
 //! version=1
@@ -51,14 +52,74 @@ pub(super) fn is_app_tensor(path: &str) -> bool {
 /// An optimizer whose state a [`TrainState`] can save and restore.
 ///
 /// [`Sgd`] and [`Adam`], which [`AdamW::new`](crate::optim::AdamW::new) returns
-/// too, are. Implement it for an optimizer of your own, or for an enum that chooses
-/// between several.
+/// too, are. Implement it for an optimizer of your own (as
+/// `examples/custom_optimizer.rs` does), or for an enum that chooses between
+/// several.
+///
+/// # Wrapping another optimizer
+///
+/// `Sgd` and `Adam` own the `optimizer` section and refuse `optim.*` tensors
+/// they do not know, except those under `optim.@`. So an optimizer that builds
+/// on one of them calls its `save_state` first, then adds tensors under
+/// `optim.@` and, for anything else, a section with a name of its own:
+///
+/// ```
+/// use rstorch::persist::{Envelope, HostTensor, OptimizerState, TrainState};
+/// use rstorch::prelude::*;
+///
+/// /// Adam, plus an average of the weight it is given.
+/// struct Averaged {
+///     adam: Adam,
+///     average: Tensor,
+/// }
+///
+/// impl OptimizerState for Averaged {
+///     fn save_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+///         self.adam.save_state(model, envelope)?;
+///         envelope.insert_tensor("optim.@average", HostTensor::from_tensor(&self.average)?);
+///         Ok(())
+///     }
+///
+///     fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
+///         let average = envelope
+///             .tensor("optim.@average")
+///             .ok_or_else(|| Error::persistence("no `optim.@average`"))?
+///             .to_tensor(&self.average.device())?;
+///         if average.dims() != self.average.dims() {
+///             return Err(Error::persistence("`optim.@average` has another shape"));
+///         }
+///         // Last, because it changes `adam` if it succeeds.
+///         self.adam.load_state(model, envelope)?;
+///         self.average = average;
+///         Ok(())
+///     }
+/// }
+///
+/// # fn main() -> Result<()> {
+/// let mut model = Linear::new(2, 1, &Device::Cpu, &mut Rng::seed(0))?;
+/// let build = |value: f64| -> Result<Averaged> {
+///     let average = Tensor::full([1, 2], value, DType::F32, &Device::Cpu)?;
+///     Ok(Averaged { adam: Adam::new(1e-3), average })
+/// };
+/// let mut optimizer = build(1.0)?;
+/// let loss = model.forward(&Tensor::ones([1, 2], DType::F32, &Device::Cpu)?, Mode::TRAIN)?;
+/// optimizer.adam.step(&mut model, loss.sum_all()?.into_backward()?)?;
+///
+/// let state = TrainState::new(&model, &optimizer)?;
+/// let mut resumed = build(0.0)?;
+/// state.restore(&mut model, &mut resumed)?;
+/// assert_eq!(resumed.adam.steps(), 1);
+/// assert_eq!(resumed.average.to_vec::<f32>()?, [1.0, 1.0]);
+/// # Ok(())
+/// # }
+/// ```
 pub trait OptimizerState {
     /// Write this optimizer's state into `envelope`, naming parameters by their
     /// path in `model`.
     ///
     /// Tensors go under `optim.`, which no model path may use, and everything
-    /// else into the `optimizer` section.
+    /// else into the `optimizer` section, or into another one when wrapping an
+    /// optimizer that has it.
     ///
     /// # Errors
     ///
@@ -119,6 +180,26 @@ impl_optimizer_state!(Sgd, Adam);
 /// epoch and the number of batches done as counters, and continue with
 /// [`batches_from`](crate::data::DataLoader::batches_from).
 ///
+/// # What makes a resume inexact
+///
+/// Nothing reports these:
+///
+/// - An [`Rng`] in a layer of your own whose field is marked `#[module(skip)]`,
+///   which was the only way to have one before. Mark it `#[module(rng)]`
+///   instead, or add it with [`with_rng`](Self::with_rng).
+/// - Saving in the middle of accumulating gradients. [`Grads`](crate::Grads) are
+///   not saved, so save between two optimizer steps.
+/// - A generator, tensor or counter of the application that was not added.
+///
+/// # Several models
+///
+/// A state holds one model and one optimizer. Save a pair of each, as in a GAN,
+/// to two files, and give both the same step counter: if the program stops
+/// between the two saves, the counters differ. Keep the previous files until
+/// both new ones are written.
+///
+/// # Example
+///
 /// ```
 /// use rstorch::persist::{Limits, TrainState};
 /// use rstorch::prelude::*;
@@ -167,9 +248,7 @@ impl_optimizer_state!(Sgd, Adam);
 /// It is an [`Envelope`] with one more section, `train_state`, and the
 /// application's tensors under `@app.`. So
 /// [`load_checkpoint`](crate::persist::load_checkpoint) can also load just the
-/// model from it, for evaluation. Without anything beyond model and optimizer
-/// (no random stream, frozen parameter or application state) it is the file
-/// that [`save_model_state`] and `save_state` produce.
+/// model from it, for evaluation.
 ///
 /// rstorch 1.0.0 loads the model and the optimizer from such a file and ignores
 /// the section. Application tensors are the exception: it takes them for tensors
@@ -220,11 +299,7 @@ impl TrainState {
             }
             Ok(())
         })?;
-        let state = TrainState { envelope, entries };
-        if state.entries.is_empty() {
-            return Ok(state);
-        }
-        state.record()
+        TrainState { envelope, entries }.record()
     }
 
     /// Add a random generator of the application's, or replace the one of the
@@ -296,7 +371,9 @@ impl TrainState {
     /// Read a saved state from `path` into host memory.
     ///
     /// A checkpoint put together with [`save_model_state`] and an optimizer's
-    /// `save_state` loads as well.
+    /// `save_state` loads as well, though it says nothing about random streams
+    /// or frozen parameters. [`restore`](Self::restore) refuses it for a model
+    /// that has any.
     ///
     /// # Errors
     ///
@@ -326,9 +403,10 @@ impl TrainState {
     ///
     /// [`Error::Persistence`] or [`Error::InvalidArg`], naming the path, if a
     /// tensor, random stream or frozen parameter is missing on either side, or a
-    /// shape or dtype differs. The same if the file does not say which
-    /// parameters were frozen and one of `model` is. Also any error of the
-    /// optimizer's `load_state`, or a failed transfer to the device.
+    /// shape or dtype differs. The same if one of `model`'s parameters is frozen
+    /// and the file was not written by [`save`](Self::save), so that it does not
+    /// say which ones were. Also any error of the optimizer's `load_state`, or a
+    /// failed transfer to the device.
     pub fn restore(
         &self,
         model: &mut dyn Module,

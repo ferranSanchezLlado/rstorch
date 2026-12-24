@@ -170,31 +170,29 @@ fn a_rejected_restore_changes_nothing() {
 }
 
 #[test]
-fn a_run_without_extras_is_the_plain_checkpoint() {
-    #[derive(crate::Module)]
-    struct Plain {
-        fc: Linear,
-        dropout: Dropout,
-    }
-    let plain = |p| Plain {
-        fc: Linear::new(2, 2, &CPU, &mut Rng::seed(0)).unwrap(),
-        dropout: Dropout::new(p, &mut Rng::seed(0)).unwrap(),
-    };
-    let (mut model, mut optimizer) = (plain(0.0), Sgd::new(0.1));
+fn a_saved_state_always_says_which_parameters_were_frozen() {
+    let plain = || Linear::new(2, 2, &CPU, &mut Rng::seed(0)).unwrap();
+    let (mut model, mut optimizer) = (plain(), Sgd::new(0.1));
+    let state = TrainState::new(&model, &optimizer).unwrap();
+    // Built with a frozen prefix that the saved run had thawed.
+    model.freeze(&mut |path| path == "bias");
+    state.restore(&mut model, &mut optimizer).unwrap();
+    assert_eq!(model.num_trainable_params(), model.num_params());
+
+    // The older functions write the same tensors, but not that.
     let mut envelope = Envelope::new();
     save_model_state(&model, &mut envelope).unwrap();
     optimizer.save_state(&model, &mut envelope).unwrap();
-    let state = TrainState::new(&model, &optimizer).unwrap();
-    assert_eq!(state.envelope, envelope);
-    state.restore(&mut model, &mut optimizer).unwrap();
-
-    // Such a file cannot say that nothing was frozen.
-    model.freeze(&mut |path| path == "fc.bias");
-    let error = state.restore(&mut model, &mut optimizer).unwrap_err();
-    assert!(error.to_string().contains("`fc.bias` is frozen"), "{error}");
-    let state = state.with_counter("step", 0).unwrap();
-    state.restore(&mut model, &mut optimizer).unwrap();
-    assert_eq!(model.num_trainable_params(), model.num_params());
+    assert_eq!(state.envelope.tensors(), envelope.tensors());
+    let older = TrainState {
+        envelope,
+        entries: BTreeMap::new(),
+    };
+    older.restore(&mut model, &mut optimizer).unwrap();
+    model.freeze(&mut |path| path == "bias");
+    let error = older.restore(&mut model, &mut optimizer).unwrap_err();
+    assert!(error.to_string().contains("`bias` is frozen"), "{error}");
+    assert!(model.bias().unwrap().is_frozen());
 }
 
 #[test]
@@ -289,4 +287,50 @@ fn a_custom_optimizer_is_restored_and_kept_to_its_namespace() {
 
     let error = TrainState::new(&model, &custom("average", 3.0)).unwrap_err();
     assert!(error.to_string().contains("`average`"), "{error}");
+}
+
+/// Its mutable walk can forget the second parameter.
+struct Forgetful {
+    a: Param,
+    b: Param,
+    forgets: bool,
+}
+
+impl Module for Forgetful {
+    fn visit(&self, v: &mut Visitor) {
+        v.param("a", &self.a);
+        v.param("b", &self.b);
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        v.param("a", &mut self.a);
+        if !self.forgets {
+            v.param("b", &mut self.b);
+        }
+    }
+}
+
+#[test]
+fn a_module_whose_walks_disagree_is_refused_before_the_optimizer_changes() {
+    let param = |value| Param::new(Tensor::full([1], value, DType::F32, &CPU).unwrap());
+    let custom = |value| Custom {
+        key: "optim.average",
+        average: Tensor::full([1], value, DType::F32, &CPU).unwrap(),
+    };
+    let mut model = Forgetful {
+        a: param(1.0),
+        b: param(1.0),
+        forgets: false,
+    };
+    let state = TrainState::new(&model, &custom(3.0)).unwrap();
+    (model.a, model.b, model.forgets) = (param(2.0), param(2.0), true);
+    let mut optimizer = custom(0.0);
+    assert!(state.restore(&mut model, &mut optimizer).is_err());
+    assert_eq!(optimizer.average.item().unwrap(), 0.0);
+    assert_eq!(model.a.value().item().unwrap(), 2.0);
+
+    model.forgets = false;
+    state.restore(&mut model, &mut optimizer).unwrap();
+    assert_eq!(optimizer.average.item().unwrap(), 3.0);
+    assert_eq!(model.a.value().item().unwrap(), 1.0);
 }

@@ -107,8 +107,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   its path, for weight averaging, per-layer gradient logging, or an optimizer of
   your own. See `examples/custom_optimizer.rs`.
   Compatibility: a module type with an inherent `&mut self` method named
-  `freeze`, `unfreeze`, `for_each_param`, `for_each_param_mut` or
-  `num_trainable_params`, or an extension trait with such a method in scope next
+  `freeze`, `unfreeze`, `for_each_param`, `for_each_param_mut`,
+  `num_trainable_params`, `rng_states` or `load_rng_states`, or an extension trait with such a method in scope next
   to the prelude, may need a qualified call such as `MyModel::freeze(&mut model)`.
 - `Error::missing_grad` builds `Error::MissingGrad`, for optimizers written
   outside the crate.
@@ -142,6 +142,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   of a model by path: those of `Dropout`, the recurrent layers and
   `DecoderTransformer`, and of any `Rng` field marked `#[module(rng)]` or passed
   to `Visitor::rng`. State dicts and existing checkpoint files are unchanged.
+  If a layer of yours has an `Rng` under `#[module(skip)]`, the only way in
+  1.0.0, change that to `#[module(rng)]`, or save the stream yourself with
+  `TrainState::with_rng`. Otherwise a resumed run silently differs.
 - `DataLoader::batches_from` and `PrefetchLoader::batches_from` start in the
   middle of an epoch without building the batches before it, and `nth` on their
   iterators no longer builds the batches it passes over.
