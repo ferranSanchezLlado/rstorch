@@ -171,9 +171,9 @@ kernel void reduce_##NAME( \
     constant ulong& out_len [[buffer(6)]], constant uint& axis [[buffer(7)]], \
     constant uint& op [[buffer(8)]], constant uint& resume [[buffer(9)]], uint gid [[thread_position_in_grid]]) { \
     if(gid>=out_len)return; ulong base=reduced_offset(gid,d,s,r,axis,off), n=d[axis]; \
-    /* A long product takes several dispatches, each resuming from `out`. */ \
+    /* A long line takes several dispatches, each resuming from `out`. */ \
     ACC acc=resume?TO_ACC(out[gid]):ACC(op==4); for(ulong i=0;i<n;i++){ACC v=TO_ACC(x[base+i*s[axis]]); \
-      if(op<2)acc+=v;else if(op==4)acc=MUL(acc,v);else if(i==0)acc=v;else if(value_nan(acc)||value_nan(v))acc=acc+v;else if(op==2)acc=acc>=v?acc:v;else acc=acc<=v?acc:v;} \
+      if(op<2)acc+=v;else if(op==4)acc=MUL(acc,v);else if(i==0&&!resume)acc=v;else if(value_nan(acc)||value_nan(v))acc=acc+v;else if(op==2)acc=acc>=v?acc:v;else acc=acc<=v?acc:v;} \
     if(op==1)acc/=ACC(n); out[gid]=FROM_ACC(acc); \
 } \
 kernel void arg_reduce_##NAME( \
@@ -181,9 +181,10 @@ kernel void arg_reduce_##NAME( \
     constant ulong* d [[buffer(2)]], constant ulong* s [[buffer(3)]], \
     constant uint& r [[buffer(4)]], constant ulong& off [[buffer(5)]], \
     constant ulong& out_len [[buffer(6)]], constant uint& axis [[buffer(7)]], \
-    constant uint& op [[buffer(8)]], uint gid [[thread_position_in_grid]]) { \
-    if(gid>=out_len)return; ulong base=reduced_offset(gid,d,s,r,axis,off),n=d[axis],best=0; \
-    TYPE bv=x[base]; for(ulong i=1;i<n;i++){TYPE v=x[base+i*s[axis]]; \
+    constant uint& op [[buffer(8)]], constant ulong* part [[buffer(9)]], uint gid [[thread_position_in_grid]]) { \
+    /* Looks at positions part[0] to part[1], from the best one before them. */ \
+    if(gid>=out_len)return; ulong base=reduced_offset(gid,d,s,r,axis,off),best=part[0]?ulong(out[gid]):0; \
+    TYPE bv=x[base+best*s[axis]]; for(ulong i=part[0];i<part[1];i++){TYPE v=x[base+i*s[axis]]; \
       /* A NaN outranks every number for argmax AND argmin, so the selected \
          index always agrees with what max/min report; the first NaN wins. */ \
       bool better=value_nan(bv)?false:(value_nan(v)?true:(op==0?v>bv:v<bv)); \
@@ -193,10 +194,11 @@ kernel void matmul_##NAME( \
     device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device TYPE* out [[buffer(2)]], \
     constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
     constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], constant ulong& len [[buffer(8)]], \
-    uint gid [[thread_position_in_grid]]) { \
+    constant uint& resume [[buffer(9)]], uint gid [[thread_position_in_grid]]) { \
+    /* A deep product takes several dispatches, each adding on to `out`. */ \
     if(gid>=len)return; ulong m=p[0],k=p[1],n=p[2],lo=p[3],ro=p[4]; uint rest=gid; ulong col=take_coord(rest,n),row=take_coord(rest,m),li=lo,ri=ro; \
     for(uint a=br;a>0;--a){ulong c=take_coord(rest,bd[a-1]);li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
-    ACC acc=ACC(0); for(ulong q=0;q<k;q++)acc+=TO_ACC(lhs[li+row*p[5]+q*p[6]])*TO_ACC(rhs[ri+q*p[7]+col*p[8]]); \
+    ACC acc=resume?TO_ACC(out[gid]):ACC(0); for(ulong q=0;q<k;q++)acc+=TO_ACC(lhs[li+row*p[5]+q*p[6]])*TO_ACC(rhs[ri+q*p[7]+col*p[8]]); \
     out[gid]=FROM_ACC(acc); \
 }
 
@@ -225,14 +227,14 @@ NUMERIC_KERNELS(long, long, i64, IDENTITY_I64, FROM_I64, WRAP_ADD, WRAP_SUB, WRA
 kernel void matmul_tiled_##NAME( \
     device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device TYPE* out [[buffer(2)]], \
     constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
-    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], \
+    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], constant uint& resume [[buffer(9)]], \
     uint3 group [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]]) { \
     threadgroup float lhs_tile[MATMUL_TILE * MATMUL_TILE]; \
     threadgroup float rhs_tile[MATMUL_TILE * MATMUL_TILE]; \
     ulong m=p[0],k=p[1],n=p[2],row=ulong(group.y)*MATMUL_TILE+tid.y,col=ulong(group.x)*MATMUL_TILE+tid.x; \
     ulong li=p[3],ri=p[4]; uint rest=group.z; \
     for(uint a=br;a>0;--a){ulong c=take_coord(rest,bd[a-1]);li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
-    float acc=0.0f; \
+    float acc=resume&&row<m&&col<n?float(out[(group.z*m+row)*n+col]):0.0f; \
     for(ulong tile=0;tile<k;tile+=MATMUL_TILE){ \
         ulong lq=tile+tid.x,rq=tile+tid.y; \
         lhs_tile[tid.y*MATMUL_TILE+tid.x]=(row<m&&lq<k)?float(lhs[li+row*p[5]+lq*p[6]]):0.0f; \
@@ -257,8 +259,9 @@ TILED_MATMUL(float, f32, FROM_F32)
 // The body, given `m`, `k` and `n`. At depth `q` a thread packs `LHS(i)`, the
 // element of `lhs` in row `row + ar` and column `q + ac + i`, and `RHS(i)`, that
 // of `rhs` in row `q + bq` and column `col + bc + i`. `BEGIN` and `END` run
-// around that for whatever the four elements share.
-#define GEMM_BODY(FROM_ACC, SETUP, BEGIN, LHS, RHS, END) \
+// around that for whatever the four elements share. With `RESUME` the product is
+// added on to `out`.
+#define GEMM_BODY(FROM_ACC, RESUME, SETUP, BEGIN, LHS, RHS, END) \
     threadgroup float a[GEMM_BLOCK * GEMM_DEPTH]; \
     threadgroup float b[GEMM_DEPTH * GEMM_BLOCK]; \
     threadgroup float c[GEMM_BLOCK * GEMM_BLOCK]; \
@@ -268,8 +271,19 @@ TILED_MATMUL(float, f32, FROM_F32)
     uint bq = tid / (GEMM_BLOCK / 4), bc = tid % (GEMM_BLOCK / 4) * 4; \
     SETUP \
     uint sr = sg / 2 * 16, sc = sg % 2 * 16; \
+    /* Each simdgroup owns a 16x16 quarter of the tile, eight elements per lane. */ \
+    uint r = sr + lane / 2; ulong base = (ulong(group.z) * m + row + r) * n + col; \
     simdgroup_float8x8 acc[2][2]; \
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    if (RESUME) { \
+        for (uint i = 0; i < 8; ++i) { \
+            uint at = sc + lane % 2 * 8 + i; \
+            c[r * GEMM_BLOCK + at] = row + r < m && col + at < n ? float(out[base + at]) : 0.0f; \
+        } \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) \
+            simdgroup_load(acc[i][j], c + (sr + i * 8) * GEMM_BLOCK + sc + j * 8, GEMM_BLOCK); \
+    } \
     for (uint q = 0; q < k; q += GEMM_DEPTH) { \
         BEGIN \
         for (uint i = 0; i < 4; ++i) { \
@@ -292,8 +306,6 @@ TILED_MATMUL(float, f32, FROM_F32)
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) \
         simdgroup_store(acc[i][j], c + (sr + i * 8) * GEMM_BLOCK + sc + j * 8, GEMM_BLOCK); \
     simdgroup_barrier(mem_flags::mem_threadgroup); \
-    /* Each simdgroup writes back its own 16x16 quarter, eight per lane. */ \
-    uint r = sr + lane / 2; ulong base = (ulong(group.z) * m + row + r) * n + col; \
     if (row + r < m) for (uint i = 0; i < 8; ++i) { \
         uint at = sc + lane % 2 * 8 + i; \
         if (col + at < n) out[base + at] = FROM_ACC(c[r * GEMM_BLOCK + at]); \
@@ -310,11 +322,11 @@ TILED_MATMUL(float, f32, FROM_F32)
 kernel void gemm_##NAME( \
     device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device TYPE* out [[buffer(2)]], \
     constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
-    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], \
+    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], constant uint& resume [[buffer(9)]], \
     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
     uint m = uint(p[0]), k = uint(p[1]), n = uint(p[2]); \
-    GEMM_BODY(FROM_ACC, MATMUL_SETUP, , MATMUL_LHS, MATMUL_RHS, ) \
+    GEMM_BODY(FROM_ACC, resume, MATMUL_SETUP, , MATMUL_LHS, MATMUL_RHS, ) \
 }
 GEMM_KERNEL(half, f16, FROM_F16)
 GEMM_KERNEL(float, f32, FROM_F32)
@@ -376,7 +388,7 @@ kernel void conv_gemm_##NAME( \
     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
     uint m = p.m, n = p.n, first = group.z * p.split, k = p.split ? min(p.split, p.k - first) : p.k; \
-    GEMM_BODY(FROM_ACC, CONV_SETUP, CONV_BEGIN, CONV_LHS, CONV_RHS, CONV_END) \
+    GEMM_BODY(FROM_ACC, false, CONV_SETUP, CONV_BEGIN, CONV_LHS, CONV_RHS, CONV_END) \
 }
 CONV_GEMM_KERNEL(half, half, f16, FROM_F16)
 CONV_GEMM_KERNEL(float, float, f32, FROM_F32)

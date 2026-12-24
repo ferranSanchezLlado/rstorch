@@ -37,10 +37,15 @@ const COMMIT_THRESHOLD: usize = 64;
 const TARGET_THREADS_PER_GROUP: usize = 256;
 const PARALLEL_REDUCTION_WIDTH: usize = 256;
 const MAX_GRID_SIZE: usize = u32::MAX as usize;
-/// Most factors of one product a command buffer multiplies. They go in order on
-/// a single thread, so this many take about a tenth of a second on an M4 Pro,
-/// and a command buffer that runs for seconds may be killed.
-const PRODUCT_SEGMENT: usize = 1 << 20;
+/// Most steps of an in-order loop a command buffer runs for one output element.
+/// They wait for each other on a single thread, or a single threadgroup, so this
+/// many take about a tenth of a second on an M4 Pro, and a command buffer that
+/// runs for seconds may be killed. A multiple of every block a matmul works on.
+const LINE_SEGMENT: usize = 1 << 20;
+/// Most multiply-adds of one matmul command buffer, which take about a tenth of a
+/// second on an M4 Pro: with the `gemm` shader, and with the others in I64.
+const GEMM_WORK: usize = 1 << 36;
+const MATMUL_WORK: usize = 1 << 31;
 type ContextResult = std::result::Result<Arc<Context>, String>;
 type ContextRegistry = Mutex<HashMap<usize, ContextResult>>;
 struct MetalObject<P: ?Sized>(Retained<ProtocolObject<P>>);
@@ -1235,6 +1240,28 @@ fn encode_binary(
     Ok(Storage::Metal(output))
 }
 
+/// Whether one thread computes a whole line of this reduction, one element after
+/// the other, however long it is. Threads share the lines of the others from 64
+/// elements on.
+///
+/// A product always is: regrouped factors can overflow in one part and underflow
+/// in another, turning a finite answer into `inf * 0`.
+fn runs_in_order(op: ReduceOp, dtype: DType) -> bool {
+    op == ReduceOp::Prod || !matches!(dtype, DType::F16 | DType::F32)
+}
+
+/// A piece of an operand, with the layout to read it through.
+struct Part {
+    storage: Storage,
+    layout: Layout,
+}
+
+impl Part {
+    fn view(&self) -> View<'_> {
+        View::new(&self.storage, &self.layout)
+    }
+}
+
 struct MatmulPlan {
     batch: Vec<u64>,
     lhs_batch: Vec<u64>,
@@ -1916,8 +1943,8 @@ impl MetalBackend {
         ])
     }
 
-    /// One reduction dispatch. With `resume`, a product carries on from what
-    /// `output` holds.
+    /// One reduction dispatch. With `resume`, one that is not split over threads
+    /// carries on from what `output` holds.
     fn reduce_into(
         &self,
         op: ReduceOp,
@@ -1930,11 +1957,7 @@ impl MetalBackend {
         check_context("reduce", &context, &[x])?;
         let input = metal_storage("reduce", self.ordinal, x)?;
         let len = output.len;
-        // A product is never parallel: regrouped factors can overflow in one
-        // part and underflow in another, turning a finite answer into `inf * 0`.
-        let parallel = !matches!(op, ReduceOp::Prod)
-            && matches!(x.dtype(), DType::F16 | DType::F32)
-            && x.layout().dims()[axis] >= 64;
+        let parallel = !runs_in_order(op, x.dtype()) && x.layout().dims()[axis] >= 64;
         let pipe = pipeline_typed(
             &context,
             if parallel {
@@ -1984,32 +2007,132 @@ impl MetalBackend {
         Ok(())
     }
 
-    /// `prod` along an axis too long for one command buffer: every `segment`
-    /// elements get their own, which multiplies on from the last one's result.
-    /// The factors keep their order, so the result has the bits a single
-    /// dispatch would give.
-    fn long_product(&self, x: View<'_>, axis: usize, segment: usize) -> Result<Storage> {
+    /// A reduction that [`runs_in_order`], along an axis too long for one command
+    /// buffer: every `segment` elements get their own, which goes on from the last
+    /// one's result. The elements keep their order, so the result has the bits a
+    /// single dispatch would give.
+    fn long_reduce(
+        &self,
+        op: ReduceOp,
+        x: View<'_>,
+        axis: usize,
+        segment: usize,
+    ) -> Result<Storage> {
         let context = context(self.ordinal)?;
-        let (layout, count) = (x.layout(), x.layout().dims()[axis]);
-        // F16 products run in F32 and are rounded once, at the end.
+        let count = x.layout().dims()[axis];
         let half = x.dtype() == DType::F16;
         let dtype = if half { DType::F32 } else { x.dtype() };
-        let len = reduced_len(layout, axis);
-        let output = output_for(&context, dtype, len)?;
+        let output = output_for(&context, dtype, reduced_len(x.layout(), axis))?;
+        // Only the whole sum can be divided.
+        let step = if op == ReduceOp::Mean {
+            ReduceOp::Sum
+        } else {
+            op
+        };
         for start in (0..count).step_by(segment) {
-            let part = layout.narrow(axis, start, segment.min(count - start))?;
-            let part = View::new(x.storage(), &part);
-            let wide = half.then(|| self.cast(part, dtype)).transpose()?;
-            let dense = Layout::contiguous(part.layout().dims())?;
-            let part = wide.as_ref().map_or(part, |wide| View::new(wide, &dense));
-            self.reduce_into(ReduceOp::Prod, part, axis, &output, start != 0)?;
+            let part = self.part(x, axis, start, segment.min(count - start), half)?;
+            self.reduce_into(step, part.view(), axis, &output, start != 0)?;
             commit_open(&context, &mut lock(&context.submission));
         }
-        let product = Storage::Metal(output);
-        if half {
-            return self.cast(View::new(&product, &Layout::contiguous([len])?), DType::F16);
+        let result = self.narrowed(output, half)?;
+        if op == ReduceOp::Mean {
+            let dense = Layout::contiguous([result.len()])?;
+            return self.binary_scalar(BinaryOp::Div, View::new(&result, &dense), count as f64);
         }
-        Ok(product)
+        Ok(result)
+    }
+
+    /// `argmax` or `argmin`, with a command buffer for every `segment` positions
+    /// if there are more. Each goes on from the best position of those before.
+    fn arg_reduce_by(
+        &self,
+        op: ArgReduceOp,
+        x: View<'_>,
+        axis: usize,
+        segment: usize,
+    ) -> Result<Storage> {
+        let context = context(self.ordinal)?;
+        check_context("arg_reduce", &context, &[x])?;
+        let input = metal_storage("arg_reduce", self.ordinal, x)?;
+        let (len, count) = (reduced_len(x.layout(), axis), x.layout().dims()[axis]);
+        let output = output_for(&context, DType::I64, len)?;
+        let pipe = pipeline_typed(&context, "arg_reduce", x.dtype())?;
+        for start in (0..count).step_by(segment) {
+            let end = count.min(start + segment);
+            encode(&context, &pipe, len, &[input], &[&output], |encoder| {
+                encoder.set_buffer(0, Some(&input.buffer), 0);
+                encoder.set_buffer(1, Some(&output.buffer), 0);
+                layout_args(encoder, 2, x.layout());
+                set_bytes(encoder, 6, &[len as u64]);
+                set_bytes(encoder, 7, &[axis as u32]);
+                set_bytes(encoder, 8, &[u32::from(matches!(op, ArgReduceOp::ArgMin))]);
+                set_words(encoder, 9, &[start, end]);
+            })?;
+            if count > segment {
+                commit_open(&context, &mut lock(&context.submission));
+            }
+        }
+        Ok(Storage::Metal(output))
+    }
+
+    /// `x` narrowed along `axis`. A result that takes several command buffers is
+    /// accumulated in F32 and rounded once, so its F16 operands are `widen`ed.
+    fn part(
+        &self,
+        x: View<'_>,
+        axis: usize,
+        start: usize,
+        len: usize,
+        widen: bool,
+    ) -> Result<Part> {
+        let layout = x.layout().narrow(axis, start, len)?;
+        if !widen {
+            let storage = x.storage().clone();
+            return Ok(Part { storage, layout });
+        }
+        let storage = self.cast(View::new(x.storage(), &layout), DType::F32)?;
+        let layout = Layout::contiguous(layout.dims())?;
+        Ok(Part { storage, layout })
+    }
+
+    /// The dense `x`, rounded to F16 if the operands had been.
+    fn narrowed(&self, x: MetalStorage, half: bool) -> Result<Storage> {
+        let (dense, x) = (Layout::contiguous([x.len])?, Storage::Metal(x));
+        if half {
+            self.cast(View::new(&x, &dense), DType::F16)
+        } else {
+            Ok(x)
+        }
+    }
+
+    /// A matrix product too deep for one command buffer: every `segment` columns
+    /// of `lhs` and rows of `rhs` get their own, which adds on to the sums so far.
+    /// The segment is a multiple of 16, so the shaders see the blocks they would
+    /// in a single dispatch, and the result has its bits.
+    fn long_matmul(
+        &self,
+        lhs: View<'_>,
+        rhs: View<'_>,
+        simdgroup_matrix: bool,
+        segment: usize,
+    ) -> Result<Storage> {
+        debug_assert_eq!(segment % 16, 0);
+        let context = context(self.ordinal)?;
+        let half = lhs.dtype() == DType::F16;
+        let dtype = if half { DType::F32 } else { lhs.dtype() };
+        let len = matmul_plan(lhs.layout(), rhs.layout())?.len;
+        let output = output_for(&context, dtype, len)?;
+        let (left, right) = (lhs.layout().rank() - 1, rhs.layout().rank() - 2);
+        let depth = lhs.layout().dims()[left];
+        for start in (0..depth).step_by(segment) {
+            let part = segment.min(depth - start);
+            let lhs = self.part(lhs, left, start, part, half)?;
+            let rhs = self.part(rhs, right, start, part, half)?;
+            let sum = (&output, start != 0);
+            self.matmul_into(lhs.view(), rhs.view(), simdgroup_matrix, depth, sum)?;
+            commit_open(&context, &mut lock(&context.submission));
+        }
+        self.narrowed(output, half)
     }
 
     /// `simdgroup_matrix` allows the `gemm` shader, which needs GPU support.
@@ -2021,11 +2144,36 @@ impl MetalBackend {
         let plan = matmul_plan(lhs.layout(), rhs.layout())?;
         let context = context(self.ordinal)?;
         check_context("matmul", &context, &[lhs, rhs])?;
+        let depth = plan.params[1] as usize;
+        let gemm = simdgroup_matrix && dtype != DType::I64;
+        let work = if gemm { GEMM_WORK } else { MATMUL_WORK };
+        let segment = (work / plan.len.max(1) / 16 * 16).clamp(16, LINE_SEGMENT);
+        if depth > segment {
+            return self.long_matmul(lhs, rhs, simdgroup_matrix, segment);
+        }
+        let output = output_for(&context, dtype, plan.len)?;
+        self.matmul_into(lhs, rhs, simdgroup_matrix, depth, (&output, false))?;
+        Ok(Storage::Metal(output))
+    }
+
+    /// One dispatch of a matrix product that is `depth` deep in all, into `output`
+    /// or, if the flag with it is set, added on to what that holds.
+    fn matmul_into(
+        &self,
+        lhs: View<'_>,
+        rhs: View<'_>,
+        simdgroup_matrix: bool,
+        depth: usize,
+        (output, resume): (&MetalStorage, bool),
+    ) -> Result<()> {
+        let dtype = lhs.dtype();
+        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
+        let context = context(self.ordinal)?;
         let a = metal_storage("matmul", self.ordinal, lhs)?;
         let b = metal_storage("matmul", self.ordinal, rhs)?;
-        let output = output_for(&context, dtype, plan.len)?;
         let float = matches!(dtype, DType::F16 | DType::F32);
-        let sizes = &plan.params[..3];
+        // Every segment of a deep product has to pick the same shader.
+        let sizes = [plan.params[0], depth as u64, plan.params[2]];
         // The blocked shaders, with the square of output and the threads one
         // group works on. `gemm` counts rows, columns, and depth in 32 bits;
         // the tiled one costs more than it saves on a partial tile.
@@ -2048,6 +2196,7 @@ impl MetalBackend {
             set_bytes(encoder, 6, &[plan.batch.len() as u32]);
             set_bytes(encoder, 7, &plan.params);
             set_bytes(encoder, 8, &[plan.len as u64]);
+            set_bytes(encoder, 9, &[u32::from(resume)]);
         };
         if let Some((name, block, [width, height])) = blocked {
             encode_threadgroups(
@@ -2064,14 +2213,14 @@ impl MetalBackend {
                     depth: 1,
                 },
                 &[a, b],
-                &[&output],
+                &[output],
                 set_args,
             )?;
         } else {
             let pipe = pipeline_typed(&context, "matmul", dtype)?;
-            encode(&context, &pipe, plan.len, &[a, b], &[&output], set_args)?;
+            encode(&context, &pipe, plan.len, &[a, b], &[output], set_args)?;
         }
-        Ok(Storage::Metal(output))
+        Ok(())
     }
 
     /// `product` forces a convolution onto the `conv_gemm` shader or off it,
@@ -2908,8 +3057,8 @@ impl BackendOps for MetalBackend {
         if x.dtype() == DType::Bool {
             return Err(unsupported("reduce", x));
         }
-        if op == ReduceOp::Prod && x.layout().dims()[axis] > PRODUCT_SEGMENT {
-            return self.long_product(x, axis, PRODUCT_SEGMENT);
+        if runs_in_order(op, x.dtype()) && x.layout().dims()[axis] > LINE_SEGMENT {
+            return self.long_reduce(op, x, axis, LINE_SEGMENT);
         }
         let len = reduced_len(x.layout(), axis);
         let output = output_for(&context(self.ordinal)?, x.dtype(), len)?;
@@ -2921,21 +3070,7 @@ impl BackendOps for MetalBackend {
         if x.dtype() == DType::Bool {
             return Err(unsupported("arg_reduce", x));
         }
-        let context = context(self.ordinal)?;
-        check_context("arg_reduce", &context, &[x])?;
-        let input = metal_storage("arg_reduce", self.ordinal, x)?;
-        let len = reduced_len(x.layout(), axis);
-        let output = output_for(&context, DType::I64, len)?;
-        let pipe = pipeline_typed(&context, "arg_reduce", x.dtype())?;
-        encode(&context, &pipe, len, &[input], &[&output], |encoder| {
-            encoder.set_buffer(0, Some(&input.buffer), 0);
-            encoder.set_buffer(1, Some(&output.buffer), 0);
-            layout_args(encoder, 2, x.layout());
-            set_bytes(encoder, 6, &[len as u64]);
-            set_bytes(encoder, 7, &[axis as u32]);
-            set_bytes(encoder, 8, &[u32::from(matches!(op, ArgReduceOp::ArgMin))]);
-        })?;
-        Ok(Storage::Metal(output))
+        self.arg_reduce_by(op, x, axis, LINE_SEGMENT)
     }
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         let gemm = context(self.ordinal)?.simdgroup_matrix;

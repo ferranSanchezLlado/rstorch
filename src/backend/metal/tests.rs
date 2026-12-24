@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
 use crate::backend::conformance::{self, Call, generated};
 use crate::backend::faults::PRIVATE_ORDINAL;
-use crate::backend::{BackendOps as _, FusedOp, View, dispatch};
+use crate::backend::{ArgReduceOp, BackendOps as _, FusedOp, ReduceOp, View, dispatch};
 use crate::layout::Layout;
 use crate::nn::{Forward, Linear, Mode, Module, Param, Visitor, VisitorMut};
 use crate::optim::{Adam, AdamW, Sgd};
@@ -181,6 +181,33 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
             let product = metal.matmul_with(views[0], views[1], false)?;
             Ok(vec![product])
         });
+        // Whatever may take several command buffers, forced to.
+        let split = seeds.clone().filter(|&seed| {
+            matches!(
+                generated::generate(seed).call,
+                Call::Reduce(..) | Call::ArgReduce(..) | Call::Matmul
+            )
+        });
+        failures.extend(generated::run(METAL, split, |call, views| {
+            let stored = views.iter().all(|view| {
+                matches!(view.dtype(), DType::F32 | DType::F16 | DType::I64)
+                    && view.layout().num_elements() != 0
+            });
+            let storage = match (call, views) {
+                (&Call::Reduce(op, axis), [x]) if stored && super::runs_in_order(op, x.dtype()) => {
+                    metal.long_reduce(op, *x, axis, 3)?
+                }
+                (&Call::ArgReduce(op, axis), [x]) if stored => {
+                    metal.arg_reduce_by(op, *x, axis, 3)?
+                }
+                (Call::Matmul, [lhs, rhs]) if stored => {
+                    let gemm = super::context(0)?.simdgroup_matrix;
+                    metal.long_matmul(*lhs, *rhs, gemm, 16)?
+                }
+                _ => return call.apply(&metal, views),
+            };
+            Ok(vec![storage])
+        }));
         for product in [false, true] {
             let convs = seeds
                 .clone()
@@ -1543,10 +1570,10 @@ fn prod_stays_finite_where_the_cpu_product_is() {
     }
 }
 
-/// A split product has the bits of a single dispatch, along any axis and with
-/// F16 rounded once. The factors make every regrouping round differently.
+/// Splitting an in-order loop over command buffers changes no bit of what it
+/// computes. The factors make every regrouping of a product round differently.
 #[test]
-fn a_long_product_is_split_without_changing_it() {
+fn long_loops_are_split_without_changing_them() {
     const N: usize = 100_000;
     let Some(_lane) = hardware_lane() else { return };
     let metal = super::MetalBackend { ordinal: 0 };
@@ -1554,39 +1581,102 @@ fn a_long_product_is_split_without_changing_it() {
     let factors: Vec<f32> = (0..2 * N)
         .map(|_| rng.uniform(0.99, 1.0101) as f32)
         .collect();
-    let odd: Vec<i64> = (0..2 * N as i64).map(|i| 2 * i + 1).collect();
+    let noise: Vec<f32> = (0..4 * N).map(|_| rng.normal(0.0, 1.0) as f32).collect();
+    let odd: Vec<i64> = (0..4 * N as i64)
+        .map(|i| (2 * i + 1).wrapping_mul(0x1234_5678_9abc_def1))
+        .collect();
+    let on = |values: &[f32], dims: [usize; 2], dtype: DType| {
+        let x = if dtype == DType::I64 {
+            Tensor::from_vec(odd[..values.len()].to_vec(), dims, &METAL)
+        } else {
+            Tensor::from_vec(values.to_vec(), dims, &METAL).and_then(|x| x.to_dtype(dtype))
+        };
+        x.unwrap()
+    };
+    let bits = |result: crate::Result<Storage>| -> Vec<i64> {
+        let result = result.unwrap();
+        let layout = Layout::contiguous([result.len()]).unwrap();
+        match metal.transfer_out(View::new(&result, &layout)).unwrap() {
+            CpuStorage::F32(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
+            CpuStorage::F16(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
+            CpuStorage::I64(v) => v.to_vec(),
+            _ => unreachable!(),
+        }
+    };
     for dtype in [DType::F32, DType::F16, DType::I64] {
         for (dims, axis) in [([2, N], 1), ([N, 2], 0)] {
-            let x = if dtype == DType::I64 {
-                Tensor::from_vec(odd.clone(), dims, &METAL)
-            } else {
-                Tensor::from_vec(factors.clone(), dims, &METAL).and_then(|x| x.to_dtype(dtype))
-            }
-            .unwrap();
-            x.realize().unwrap();
-            let bits = |segment: usize| -> Vec<i64> {
-                let product = metal.long_product(x.view(), axis, segment).unwrap();
-                assert_eq!((product.dtype(), product.len()), (dtype, 2));
-                let layout = Layout::contiguous([2]).unwrap();
-                match metal.transfer_out(View::new(&product, &layout)).unwrap() {
-                    CpuStorage::F32(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
-                    CpuStorage::F16(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
-                    CpuStorage::I64(v) => v.to_vec(),
-                    _ => unreachable!(),
+            let x = on(&factors, dims, dtype);
+            for op in [
+                ReduceOp::Prod,
+                ReduceOp::Sum,
+                ReduceOp::Mean,
+                ReduceOp::Max,
+                ReduceOp::Min,
+            ] {
+                if !super::runs_in_order(op, dtype) {
+                    continue;
                 }
+                let whole = bits(metal.reduce(op, x.view(), axis));
+                for segment in [N, N - 1, N / 2, 30_011] {
+                    let split = bits(metal.long_reduce(op, x.view(), axis, segment));
+                    assert_eq!(split, whole, "{op:?} {dtype} {dims:?} by {segment}");
+                }
+            }
+            // Ties, so that the first of them has to win across segments.
+            let ties = on(&noise[..2 * N], dims, dtype).mul_scalar(4.0).unwrap();
+            let ties = if dtype == DType::I64 {
+                ties
+            } else {
+                ties.round().unwrap()
             };
-            let whole = bits(N);
-            for segment in [N - 1, N / 2, 30_011] {
-                assert_eq!(bits(segment), whole, "{dtype} {dims:?} by {segment}");
+            for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+                let by = |segment| bits(metal.arg_reduce_by(op, ties.view(), axis, segment));
+                for segment in [N - 1, N / 2, 30_011, 100] {
+                    assert_eq!(by(segment), by(N), "{op:?} {dtype} {dims:?} by {segment}");
+                }
+            }
+        }
+        // Either side of a 32-wide block, and small enough for no block at all.
+        for (rows, columns) in [(1, 1), (3, 40), (17, 17)] {
+            let depth = 4 * N / 50 / 16 * 16 + 5;
+            let lhs = on(&noise[..rows * depth], [rows, depth], dtype);
+            let rhs = on(&noise[..depth * columns], [depth, columns], dtype);
+            for simdgroup_matrix in [super::context(0).unwrap().simdgroup_matrix, false] {
+                let whole = bits(metal.matmul_with(lhs.view(), rhs.view(), simdgroup_matrix));
+                for segment in [16, 1600, depth / 2 / 16 * 16] {
+                    let split =
+                        metal.long_matmul(lhs.view(), rhs.view(), simdgroup_matrix, segment);
+                    assert_eq!(bits(split), whole, "{dtype} {rows}x{columns} by {segment}");
+                }
             }
         }
     }
     // The public path, one element past the real segment.
     let commits = || INSTRUMENTATION.commits.load(Ordering::Relaxed);
-    let line = Tensor::full([1, super::PRODUCT_SEGMENT + 1], 1.0, DType::F32, &METAL).unwrap();
-    line.realize().unwrap();
+    let line = Tensor::full([1, super::LINE_SEGMENT + 1], 1.0, DType::F32, &METAL).unwrap();
     let before = commits();
     assert_eq!(line.prod(1).unwrap().to_vec::<f32>().unwrap(), [1.0]);
+    assert!(commits() - before >= 2);
+    let before = commits();
+    assert_eq!(line.argmax(1).unwrap().to_vec::<i64>().unwrap(), [0]);
+    assert!(commits() - before >= 2);
+    let column = line.transpose(0, 1).unwrap();
+    let before = commits();
+    let product = line.matmul(&column).unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(product, [super::LINE_SEGMENT as f32 + 1.0]);
+    assert!(commits() - before >= 2);
+    // Shallow, but with enough outputs for it to take long all the same.
+    let wide = Tensor::full([1500, 1500], 2.0, DType::I64, &METAL).unwrap();
+    let before = commits();
+    let product = wide.matmul(&wide).unwrap().narrow(1, 1499, 1).unwrap();
+    assert_eq!(product.to_vec::<i64>().unwrap(), [6000; 1500]);
+    assert!(commits() - before >= 2);
+    let before = commits();
+    let whole = line.to_dtype(DType::I64).unwrap().sum(1).unwrap();
+    assert_eq!(
+        whole.to_vec::<i64>().unwrap(),
+        [super::LINE_SEGMENT as i64 + 1]
+    );
     assert!(commits() - before >= 2);
 }
 
