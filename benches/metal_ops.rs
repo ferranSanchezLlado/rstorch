@@ -142,6 +142,26 @@ mod macos {
             });
         });
 
+        for (batch, channels, side, filters) in
+            [(32usize, 1usize, 28usize, 16usize), (8, 64, 32, 64)]
+        {
+            let image = tensor(&[batch, channels, side, side], &device)
+                .traced()
+                .unwrap();
+            let weight = tensor(&[filters, channels, 3, 3], &device)
+                .traced()
+                .unwrap();
+            let name = format!("conv2d_backward/{batch}x{channels}x{side}x{side}_{filters}x3x3");
+            group.bench_function(name, |bench| {
+                bench.iter(|| {
+                    let y = image.conv2d(&weight, (1, 1), (1, 1), (1, 1)).unwrap();
+                    let grads = y.sum_all().unwrap().backward().unwrap();
+                    finish(grads.wrt_input(&image).unwrap());
+                    finish(grads.wrt_input(&weight).unwrap());
+                });
+            });
+        }
+
         let rows = tensor(&[256, 1024], &device);
         group.bench_function("sort/256x1024", |bench| {
             bench.iter(|| finish(black_box(&rows).sort(-1, false).unwrap().0));

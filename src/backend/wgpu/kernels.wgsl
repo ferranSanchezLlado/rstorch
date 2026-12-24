@@ -387,11 +387,13 @@ fn reduce(
     var value = reduce_identity(p[2]);
     // One invocation multiplies in order: a regrouped product can overflow in
     // one part and underflow in another, and turn a finite answer into NaN.
+    // A long line takes several dispatches, each resuming from `out`.
     if (p[2] == 4u) {
         if (local.x == 0u) {
-            for (var i = 0u; i < count; i += 1u) {
-                value *= bitcast<f32>(a[address_reduced_fast(oi, 8u, axis, i, count, p[5] != 0u)]);
-            }
+            if (p[6] != 0u) { value = bitcast<f32>(out[oi]); }
+            let start = address_reduced(oi, 8u, axis, 0u);
+            let step = p[18u + axis];
+            for (var i = 0u; i < count; i += 1u) { value *= bitcast<f32>(a[start + i * step]); }
             out[oi] = bitcast<u32>(value);
         }
         return;
@@ -806,10 +808,18 @@ fn conv(@builtin(global_invocation_id) gid: vec3<u32>) {
         if(op==2u){value/=f32(kh_size*kw_size);} out[oi]=bitcast<u32>(value); return;
     }
     if (op == 3u) {
-        let x=oi%iw; let y=(oi/iw)%ih; let ci=(oi/(iw*ih))%ic; let n=oi/(iw*ih*ic); var sum=0.0; var co=0u;
-        loop{if(co>=oc){break;} var oh=0u; loop{if(oh>=oh_size){break;} var ow=0u; loop{if(ow>=ow_size){break;} var ky=0u;
-            loop{if(ky>=kh_size){break;} var kx=0u; loop{if(kx>=kw_size){break;} let sy=oh*sh+ky*dh; let sx=ow*sw+kx*dw;
-                if(sy>=ph&&sx>=pw&&sy-ph==y&&sx-pw==x){sum+=bitcast<f32>(a[addr4(8u,n,co,oh,ow)])*bitcast<f32>(b[addr4(26u,co,ci,ky,kx)]);} kx+=1u;} ky+=1u;} ow+=1u;} oh+=1u;} co+=1u;}
+        let x=oi%iw; let y=(oi/iw)%ih; let ci=(oi/(iw*ih))%ic; let n=oi/(iw*ih*ic); var sum=0.0;
+        // The last tap belongs to the first output position, so counting taps
+        // down adds the terms in output order.
+        for (var co=0u; co<oc; co+=1u) {
+            for (var ky=kh_size; ky>0u; ky-=1u) {
+                let oh=window_pos(y,ky-1u,sh,dh,ph,oh_size); if (oh==NO_WINDOW) { continue; }
+                for (var kx=kw_size; kx>0u; kx-=1u) {
+                    let ow=window_pos(x,kx-1u,sw,dw,pw,ow_size); if (ow==NO_WINDOW) { continue; }
+                    sum+=bitcast<f32>(a[addr4(8u,n,co,oh,ow)])*bitcast<f32>(b[addr4(26u,co,ci,ky-1u,kx-1u)]);
+                }
+            }
+        }
         out[oi]=bitcast<u32>(sum); return;
     }
     if (op == 4u) {
@@ -818,10 +828,21 @@ fn conv(@builtin(global_invocation_id) gid: vec3<u32>) {
             if(sy>=ph&&sx>=pw&&sy-ph<ih&&sx-pw<iw){sum+=bitcast<f32>(a[addr4(8u,n,co,oh,ow)])*bitcast<f32>(b[addr4(26u,n,ci,sy-ph,sx-pw)]);} ow+=1u;} oh+=1u;} n+=1u;}
         out[oi]=bitcast<u32>(sum); return;
     }
-    let x=oi%iw; let y=(oi/iw)%ih; let ch=(oi/(iw*ih))%ic; let n=oi/(iw*ih*ic); var sum=0.0; var oh=0u;
-    loop{if(oh>=oh_size){break;} var ow=0u; loop{if(ow>=ow_size){break;} var inside=false; var is_max=true; var before=true; let grad=bitcast<f32>(a[addr4(8u,n,ch,oh,ow)]); var ky=0u;
-        loop{if(ky>=kh_size){break;} var kx=0u; loop{if(kx>=kw_size){break;} let sy=oh*sh+ky; let sx=ow*sw+kx;
-             if(sy>=ph&&sx>=pw&&sy-ph<ih&&sx-pw<iw){let candidate=sy-ph==y&&sx-pw==x; let other=bitcast<f32>(b[addr4(26u,n,ch,sy-ph,sx-pw)]); let current=bitcast<f32>(b[addr4(26u,n,ch,y,x)]); if(candidate){inside=true;before=false;} else if(op==5u && (pool_better(other,current) || (before && pool_equal(other,current)))){is_max=false;}} kx+=1u;} ky+=1u;}
-        if(inside){if(op==6u){sum+=grad/f32(kh_size*kw_size);}else if(is_max){sum+=grad;}} ow+=1u;} oh+=1u;}
+    let x=oi%iw; let y=(oi/iw)%ih; let ch=(oi/(iw*ih))%ic; let n=oi/(iw*ih*ic); var sum=0.0;
+    let current=bitcast<f32>(b[addr4(26u,n,ch,y,x)]);
+    let rows=windows_over(y,sh,ph,kh_size,oh_size); let cols=windows_over(x,sw,pw,kw_size,ow_size);
+    for (var oh=rows.x; oh<rows.y; oh+=1u) { for (var ow=cols.x; ow<cols.y; ow+=1u) {
+        let grad=bitcast<f32>(a[addr4(8u,n,ch,oh,ow)]);
+        if (op==6u) { sum+=grad/f32(kh_size*kw_size); continue; }
+        var is_max=true; var before=true;
+        for (var ky=0u; ky<kh_size; ky+=1u) { for (var kx=0u; kx<kw_size; kx+=1u) {
+            let sy=oh*sh+ky; let sx=ow*sw+kx;
+            if (sy<ph || sx<pw || sy-ph>=ih || sx-pw>=iw) { continue; }
+            if (sy-ph==y && sx-pw==x) { before=false; continue; }
+            let other=bitcast<f32>(b[addr4(26u,n,ch,sy-ph,sx-pw)]);
+            if (pool_better(other,current) || (before && pool_equal(other,current))) { is_max=false; }
+        } }
+        if (is_max) { sum+=grad; }
+    } }
     out[oi]=bitcast<u32>(sum);
 }

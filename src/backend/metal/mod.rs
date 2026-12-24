@@ -21,7 +21,7 @@ use objc2_metal::{
 
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
-    View,
+    View, conv_geometry::Conv2dGeometry,
 };
 use crate::device::Device;
 use crate::dtype::DType;
@@ -35,6 +35,10 @@ const COMMIT_THRESHOLD: usize = 64;
 const TARGET_THREADS_PER_GROUP: usize = 256;
 const PARALLEL_REDUCTION_WIDTH: usize = 256;
 const MAX_GRID_SIZE: usize = u32::MAX as usize;
+/// Most factors of one product a command buffer multiplies. They go in order on
+/// a single thread, so this many take about a tenth of a second on an M4 Pro,
+/// and a command buffer that runs for seconds may be killed.
+const PRODUCT_SEGMENT: usize = 1 << 20;
 type ContextResult = std::result::Result<Arc<Context>, String>;
 type ContextRegistry = Mutex<HashMap<usize, ContextResult>>;
 struct MetalObject<P: ?Sized>(Retained<ProtocolObject<P>>);
@@ -1243,10 +1247,177 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
     })
 }
 
-fn conv_params(
-    geometry: &crate::backend::conv_geometry::Conv2dGeometry,
-    params: &Conv2dParams,
-) -> [u64; 15] {
+/// The arguments of the `conv_gemm` shader: a convolution or one of its
+/// gradients as `out[batch] = lhs @ unfold(rhs[batch])`.
+///
+/// With `W` the weight, `X` the input, `G` the output cotangent, and a row of the
+/// unfolded matrix per element that one output element sums over:
+///
+/// ```text
+/// output[n][oc, (oh, ow)]          = W[oc, (ic, kh, kw)] @ X[n] unfolded
+/// input_grad[n][ic, (ih, iw)]      = W[ic, (oc, kh, kw)] @ G[n] unfolded
+/// weight_grad[oc, (ic, kh, kw)]    = G[oc, (n, oh, ow)]  @ X unfolded
+/// ```
+///
+/// The CPU's `im2col` writes the unfolded matrix out. Here it would be the image
+/// `kernel_h * kernel_w` times over, so each threadgroup instead computes the
+/// tile it is about to multiply. That leaves two pieces of scratch memory: up to
+/// [`PARTIAL_GROUPS`] tiles of partial weight gradients, and a dense copy of
+/// `lhs` if its last two axes are not dense. The input gradient likewise reads
+/// the cotangent through the inverse window rather than folding a product back.
+/// Every output element is summed in F32, in an order that only depends on the
+/// shapes, and rounded once.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ConvProduct {
+    lhs_offset: u64,
+    rhs_offset: u64,
+    rhs_batch: u64,
+    lhs_row: u32,
+    lhs_outer: u32,
+    rhs_depth: u32,
+    rhs_col: u32,
+    rhs_y: u32,
+    rhs_x: u32,
+    m: u32,
+    k: u32,
+    n: u32,
+    /// Depth of the partial product each threadgroup layer computes, or zero if
+    /// a layer is a batch item.
+    split: u32,
+    depth_grid: [u32; 2],
+    col_grid: [u32; 2],
+    depth_step: [i32; 2],
+    col_step: [i32; 2],
+    origin: [i32; 2],
+    size: [i32; 2],
+    divisor: [i32; 2],
+}
+
+impl ConvProduct {
+    /// The product for `op`, or `None` if a count, or a distance within an
+    /// operand, is past the shader's 32 bits. `lhs` must be dense along its last
+    /// two axes.
+    fn new(
+        op: ConvOp,
+        geometry: &Conv2dGeometry,
+        params: &Conv2dParams,
+        lhs: &Layout,
+        rhs: &Layout,
+    ) -> Option<ConvProduct> {
+        let count = |sizes: &[usize]| {
+            let product = sizes
+                .iter()
+                .try_fold(1usize, |n, &size| n.checked_mul(size))?;
+            i32::try_from(product).ok().map(|product| product as u32)
+        };
+        let pair = |(h, w): (usize, usize)| Some([count(&[h])? as i32, count(&[w])? as i32]);
+        let [batch, ci, h, w] = geometry.input_dims();
+        let [co, _, kh, kw] = geometry.weight_dims();
+        let [_, _, oh, ow] = geometry.output_dims();
+        let (step, tap, pad) = (
+            pair(params.stride)?,
+            pair(params.dilation)?,
+            pair(params.padding)?,
+        );
+        // The padded image bounds every coordinate the shader adds up, and the
+        // span of an operand every distance.
+        pair((
+            h.checked_add(2 * params.padding.0)?,
+            w.checked_add(2 * params.padding.1)?,
+        ))?;
+        for layout in [lhs, rhs] {
+            let mut axes = layout.dims().iter().zip(layout.strides());
+            axes.try_fold(0u32, |span, (&dim, &stride)| {
+                span.checked_add(count(&[dim, stride])?)
+            })?;
+        }
+        let [kernel, input, output] = [pair((kh, kw))?, pair((h, w))?, pair((oh, ow))?];
+        let unsigned = |grid: [i32; 2]| grid.map(|size| size as u32);
+        let common = ConvProduct {
+            lhs_offset: lhs.offset() as u64,
+            rhs_offset: rhs.offset() as u64,
+            rhs_y: rhs.strides()[2] as u32,
+            rhs_x: rhs.strides()[3] as u32,
+            origin: pad.map(|pad| -pad),
+            size: input,
+            divisor: [1, 1],
+            ..ConvProduct::default()
+        };
+        let (l, r) = (lhs.strides(), rhs.strides());
+        Some(match op {
+            ConvOp::Conv2dInputGrad => ConvProduct {
+                lhs_row: l[1] as u32,
+                lhs_outer: l[0] as u32,
+                rhs_batch: r[0] as u64,
+                rhs_depth: r[1] as u32,
+                m: count(&[ci])?,
+                k: count(&[co, kh, kw])?,
+                n: count(&[h, w])?,
+                depth_grid: unsigned(kernel),
+                col_grid: unsigned(input),
+                // `source = out * step + tap * dilation - pad`, solved for `out`.
+                depth_step: tap.map(|tap| -tap),
+                col_step: [1, 1],
+                origin: pad,
+                size: output,
+                divisor: step,
+                ..common
+            },
+            ConvOp::Conv2dWeightGrad => ConvProduct {
+                lhs_row: l[1] as u32,
+                lhs_outer: l[0] as u32,
+                rhs_depth: r[0] as u32,
+                rhs_col: r[1] as u32,
+                m: count(&[co])?,
+                k: count(&[batch, oh, ow])?,
+                n: count(&[ci, kh, kw])?,
+                depth_grid: unsigned(output),
+                col_grid: unsigned(kernel),
+                depth_step: step,
+                col_step: tap,
+                ..common
+            },
+            _ => ConvProduct {
+                lhs_row: l[0] as u32,
+                lhs_outer: l[1] as u32,
+                rhs_batch: r[0] as u64,
+                rhs_depth: r[1] as u32,
+                m: count(&[co])?,
+                k: count(&[ci, kh, kw])?,
+                n: count(&[oh, ow])?,
+                depth_grid: unsigned(kernel),
+                col_grid: unsigned(output),
+                depth_step: tap,
+                col_step: step,
+                ..common
+            },
+        })
+    }
+}
+
+/// Threadgroups a weight gradient is spread over. The weight alone may be a
+/// single tile, whose sum over every output position would then run on one GPU
+/// core, so the depth is cut into partial products until there are about this
+/// many tiles. It also bounds the memory they take to 1 MiB.
+const PARTIAL_GROUPS: usize = 256;
+/// Least depth of a partial product.
+const PARTIAL_DEPTH: usize = 256;
+
+/// Whether a [`ConvProduct`] beats the loops that compute one output element per
+/// thread. From a few channels up it does so by 5x and more, for nearly every
+/// shape. The exception is an input gradient of few channels, which are rows of
+/// a 32-row tile: its loops are the cheapest, and under a stride they also skip
+/// the taps that reach no output position, which the product multiplies as
+/// zeros. The factor is the measured break-even for a kernel as wide as its
+/// stride.
+fn product_pays_off(op: ConvOp, geometry: &Conv2dGeometry, params: &Conv2dParams) -> bool {
+    let [_, channels, ..] = geometry.input_dims();
+    let skipped = params.stride.0.min(params.kernel.0) * params.stride.1.min(params.kernel.1);
+    op != ConvOp::Conv2dInputGrad || (channels > 1 && 4 * channels >= skipped)
+}
+
+fn conv_params(geometry: &Conv2dGeometry, params: &Conv2dParams) -> [u64; 15] {
     let [n, ci, h, w] = geometry.input_dims();
     let [co, _, kh, kw] = geometry.weight_dims();
     let [_, _, oh, ow] = geometry.output_dims();
@@ -1649,6 +1820,107 @@ impl MetalBackend {
         ])
     }
 
+    /// One reduction dispatch. With `resume`, a product carries on from what
+    /// `output` holds.
+    fn reduce_into(
+        &self,
+        op: ReduceOp,
+        x: View<'_>,
+        axis: usize,
+        output: &MetalStorage,
+        resume: bool,
+    ) -> Result<()> {
+        let context = context(self.ordinal)?;
+        check_context("reduce", &context, &[x])?;
+        let input = metal_storage("reduce", self.ordinal, x)?;
+        let len = output.len;
+        // A product is never parallel: regrouped factors can overflow in one
+        // part and underflow in another, turning a finite answer into `inf * 0`.
+        let parallel = !matches!(op, ReduceOp::Prod)
+            && matches!(x.dtype(), DType::F16 | DType::F32)
+            && x.layout().dims()[axis] >= 64;
+        let pipe = pipeline_typed(
+            &context,
+            if parallel {
+                "reduce_parallel"
+            } else {
+                "reduce"
+            },
+            x.dtype(),
+        )?;
+        let code = match op {
+            ReduceOp::Sum => 0,
+            ReduceOp::Mean => 1,
+            ReduceOp::Max => 2,
+            ReduceOp::Min => 3,
+            ReduceOp::Prod => 4,
+        };
+        let resources = [&input.buffer, &output.buffer];
+        let set_args = |encoder: &MetalEncoderRef| {
+            encoder.set_buffer(0, Some(&input.buffer), 0);
+            encoder.set_buffer(1, Some(&output.buffer), 0);
+            layout_args(encoder, 2, x.layout());
+            set_bytes(encoder, 6, &[len as u64]);
+            set_bytes(encoder, 7, &[axis as u32]);
+            set_bytes(encoder, 8, &[code]);
+            set_bytes(encoder, 9, &[u32::from(resume)]);
+        };
+        if parallel && len != 0 {
+            encode_threadgroups(
+                &context,
+                &pipe,
+                MTLSize {
+                    width: len,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: PARALLEL_REDUCTION_WIDTH,
+                    height: 1,
+                    depth: 1,
+                },
+                &resources,
+                set_args,
+            )?;
+        } else {
+            encode(&context, &pipe, len, &resources, set_args)?;
+        }
+        Ok(())
+    }
+
+    /// `prod` along an axis too long for one command buffer: every `segment`
+    /// elements get their own, which multiplies on from the last one's result.
+    /// The factors keep their order, so the result has the bits a single
+    /// dispatch would give.
+    fn long_product(&self, x: View<'_>, axis: usize, segment: usize) -> Result<Storage> {
+        let context = context(self.ordinal)?;
+        let (layout, count) = (x.layout(), x.layout().dims()[axis]);
+        // F16 products run in F32 and are rounded once, at the end.
+        let half = x.dtype() == DType::F16;
+        let dtype = if half { DType::F32 } else { x.dtype() };
+        let len = reduced_len(layout, axis);
+        let output = output_for(&context, dtype, len)?;
+        for start in (0..count).step_by(segment) {
+            let part = layout.narrow(axis, start, segment.min(count - start))?;
+            let part = View::new(x.storage(), &part);
+            let wide = half.then(|| self.cast(part, dtype)).transpose()?;
+            let dense = Layout::contiguous(part.layout().dims())?;
+            let part = wide.as_ref().map_or(part, |wide| View::new(wide, &dense));
+            self.reduce_into(ReduceOp::Prod, part, axis, &output, start != 0)?;
+            commit_open(
+                &mut context
+                    .submission
+                    .lock()
+                    .expect("Metal submission state poisoned"),
+            );
+        }
+        let product = Storage::Metal(output);
+        if half {
+            return self.cast(View::new(&product, &Layout::contiguous([len])?), DType::F16);
+        }
+        Ok(product)
+    }
+
     /// `simdgroup_matrix` allows the `gemm` shader, which needs GPU support.
     fn matmul_with(&self, lhs: View<'_>, rhs: View<'_>, simdgroup_matrix: bool) -> Result<Storage> {
         let dtype = same_dtype("matmul", &[lhs, rhs])?;
@@ -1709,6 +1981,295 @@ impl MetalBackend {
             encode(&context, &pipe, plan.len, &resources, set_args)?;
         }
         Ok(Storage::Metal(output))
+    }
+
+    /// `product` forces a convolution onto the `conv_gemm` shader or off it,
+    /// where either can compute it, instead of picking the faster one.
+    fn conv_with(
+        &self,
+        op: ConvOp,
+        inputs: &[View<'_>],
+        params: &Conv2dParams,
+        product: Option<bool>,
+    ) -> Result<Storage> {
+        let Some(input) = inputs.first() else {
+            return Err(Error::InvalidArg {
+                op: "conv",
+                msg: "missing input".to_owned(),
+            });
+        };
+        let dtype = same_dtype("conv", inputs)?;
+        if dtype == DType::Bool {
+            return Err(unsupported("conv", *input));
+        }
+        let (geometry, kernel_name, output_len, first, second, pool_code) = match (op, inputs) {
+            (ConvOp::Conv2d, [x, weight]) => {
+                let geometry = Conv2dGeometry::conv2d(
+                    "conv2d",
+                    x.layout().dims(),
+                    weight.layout().dims(),
+                    params,
+                )?;
+                let len = checked_product("conv2d", geometry.output_dims())?;
+                (geometry, "conv2d", len, *x, Some(*weight), None)
+            }
+            (ConvOp::MaxPool2d | ConvOp::AvgPool2d, [x]) => {
+                let geometry = Conv2dGeometry::pool("pool2d", x.layout().dims(), params)?;
+                let len = checked_product("pool2d", geometry.output_dims())?;
+                (
+                    geometry,
+                    "pool",
+                    len,
+                    *x,
+                    None,
+                    Some(u32::from(matches!(op, ConvOp::AvgPool2d))),
+                )
+            }
+            (ConvOp::Conv2dInputGrad, [grad, weight, original_input]) => {
+                let geometry = Conv2dGeometry::conv2d(
+                    "conv2d_backward_input",
+                    original_input.layout().dims(),
+                    weight.layout().dims(),
+                    params,
+                )?;
+                if grad.layout().dims() != geometry.output_dims()
+                    || weight.layout().dims() != geometry.weight_dims()
+                {
+                    return Err(Error::ShapeMismatch {
+                        op: "conv2d_backward_input",
+                        lhs: grad.layout().shape().clone(),
+                        rhs: crate::shape::Shape::from(geometry.output_dims()),
+                    });
+                }
+                (
+                    geometry,
+                    "conv_input_grad",
+                    original_input.layout().num_elements(),
+                    *grad,
+                    Some(*weight),
+                    None,
+                )
+            }
+            (ConvOp::Conv2dWeightGrad, [grad, original_input, original_weight]) => {
+                let geometry = Conv2dGeometry::conv2d(
+                    "conv2d_backward_weight",
+                    original_input.layout().dims(),
+                    original_weight.layout().dims(),
+                    params,
+                )?;
+                if grad.layout().dims() != geometry.output_dims()
+                    || original_input.layout().dims() != geometry.input_dims()
+                {
+                    return Err(Error::ShapeMismatch {
+                        op: "conv2d_backward_weight",
+                        lhs: grad.layout().shape().clone(),
+                        rhs: crate::shape::Shape::from(geometry.output_dims()),
+                    });
+                }
+                (
+                    geometry,
+                    "conv_weight_grad",
+                    original_weight.layout().num_elements(),
+                    *grad,
+                    Some(*original_input),
+                    None,
+                )
+            }
+            (ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward, [grad, original_input]) => {
+                let geometry = Conv2dGeometry::pool(
+                    "pool2d_backward",
+                    original_input.layout().dims(),
+                    params,
+                )?;
+                if grad.layout().dims() != geometry.output_dims() {
+                    return Err(Error::ShapeMismatch {
+                        op: "pool2d_backward",
+                        lhs: grad.layout().shape().clone(),
+                        rhs: crate::shape::Shape::from(geometry.output_dims()),
+                    });
+                }
+                (
+                    geometry,
+                    "pool_backward",
+                    original_input.layout().num_elements(),
+                    *grad,
+                    Some(*original_input),
+                    Some(u32::from(matches!(op, ConvOp::AvgPool2dBackward))),
+                )
+            }
+            _ => {
+                return Err(Error::InvalidArg {
+                    op: "conv",
+                    msg: format!("invalid {op:?} operand encoding"),
+                });
+            }
+        };
+        let context = context(self.ordinal)?;
+        check_context("conv", &context, inputs)?;
+        let a = metal_storage("conv", self.ordinal, first)?;
+        let b = second
+            .map(|view| metal_storage("conv", self.ordinal, view))
+            .transpose()?;
+        let empty = inputs.iter().any(|view| view.layout().num_elements() == 0);
+        let product = match (op, second) {
+            _ if empty || !context.simdgroup_matrix || dtype == DType::I64 => None,
+            _ if !product.unwrap_or_else(|| product_pays_off(op, &geometry, params)) => None,
+            (ConvOp::Conv2d | ConvOp::Conv2dInputGrad, Some(weight)) => {
+                self.conv_product(op, weight, first, &geometry, params)?
+            }
+            (ConvOp::Conv2dWeightGrad, Some(input)) => {
+                self.conv_product(op, first, input, &geometry, params)?
+            }
+            _ => None,
+        };
+        let repair = product.is_some();
+        let output = product.map_or_else(|| output_for(&context, dtype, output_len), Ok)?;
+        // The product also multiplies by the zeros around the image, and so turns
+        // a non-finite factor into NaN where the definition skips it. Any element
+        // that is NaN is therefore computed again, from its own terms alone.
+        if repair && op != ConvOp::Conv2dInputGrad && params.padding == (0, 0) {
+            return Ok(Storage::Metal(output));
+        }
+        let pipe = pipeline_typed(&context, kernel_name, dtype)?;
+        let packed = conv_params(&geometry, params);
+        let mut resources = vec![&a.buffer, &output.buffer];
+        if let Some(value) = &b {
+            resources.push(&value.buffer);
+        }
+        encode(&context, &pipe, output_len, &resources, |encoder| {
+            encoder.set_buffer(0, Some(&a.buffer), 0);
+            if let Some(value) = b {
+                encoder.set_buffer(1, Some(&value.buffer), 0);
+                encoder.set_buffer(2, Some(&output.buffer), 0);
+                set_bytes(
+                    encoder,
+                    3,
+                    &first
+                        .layout()
+                        .strides()
+                        .iter()
+                        .map(|&v| v as u64)
+                        .collect::<Vec<_>>(),
+                );
+                set_bytes(encoder, 4, &[first.layout().offset() as u64]);
+                set_bytes(
+                    encoder,
+                    5,
+                    &second
+                        .unwrap()
+                        .layout()
+                        .strides()
+                        .iter()
+                        .map(|&v| v as u64)
+                        .collect::<Vec<_>>(),
+                );
+                set_bytes(encoder, 6, &[second.unwrap().layout().offset() as u64]);
+                set_bytes(encoder, 7, &packed);
+                set_bytes(encoder, 8, &[output_len as u64]);
+                if let Some(code) = pool_code {
+                    set_bytes(encoder, 9, &[code]);
+                } else {
+                    set_bytes(encoder, 9, &[u32::from(repair)]);
+                }
+            } else {
+                encoder.set_buffer(1, Some(&output.buffer), 0);
+                set_bytes(
+                    encoder,
+                    2,
+                    &first
+                        .layout()
+                        .strides()
+                        .iter()
+                        .map(|&v| v as u64)
+                        .collect::<Vec<_>>(),
+                );
+                set_bytes(encoder, 3, &[first.layout().offset() as u64]);
+                set_bytes(encoder, 4, &packed);
+                set_bytes(encoder, 5, &[output_len as u64]);
+                set_bytes(encoder, 6, &[pool_code.unwrap_or(0)]);
+            }
+        })?;
+        Ok(Storage::Metal(output))
+    }
+
+    /// A convolution as a [`ConvProduct`], or `None` if the shader cannot address
+    /// it. `lhs` and `rhs` are the factors named there.
+    fn conv_product(
+        &self,
+        op: ConvOp,
+        lhs: View<'_>,
+        rhs: View<'_>,
+        geometry: &Conv2dGeometry,
+        params: &Conv2dParams,
+    ) -> Result<Option<MetalStorage>> {
+        // The shader steps through the last two axes of `lhs` as one.
+        let (dims, strides) = (lhs.layout().dims(), lhs.layout().strides());
+        if (dims[3] != 1 && strides[3] != 1) || (dims[2] != 1 && strides[2] != dims[3]) {
+            let (packed, dense) = (self.copy_strided(lhs)?, Layout::contiguous(dims)?);
+            return self.conv_product(op, View::new(&packed, &dense), rhs, geometry, params);
+        }
+        let Some(mut plan) = ConvProduct::new(op, geometry, params, lhs.layout(), rhs.layout())
+        else {
+            return Ok(None);
+        };
+        let context = context(self.ordinal)?;
+        let a = metal_storage("conv", self.ordinal, lhs)?;
+        let b = metal_storage("conv", self.ordinal, rhs)?;
+        let dtype = lhs.dtype();
+        let tiles = [plan.n, plan.m].map(|size| (size as usize).div_ceil(32));
+        let len = plan.m as usize * plan.n as usize;
+        let mut layers = geometry.batch;
+        if op == ConvOp::Conv2dWeightGrad {
+            let parts =
+                (PARTIAL_GROUPS / (tiles[0] * tiles[1])).min(plan.k as usize / PARTIAL_DEPTH);
+            plan.split = plan.k.div_ceil(parts.max(1) as u32).next_multiple_of(16);
+            layers = plan.k.div_ceil(plan.split) as usize;
+        }
+        let split = layers > 1 && op == ConvOp::Conv2dWeightGrad;
+        // Partial sums stay in F32, so that F16 is rounded once.
+        let (key, accumulated) = if split && dtype == DType::F16 {
+            (PipelineKey::Named("conv_gemm_f16_to_f32"), DType::F32)
+        } else {
+            (PipelineKey::Typed("conv_gemm", dtype), dtype)
+        };
+        let output = output_for(&context, accumulated, layers * len)?;
+        encode_threadgroups(
+            &context,
+            &*pipeline(&context, key)?,
+            MTLSize {
+                width: tiles[0],
+                height: tiles[1],
+                depth: layers,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+            &[&a.buffer, &b.buffer, &output.buffer],
+            |encoder| {
+                encoder.set_buffer(0, Some(&a.buffer), 0);
+                encoder.set_buffer(1, Some(&b.buffer), 0);
+                encoder.set_buffer(2, Some(&output.buffer), 0);
+                set_bytes(encoder, 3, &[plan]);
+            },
+        )?;
+        if !split {
+            return Ok(Some(output));
+        }
+        let partials = Layout::contiguous([layers, len])?;
+        let mut sum = self.reduce(
+            ReduceOp::Sum,
+            View::new(&Storage::Metal(output), &partials),
+            0,
+        )?;
+        if dtype == DType::F16 {
+            sum = self.cast(View::new(&sum, &Layout::contiguous([len])?), dtype)?;
+        }
+        match sum {
+            Storage::Metal(sum) => Ok(Some(sum)),
+            _ => unreachable!("Metal kernels return Metal storage"),
+        }
     }
 
     /// The shared body of `index_add` and `scatter_add`: copy `x`, then let one
@@ -2218,61 +2779,12 @@ impl BackendOps for MetalBackend {
         if x.dtype() == DType::Bool {
             return Err(unsupported("reduce", x));
         }
-        let context = context(self.ordinal)?;
-        check_context("reduce", &context, &[x])?;
-        let input = metal_storage("reduce", self.ordinal, x)?;
-        let len = reduced_len(x.layout(), axis);
-        let output = output_for(&context, x.dtype(), len)?;
-        // A product is never split: regrouped factors can overflow in one part
-        // and underflow in another, turning a finite answer into `inf * 0`.
-        let parallel = !matches!(op, ReduceOp::Prod)
-            && matches!(x.dtype(), DType::F16 | DType::F32)
-            && x.layout().dims()[axis] >= 64;
-        let pipe = pipeline_typed(
-            &context,
-            if parallel {
-                "reduce_parallel"
-            } else {
-                "reduce"
-            },
-            x.dtype(),
-        )?;
-        let code = match op {
-            ReduceOp::Sum => 0,
-            ReduceOp::Mean => 1,
-            ReduceOp::Max => 2,
-            ReduceOp::Min => 3,
-            ReduceOp::Prod => 4,
-        };
-        let resources = [&input.buffer, &output.buffer];
-        let set_args = |encoder: &MetalEncoderRef| {
-            encoder.set_buffer(0, Some(&input.buffer), 0);
-            encoder.set_buffer(1, Some(&output.buffer), 0);
-            layout_args(encoder, 2, x.layout());
-            set_bytes(encoder, 6, &[len as u64]);
-            set_bytes(encoder, 7, &[axis as u32]);
-            set_bytes(encoder, 8, &[code]);
-        };
-        if parallel && len != 0 {
-            encode_threadgroups(
-                &context,
-                &pipe,
-                MTLSize {
-                    width: len,
-                    height: 1,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: PARALLEL_REDUCTION_WIDTH,
-                    height: 1,
-                    depth: 1,
-                },
-                &resources,
-                set_args,
-            )?;
-        } else {
-            encode(&context, &pipe, len, &resources, set_args)?;
+        if op == ReduceOp::Prod && x.layout().dims()[axis] > PRODUCT_SEGMENT {
+            return self.long_product(x, axis, PRODUCT_SEGMENT);
         }
+        let len = reduced_len(x.layout(), axis);
+        let output = output_for(&context(self.ordinal)?, x.dtype(), len)?;
+        self.reduce_into(op, x, axis, &output, false)?;
         Ok(Storage::Metal(output))
     }
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
@@ -2661,187 +3173,7 @@ impl BackendOps for MetalBackend {
         Ok(Storage::Metal(output))
     }
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {
-        let Some(input) = inputs.first() else {
-            return Err(Error::InvalidArg {
-                op: "conv",
-                msg: "missing input".to_owned(),
-            });
-        };
-        let dtype = same_dtype("conv", inputs)?;
-        if dtype == DType::Bool {
-            return Err(unsupported("conv", *input));
-        }
-        let (geometry, kernel_name, output_len, first, second, pool_code) = match (op, inputs) {
-            (ConvOp::Conv2d, [x, weight]) => {
-                let geometry = crate::backend::conv_geometry::Conv2dGeometry::conv2d(
-                    "conv2d",
-                    x.layout().dims(),
-                    weight.layout().dims(),
-                    params,
-                )?;
-                let len = checked_product("conv2d", geometry.output_dims())?;
-                (geometry, "conv2d", len, *x, Some(*weight), None)
-            }
-            (ConvOp::MaxPool2d | ConvOp::AvgPool2d, [x]) => {
-                let geometry = crate::backend::conv_geometry::Conv2dGeometry::pool(
-                    "pool2d",
-                    x.layout().dims(),
-                    params,
-                )?;
-                let len = checked_product("pool2d", geometry.output_dims())?;
-                (
-                    geometry,
-                    "pool",
-                    len,
-                    *x,
-                    None,
-                    Some(u32::from(matches!(op, ConvOp::AvgPool2d))),
-                )
-            }
-            (ConvOp::Conv2dInputGrad, [grad, weight, original_input]) => {
-                let geometry = crate::backend::conv_geometry::Conv2dGeometry::conv2d(
-                    "conv2d_backward_input",
-                    original_input.layout().dims(),
-                    weight.layout().dims(),
-                    params,
-                )?;
-                if grad.layout().dims() != geometry.output_dims()
-                    || weight.layout().dims() != geometry.weight_dims()
-                {
-                    return Err(Error::ShapeMismatch {
-                        op: "conv2d_backward_input",
-                        lhs: grad.layout().shape().clone(),
-                        rhs: crate::shape::Shape::from(geometry.output_dims()),
-                    });
-                }
-                (
-                    geometry,
-                    "conv_input_grad",
-                    original_input.layout().num_elements(),
-                    *grad,
-                    Some(*weight),
-                    None,
-                )
-            }
-            (ConvOp::Conv2dWeightGrad, [grad, original_input, original_weight]) => {
-                let geometry = crate::backend::conv_geometry::Conv2dGeometry::conv2d(
-                    "conv2d_backward_weight",
-                    original_input.layout().dims(),
-                    original_weight.layout().dims(),
-                    params,
-                )?;
-                if grad.layout().dims() != geometry.output_dims()
-                    || original_input.layout().dims() != geometry.input_dims()
-                {
-                    return Err(Error::ShapeMismatch {
-                        op: "conv2d_backward_weight",
-                        lhs: grad.layout().shape().clone(),
-                        rhs: crate::shape::Shape::from(geometry.output_dims()),
-                    });
-                }
-                (
-                    geometry,
-                    "conv_weight_grad",
-                    original_weight.layout().num_elements(),
-                    *grad,
-                    Some(*original_input),
-                    None,
-                )
-            }
-            (ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward, [grad, original_input]) => {
-                let geometry = crate::backend::conv_geometry::Conv2dGeometry::pool(
-                    "pool2d_backward",
-                    original_input.layout().dims(),
-                    params,
-                )?;
-                if grad.layout().dims() != geometry.output_dims() {
-                    return Err(Error::ShapeMismatch {
-                        op: "pool2d_backward",
-                        lhs: grad.layout().shape().clone(),
-                        rhs: crate::shape::Shape::from(geometry.output_dims()),
-                    });
-                }
-                (
-                    geometry,
-                    "pool_backward",
-                    original_input.layout().num_elements(),
-                    *grad,
-                    Some(*original_input),
-                    Some(u32::from(matches!(op, ConvOp::AvgPool2dBackward))),
-                )
-            }
-            _ => {
-                return Err(Error::InvalidArg {
-                    op: "conv",
-                    msg: format!("invalid {op:?} operand encoding"),
-                });
-            }
-        };
-        let context = context(self.ordinal)?;
-        check_context("conv", &context, inputs)?;
-        let a = metal_storage("conv", self.ordinal, first)?;
-        let b = second
-            .map(|view| metal_storage("conv", self.ordinal, view))
-            .transpose()?;
-        let output = output_for(&context, dtype, output_len)?;
-        let pipe = pipeline_typed(&context, kernel_name, dtype)?;
-        let packed = conv_params(&geometry, params);
-        let mut resources = vec![&a.buffer, &output.buffer];
-        if let Some(value) = &b {
-            resources.push(&value.buffer);
-        }
-        encode(&context, &pipe, output_len, &resources, |encoder| {
-            encoder.set_buffer(0, Some(&a.buffer), 0);
-            if let Some(value) = b {
-                encoder.set_buffer(1, Some(&value.buffer), 0);
-                encoder.set_buffer(2, Some(&output.buffer), 0);
-                set_bytes(
-                    encoder,
-                    3,
-                    &first
-                        .layout()
-                        .strides()
-                        .iter()
-                        .map(|&v| v as u64)
-                        .collect::<Vec<_>>(),
-                );
-                set_bytes(encoder, 4, &[first.layout().offset() as u64]);
-                set_bytes(
-                    encoder,
-                    5,
-                    &second
-                        .unwrap()
-                        .layout()
-                        .strides()
-                        .iter()
-                        .map(|&v| v as u64)
-                        .collect::<Vec<_>>(),
-                );
-                set_bytes(encoder, 6, &[second.unwrap().layout().offset() as u64]);
-                set_bytes(encoder, 7, &packed);
-                set_bytes(encoder, 8, &[output_len as u64]);
-                if let Some(code) = pool_code {
-                    set_bytes(encoder, 9, &[code]);
-                }
-            } else {
-                encoder.set_buffer(1, Some(&output.buffer), 0);
-                set_bytes(
-                    encoder,
-                    2,
-                    &first
-                        .layout()
-                        .strides()
-                        .iter()
-                        .map(|&v| v as u64)
-                        .collect::<Vec<_>>(),
-                );
-                set_bytes(encoder, 3, &[first.layout().offset() as u64]);
-                set_bytes(encoder, 4, &packed);
-                set_bytes(encoder, 5, &[output_len as u64]);
-                set_bytes(encoder, 6, &[pool_code.unwrap_or(0)]);
-            }
-        })?;
-        Ok(Storage::Metal(output))
+        self.conv_with(op, inputs, params, None)
     }
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
         let Some(input) = inputs.first() else {
