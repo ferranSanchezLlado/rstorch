@@ -4,13 +4,13 @@
 //! hard-code the scheme they draw. The `with_init` constructors
 //! ([`Linear::with_init`](crate::nn::Linear::with_init),
 //! [`Conv2d::with_init`](crate::nn::Conv2d::with_init)) take a closure instead;
-//! this module is what you pass them: four named random initializers over
+//! this module is what you pass them: named random initializers over
 //! `&mut Rng`, the two constant fills, and [`apply`] to re-initialize every
 //! [`Param`](crate::nn::Param) in an existing tree.
 //!
 //! # Fan inference
 //!
-//! Every initializer that needs a fan-in/fan-out infers it from the target
+//! Every Kaiming and Xavier initializer infers its fan-in/fan-out from the target
 //! shape rather than taking it as a parameter, so a caller building a
 //! `Conv2d` weight (`[out_channels, in_channels, kh, kw]`) never has to
 //! compute it by hand:
@@ -38,7 +38,20 @@
 //! without a warm-up schedule. A caller who wants `PyTorch`'s
 //! `mode="fan_out"` today gets it by transposing the first two dimensions of
 //! the shape passed in (`[out, in]` → `[in, out]`, `[out_c, in_c, kh, kw]` →
-//! `[in_c, out_c, kh, kw]`), since the fans swap with them.
+//! `[in_c, out_c, kh, kw]`), since the fans swap with them, and transposing the
+//! result back with `.transpose(0, 1)?.contiguous()?`.
+//!
+//! # Gains
+//!
+//! `gain` is the factor `PyTorch`'s `calculate_gain` returns for the activation
+//! that follows the layer:
+//!
+//! | Activation | `gain` |
+//! |---|---|
+//! | none, sigmoid, or a convolution | `1.0` |
+//! | ReLU (the default of `kaiming_*_`) | `2f64.sqrt()` |
+//! | leaky ReLU with the slope `a` | `(2.0 / (1.0 + a * a)).sqrt()` |
+//! | tanh | `5.0 / 3.0` |
 //!
 //! # Reproducing the crate's own layers
 //!
@@ -74,6 +87,8 @@ const OP_KAIMING_UNIFORM: &str = "nn::init::kaiming_uniform";
 const OP_KAIMING_NORMAL: &str = "nn::init::kaiming_normal";
 const OP_XAVIER_UNIFORM: &str = "nn::init::xavier_uniform";
 const OP_XAVIER_NORMAL: &str = "nn::init::xavier_normal";
+const OP_TRUNC_NORMAL: &str = "nn::init::trunc_normal";
+const OP_ORTHOGONAL: &str = "nn::init::orthogonal";
 
 /// Infer `(fan_in, fan_out)` from `shape`; see the [module docs](self) for
 /// the two supported ranks and the reasoning.
@@ -231,7 +246,153 @@ pub fn xavier_normal(
     Tensor::randn(shape, dtype, device, rng)?.mul_scalar(std)
 }
 
-/// All-zeros, for parity with the four random names — `Tensor::zeros` under
+/// Normal with the mean `mean` and the standard deviation `std`, restricted to
+/// `low..=high`: `PyTorch`'s `trunc_normal_`, whose `a` and `b` are the bounds.
+///
+/// The bounds are values, not multiples of `std`. `PyTorch`'s defaults of -2 and
+/// 2 therefore cut off nothing next to the usual `std = 0.02`; for the weights
+/// some papers describe, truncated at two standard deviations, pass
+/// `(-2.0 * std, 2.0 * std)`. What is cut off makes the standard deviation of
+/// the result smaller than `std`.
+///
+/// Any shape will do, as nothing is inferred from it.
+///
+/// # Errors
+/// [`Error::InvalidArg`] unless `std` is positive and finite and `low < high`,
+/// if `mean` is not finite or more than two standard deviations outside of the
+/// bounds, or if `dtype` is not a float.
+///
+/// ```
+/// use rstorch::{DType, Device, Rng, nn::init};
+/// let mut rng = Rng::seed(0);
+/// let std = 0.02;
+/// let bounds = (-2.0 * std, 2.0 * std);
+/// let w = init::trunc_normal([64, 8], 0.0, std, bounds, DType::F32, &Device::Cpu, &mut rng)?;
+/// assert!(w.abs()?.max_all()?.item()? <= 0.04f32.into());
+/// # Ok::<(), rstorch::Error>(())
+/// ```
+pub fn trunc_normal(
+    shape: impl Into<Shape>,
+    mean: f64,
+    std: f64,
+    (low, high): (f64, f64),
+    dtype: DType,
+    device: &Device,
+    rng: &mut Rng,
+) -> Result<Tensor> {
+    let invalid = |msg: String| Err(Error::invalid_arg(OP_TRUNC_NORMAL, msg));
+    if !(std > 0.0 && std.is_finite() && mean.is_finite()) {
+        return invalid(format!(
+            "need a finite mean and a positive, finite std, got {mean} and {std}"
+        ));
+    }
+    if low >= high || low.is_nan() || high.is_nan() {
+        return invalid(format!("need low < high, got {low} and {high}"));
+    }
+    let (from, to) = ((low - mean) / std, (high - mean) / std);
+    if from > 2.0 || to < -2.0 {
+        return invalid(format!(
+            "the mean {mean} is more than two standard deviations ({std}) outside of \
+             [{low}, {high}]"
+        ));
+    }
+    // Draw until one is accepted. Normal draws would hardly ever hit a narrow
+    // interval, so there it is uniform ones, each kept with the probability its
+    // density has relative to the peak. Either way one in fifty or more is.
+    let narrow = to - from <= 2.5;
+    let peak = 0f64.clamp(from, to);
+    let standard = move |rng: &mut Rng| loop {
+        if narrow {
+            let z = rng.uniform(from, to);
+            if rng.uniform(0.0, 1.0) < ((peak * peak - z * z) / 2.0).exp() {
+                return z;
+            }
+        } else {
+            let z = rng.normal(0.0, 1.0);
+            if (from..=to).contains(&z) {
+                return z;
+            }
+        }
+    };
+    Tensor::sampled(OP_TRUNC_NORMAL, shape, dtype, device, rng, |rng| {
+        (mean + std * standard(rng)).clamp(low, high)
+    })
+}
+
+/// A random matrix with orthonormal rows, or columns if there are fewer of
+/// those, times `gain`: `PyTorch`'s `orthogonal_`, the usual choice for the
+/// hidden-to-hidden weights of a recurrent layer.
+///
+/// A shape of more than two axes counts as the matrix `[first, rest]`, as in
+/// `PyTorch`, so the filters of a convolution are orthogonal to each other. All
+/// orthogonal matrices are equally likely. The work is on the host, and grows
+/// with the square of the smaller side times the larger one.
+///
+/// # Errors
+/// [`Error::InvalidArg`] if `shape` has fewer than two axes, or if `dtype` is
+/// not a float.
+///
+/// ```
+/// use rstorch::{DType, Device, Rng, nn::init};
+/// let mut rng = Rng::seed(0);
+/// let q = init::orthogonal([3, 3], 1.0, DType::F64, &Device::Cpu, &mut rng)?;
+/// let identity = q.matmul(&q.transpose(0, 1)?)?.to_vec::<f64>()?;
+/// assert!((identity[0] - 1.0).abs() < 1e-12 && identity[1].abs() < 1e-12);
+/// # Ok::<(), rstorch::Error>(())
+/// ```
+pub fn orthogonal(
+    shape: impl Into<Shape>,
+    gain: f64,
+    dtype: DType,
+    device: &Device,
+    rng: &mut Rng,
+) -> Result<Tensor> {
+    let shape = shape.into();
+    if shape.dims().len() < 2 {
+        return Err(Error::invalid_arg(
+            OP_ORTHOGONAL,
+            format!("shape {shape} is not a matrix: it needs two axes or more"),
+        ));
+    }
+    let rows = shape.dims()[0];
+    let columns: usize = shape.dims()[1..].iter().product();
+    let (count, length) = (rows.min(columns), rows.max(columns));
+    // The Q of the QR decomposition of a normal matrix, by Gram-Schmidt.
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(count);
+    while basis.len() < count {
+        let mut v: Vec<f64> = (0..length).map(|_| rng.normal(0.0, 1.0)).collect();
+        let drawn = dot(&v, &v).sqrt();
+        // The second pass removes what rounding left of the first.
+        for _ in 0..2 {
+            for b in &basis {
+                let along = dot(&v, b);
+                v.iter_mut().zip(b).for_each(|(v, b)| *v -= along * b);
+            }
+        }
+        let left = dot(&v, &v).sqrt();
+        // One that was all but a combination of the others is drawn again.
+        if left > 1e-8 * drawn {
+            v.iter_mut().for_each(|v| *v /= left);
+            basis.push(v);
+        }
+    }
+    let mut at = 0..rows * columns;
+    Tensor::sampled(OP_ORTHOGONAL, shape, dtype, device, rng, |_| {
+        let i = at.next().expect("one draw per element");
+        let (row, column) = (i / columns, i % columns);
+        gain * if rows <= columns {
+            basis[row][column]
+        } else {
+            basis[column][row]
+        }
+    })
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// All-zeros, for parity with the random initializers — `Tensor::zeros` under
 /// this module's `(shape, dtype, device)` spelling. No randomness consumed.
 ///
 /// # Errors
@@ -240,7 +401,7 @@ pub fn zeros(shape: impl Into<Shape>, dtype: DType, device: &Device) -> Result<T
     Tensor::zeros(shape, dtype, device)
 }
 
-/// All-ones, for parity with the four random names — `Tensor::ones` under
+/// All-ones, for parity with the random initializers — `Tensor::ones` under
 /// this module's `(shape, dtype, device)` spelling. No randomness consumed.
 ///
 /// # Errors
@@ -429,6 +590,99 @@ mod tests {
         let want_std = (2.0 / (fan_in + fan_out) as f64).sqrt();
         let (_, std) = mean_std(&t.to_vec::<f32>().unwrap());
         assert!((std - want_std).abs() / want_std < 0.1);
+    }
+
+    #[test]
+    fn trunc_normal_has_the_distribution_between_its_bounds() {
+        // The mean and standard deviation of N(1, 2²) on each interval, from the
+        // closed forms.
+        for (low, high, mean, std) in [
+            (-3.0, 5.0, 1.0, 1.759_251_3),
+            (0.0, 2.0, 1.0, 0.567_764_6),
+            (4.0, f64::INFINITY, 4.877_354_3, 0.773_425_1),
+            (4.0, 6.0, 4.696_166_6, 0.519_443_5),
+        ] {
+            let mut rng = Rng::seed(8);
+            let shape = [200, 100];
+            let t = trunc_normal(shape, 1.0, 2.0, (low, high), DType::F32, &CPU, &mut rng);
+            let data = t.unwrap().to_vec::<f32>().unwrap();
+            assert!(data.iter().all(|&x| (low..=high).contains(&f64::from(x))));
+            let (got_mean, got_std) = mean_std(&data);
+            assert!((got_mean - mean).abs() < 0.04, "{got_mean} vs {mean}");
+            assert!((got_std - std).abs() < 0.03, "{got_std} vs {std}");
+        }
+        let mut rng = Rng::seed(8);
+        let mut refused = |mean, std, bounds| {
+            let t = trunc_normal([2], mean, std, bounds, DType::F32, &CPU, &mut rng);
+            matches!(t, Err(Error::InvalidArg { .. }))
+        };
+        assert!(refused(0.0, 0.0, (-1.0, 1.0)));
+        assert!(refused(f64::NAN, 1.0, (-1.0, 1.0)));
+        assert!(refused(0.0, 1.0, (1.0, 1.0)));
+        assert!(refused(0.0, 1.0, (f64::NAN, 1.0)));
+        // Would take forever, or nearly.
+        assert!(refused(0.0, 1.0, (30.0, 31.0)));
+    }
+
+    #[test]
+    fn orthogonal_is_orthonormal_along_the_shorter_side() {
+        for dims in [vec![5, 5], vec![3, 7], vec![7, 3], vec![4, 2, 3, 3]] {
+            let mut rng = Rng::seed(9);
+            let q = orthogonal(dims.clone(), 2.0, DType::F64, &CPU, &mut rng).unwrap();
+            assert_eq!(q.dims(), dims);
+            let (rows, columns) = (dims[0], dims[1..].iter().product());
+            let q = q.reshape([rows, columns]).unwrap();
+            let t = q.transpose(0, 1).unwrap();
+            let gram = if rows <= columns {
+                q.matmul(&t)
+            } else {
+                t.matmul(&q)
+            };
+            let n = rows.min(columns);
+            for (i, g) in gram.unwrap().to_vec::<f64>().unwrap().iter().enumerate() {
+                let want = if i / n == i % n { 4.0 } else { 0.0 };
+                assert!((g - want).abs() < 1e-12, "{dims:?}: {g} vs {want}");
+            }
+        }
+        let empty = orthogonal([0, 3], 1.0, DType::F32, &CPU, &mut Rng::seed(9));
+        assert_eq!(empty.unwrap().dims(), [0, 3]);
+        assert!(orthogonal([3], 1.0, DType::F32, &CPU, &mut Rng::seed(9)).is_err());
+    }
+
+    /// A seed gives the weights it always gave. A change here changes every
+    /// result anyone has published with a seed.
+    #[test]
+    fn what_a_seed_gives_does_not_change() {
+        let rng = || Rng::seed(7);
+        let first = |t: &Tensor| t.to_vec::<f32>().unwrap()[..3].to_vec();
+        let of = |state: crate::nn::StateDict, name: &str| first(&state[name]);
+
+        let linear = Linear::new(4, 3, &CPU, &mut rng()).unwrap();
+        let linear = of(linear.state_dict().unwrap(), "weight");
+        assert_eq!(linear, [-0.621_194_54, -0.748_991_85, -0.439_340_74]);
+        let conv = crate::nn::Conv2d::new(2, 3, (3, 3), &CPU, &mut rng()).unwrap();
+        let conv = of(conv.state_dict().unwrap(), "weight");
+        assert_eq!(conv, [-0.292_833_9, -0.353_078_13, -0.207_107_19]);
+        let table = crate::nn::Embedding::new(5, 3, &CPU, &mut rng()).unwrap();
+        let table = of(table.state_dict().unwrap(), "weight");
+        assert_eq!(table, [0.574_638_5, -0.219_681_04, -0.032_614_23]);
+        let attention = crate::nn::MultiHeadAttention::new(4, 2, &CPU, &mut rng()).unwrap();
+        let attention = of(attention.state_dict().unwrap(), "out_proj.weight");
+        assert_eq!(attention, [-0.034_130_573, -0.818_764_7, 0.325_297_3]);
+        let lstm = crate::nn::Lstm::new(2, 2, &CPU, &mut rng()).unwrap();
+        let lstm = of(lstm.state_dict().unwrap(), "weight_hh_l0");
+        assert_eq!(lstm, [0.127_788_4, 0.145_152_72, 0.464_492_23]);
+
+        type Init = fn([usize; 2], f64, DType, &Device, &mut Rng) -> Result<Tensor>;
+        let drawn = |init: Init| first(&init([1, 3], 1.0, DType::F32, &CPU, &mut rng()).unwrap());
+        let uniform = drawn(kaiming_uniform);
+        assert_eq!(uniform, [-0.507_203_2, -0.611_549_26, -0.358_720_18]);
+        let normal = drawn(kaiming_normal);
+        assert_eq!(normal, [0.331_767_68, -0.126_832_9, -0.018_829_836]);
+        let uniform = drawn(xavier_uniform);
+        assert_eq!(uniform, [-0.621_194_54, -0.748_991_85, -0.439_340_7]);
+        let normal = drawn(xavier_normal);
+        assert_eq!(normal, [0.406_330_76, -0.155_337_94, -0.023_061_743]);
     }
 
     #[test]

@@ -740,6 +740,8 @@ const NOT_DIFFERENTIABLE: &[&str] = &[
     "kaiming_normal",
     "xavier_uniform",
     "xavier_normal",
+    "trunc_normal",
+    "orthogonal",
     // Graph plumbing, and rules the caller writes.
     "traced",
     "detach",

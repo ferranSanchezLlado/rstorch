@@ -142,6 +142,7 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - `Tensor::sin`, `cos`, `expm1` and `log1p`, on every device but CUDA, and
   `Tensor::logsumexp` and `logsumexp_keepdim`, on all of them. The typed tensors
   have the first four too.
+- `nn::init::trunc_normal` and `nn::init::orthogonal`.
 
 ### Changed
 
