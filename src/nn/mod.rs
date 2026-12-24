@@ -166,7 +166,7 @@ pub mod init;
 mod linear;
 mod mode;
 mod norm;
-mod param;
+pub(crate) mod param;
 mod pool;
 mod recurrent;
 mod sequential;
@@ -233,6 +233,12 @@ use crate::tensor::Tensor;
 /// walks a module mutably twice, once to check it against the validated plan and
 /// once to update it. A `visit_mut` that changes between those two calls is
 /// reported as an error, but parameters it had already reached stay updated.
+///
+/// Best of all, let nothing that a walk emits (a tensor's values, the state of
+/// a stream, whether a parameter is frozen) decide what it emits or under which
+/// name. Loading a checkpoint changes those while it walks, and a walk that
+/// follows them is refused, or panics if it cannot cope with a mix of old and
+/// new ones.
 ///
 /// Object-safe: `&dyn Module` drives the model-level utilities and, via
 /// stable dyn upcasting (Rust 1.86), the crate-private `Sequential` layer.

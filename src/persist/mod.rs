@@ -46,7 +46,7 @@ mod import;
 mod options;
 mod restore;
 pub(crate) mod safetensors_io;
-mod train_state;
+pub(crate) mod train_state;
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
@@ -61,6 +61,7 @@ pub use host_tensor::HostTensor;
 pub use import::{ImportReport, WeightImporter};
 pub use options::{Limits, LoadOptions, MissingPolicy, UnexpectedPolicy};
 pub use restore::{Expected, StagedTensors, stage};
+use train_state::reject_reserved_names;
 pub use train_state::{OptimizerState, TrainState};
 
 /// Atomically write a map of named [`HostTensor`]s to `path` as an
@@ -159,12 +160,14 @@ fn reject_reserved_model_paths<'a>(
 /// # Errors
 ///
 /// Returns an error for a malformed module walk, a model path that collides
-/// with the reserved `optim.*` namespace, or a host transfer failure. All
+/// with the reserved `optim.*` namespace (or with `@*`, in the file of a
+/// [`TrainState`]), or a host transfer failure. All
 /// conversions complete before the envelope is mutated; existing tensor keys
 /// are replaced as documented by [`Envelope::insert_tensor`].
 pub fn save_model_state<M: Module + ?Sized>(model: &M, envelope: &mut Envelope) -> Result<()> {
     let state = model.state_dict()?;
     reject_reserved_model_paths(state.paths(), "persist::save_model_state")?;
+    reject_reserved_names(envelope, state.paths(), "persist::save_model_state")?;
     let staged = state
         .into_iter()
         .map(|(path, tensor)| Ok((path, crate::checkpoint::to_host_tensor(&tensor)?)))
@@ -197,20 +200,19 @@ pub fn load_model_state<M: Module + ?Sized>(
 ) -> Result<()> {
     let current = model.state_dict()?;
     reject_reserved_model_paths(current.paths(), "persist::load_model_state")?;
+    reject_reserved_names(envelope, current.paths(), "persist::load_model_state")?;
     let replacements = stage_model_state(&current, model_tensors(envelope), options)?;
     load_partial_state_dict(model, &replacements)
 }
 
 /// The tensors of `envelope` that are a model's.
 pub(crate) fn model_tensors(envelope: &Envelope) -> BTreeMap<String, &HostTensor> {
-    // Only next to this section does an `@` mean anything. In another envelope
-    // it may be a path of a hand-written model, or a stray tensor to refuse.
-    let is_train_state = envelope.section(train_state::SECTION).is_some();
+    let has_owners = train_state::is_training_file(envelope);
     envelope
         .tensors()
         .iter()
         .filter(|(path, _)| !reserved_optimizer_path(path))
-        .filter(|(path, _)| !(is_train_state && path.starts_with(train_state::RESERVED)))
+        .filter(|(path, _)| !(has_owners && path.starts_with(train_state::RESERVED)))
         .map(|(path, tensor)| (path.clone(), tensor))
         .collect()
 }

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
@@ -583,4 +584,213 @@ fn a_leaf_that_the_saved_values_hide_is_put_back_too() {
     assert!(saved.restore(&mut model, &mut Sgd::new(0.1)).is_err());
     let values = model.params.each_ref().map(|p| p.value().item().unwrap());
     assert_eq!((values, model.active.item().unwrap()), ([1.0, 2.0], 0.0));
+}
+
+/// Names two parameters and two streams by whether its first and last parameters
+/// agree about being frozen. They do before and after a restore, but not in the
+/// middle of one.
+struct Swapping {
+    first: Param,
+    pair: [Param; 2],
+    last: Param,
+    rngs: [Rng; 2],
+}
+
+fn swapping(frozen: bool, seed: u64) -> Swapping {
+    let param = |value: f64, frozen| {
+        let mut param = Param::new(full(value));
+        set_frozen(&mut param, frozen);
+        param
+    };
+    let seeded = seed as f64;
+    Swapping {
+        first: param(seeded, frozen),
+        pair: [param(seeded + 1.0, frozen), param(seeded + 2.0, false)],
+        last: param(seeded + 3.0, frozen),
+        rngs: [Rng::from_state(seed), Rng::from_state(seed + 1)],
+    }
+}
+
+fn set_frozen(param: &mut Param, frozen: bool) {
+    if frozen {
+        param.freeze();
+    } else {
+        param.unfreeze();
+    }
+}
+
+impl Swapping {
+    fn names(&self) -> [&'static str; 2] {
+        if self.first.is_frozen() == self.last.is_frozen() {
+            ["a", "b"]
+        } else {
+            ["b", "a"]
+        }
+    }
+}
+
+impl Module for Swapping {
+    fn visit(&self, v: &mut Visitor) {
+        v.param("first", &self.first);
+        for (i, name) in self.names().into_iter().enumerate() {
+            v.param(name, &self.pair[i]);
+            v.rng(name, &self.rngs[i]);
+        }
+        v.param("last", &self.last);
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        v.param("first", &mut self.first);
+        for (i, name) in self.names().into_iter().enumerate() {
+            v.param(name, &mut self.pair[i]);
+            v.rng(name, &mut self.rngs[i]);
+        }
+        v.param("last", &mut self.last);
+    }
+}
+
+/// Its streams are named by a buffer and a frozen flag together, which change
+/// in different places of a restore.
+struct Routed {
+    w: Param,
+    flag: Tensor,
+    rngs: [Rng; 2],
+}
+
+fn routed(on: bool, seed: u64) -> Routed {
+    let mut w = Param::new(full(seed as f64));
+    set_frozen(&mut w, on);
+    Routed {
+        w,
+        flag: full(f64::from(u8::from(on))),
+        rngs: [Rng::from_state(seed), Rng::from_state(seed + 1)],
+    }
+}
+
+impl Routed {
+    fn names(&self) -> [&'static str; 2] {
+        if (self.flag.item().unwrap() != 0.0) == self.w.is_frozen() {
+            ["a", "b"]
+        } else {
+            ["b", "a"]
+        }
+    }
+}
+
+impl Module for Routed {
+    fn visit(&self, v: &mut Visitor) {
+        let names = self.names();
+        v.param("w", &self.w);
+        v.buffer("flag", &self.flag);
+        v.rng(names[0], &self.rngs[0]);
+        v.rng(names[1], &self.rngs[1]);
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        let names = self.names();
+        v.param("w", &mut self.w);
+        v.buffer("flag", &mut self.flag);
+        v.rng(names[0], &mut self.rngs[0]);
+        v.rng(names[1], &mut self.rngs[1]);
+    }
+}
+
+/// What goes where is decided before the first write, so names that mean
+/// something else for a moment do not matter.
+#[test]
+fn paths_that_change_only_during_a_restore_do_not_misplace_anything() {
+    fn check(saved: &dyn Module, model: &mut dyn Module) {
+        let state = TrainState::new(saved, &Sgd::new(0.1)).unwrap();
+        // Refused by the optimizer, after everything was written.
+        let before = snapshot(model, &Sgd::new(0.1));
+        assert!(state.restore(model, &mut Adam::new(0.1)).is_err());
+        assert_eq!(snapshot(model, &Sgd::new(0.1)), before);
+
+        state.restore(model, &mut Sgd::new(0.1)).unwrap();
+        assert_eq!(snapshot(model, &Sgd::new(0.1)), state.envelope);
+    }
+    for on in [true, false] {
+        check(&swapping(on, 10), &mut swapping(!on, 20));
+        check(&routed(on, 10), &mut routed(!on, 20));
+    }
+}
+
+/// A computation may read a parameter before and after a refused restore. Two
+/// leaves for one parameter would add up its gradient in another order.
+#[test]
+fn a_refused_restore_leaves_the_very_same_tensors() {
+    let (mut model, mut optimizer) = trained(0);
+    let state = TrainState::new(&trained(1).0, &Sgd::new(0.1)).unwrap();
+    let leaf = |model: &Net| {
+        let read = model.head.weight().get(Mode::TRAIN);
+        Arc::clone(read.node().unwrap())
+    };
+    let before = leaf(&model);
+    assert!(state.restore(&mut model, &mut optimizer).is_err());
+    assert!(Arc::ptr_eq(&before, &leaf(&model)));
+}
+
+#[test]
+fn an_optimizer_that_the_model_outgrew_is_refused_when_saving() {
+    let (mut model, mut optimizer) = trained(0);
+    model.to_dtype(DType::F64).unwrap();
+    let error = TrainState::new(&model, &optimizer).unwrap_err();
+    assert!(error.to_string().contains("converted"), "{error}");
+    // Restoring the optimizer alone would have failed as well.
+    let mut envelope = Envelope::new();
+    optimizer.save_state(&model, &mut envelope).unwrap();
+    assert!(optimizer.load_state(&model, &envelope).is_err());
+}
+
+/// Every function that puts a model's tensors into an envelope or takes them
+/// out, for every kind of envelope and of path.
+#[test]
+fn who_may_use_which_tensor_names() {
+    type Access = fn(&mut Odd, &mut Envelope) -> Result<()>;
+    let access: [(&str, Access); 3] = [
+        ("save_model_state", |m, e| save_model_state(m, e)),
+        ("load_model_state", |m, e| {
+            e.insert_tensor(m.0, HostTensor::from_tensor(&full(5.0))?);
+            crate::persist::load_model_state(m, e, &LoadOptions::strict())
+        }),
+        ("TrainState", |m, e| {
+            TrainState::new(m, &Sgd::new(0.1))?;
+            e.insert_tensor(m.0, HostTensor::from_tensor(&full(5.0))?);
+            file(e)?.restore(m, &mut Sgd::new(0.1))
+        }),
+    ];
+    let train_state = TrainState::new(&odd("w", 1.0), &Sgd::new(0.1)).unwrap();
+    let mut training = Envelope::new();
+    training
+        .set_section(SECTION, train_state.envelope.section(SECTION).unwrap())
+        .unwrap();
+    let mut opaque = Envelope::new();
+    opaque
+        .set_section(SECTION, "notes on the training")
+        .unwrap();
+    let mut plain = Envelope::new();
+    for envelope in [&mut training, &mut opaque, &mut plain] {
+        Sgd::new(0.1).save_state(&odd("w", 1.0), envelope).unwrap();
+    }
+
+    let envelopes = [("training", training), ("opaque", opaque), ("plain", plain)];
+    for (function, access) in access {
+        for (kind, envelope) in &envelopes {
+            for path in ["w", "@app.w", "@optim.w", "@w", "optim.w"] {
+                let expected = match path {
+                    "w" => function != "TrainState" || *kind != "opaque",
+                    "optim.w" => false,
+                    _ => function != "TrainState" && *kind != "training",
+                };
+                let mut model = odd(path, 1.0);
+                let result = access(&mut model, &mut envelope.clone());
+                let case = format!("{function}, {kind} envelope, `{path}`: {result:?}");
+                assert_eq!(result.is_ok(), expected, "{case}");
+            }
+        }
+        // Nor do an application's tensors get in the way of a model's.
+        let mut envelope = envelopes[0].1.clone();
+        envelope.insert_tensor("@app.x", HostTensor::from_tensor(&full(1.0)).unwrap());
+        access(&mut odd("w", 1.0), &mut envelope).unwrap();
+    }
 }
