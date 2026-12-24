@@ -57,11 +57,20 @@ struct Entry {
     /// and the error it may make there, in units in the last place of the
     /// largest element.
     composite: Option<(f64, f64)>,
+    /// Why an output or gradient is a sum whose terms nearly cancel, so that
+    /// rounding them leaves little of it. Such an entry is held to its error
+    /// against the largest element of anything it computes.
+    cancels: Option<&'static str>,
 }
 
 impl Entry {
     fn positive(mut self) -> Entry {
         self.positive = true;
+        self
+    }
+
+    fn cancels(mut self, why: &'static str) -> Entry {
+        self.cancels = Some(why);
         self
     }
 
@@ -108,6 +117,7 @@ fn on(name: &'static str, inputs: &[&[usize]], op: Op) -> Entry {
         inputs: inputs.iter().map(|dims| dims.to_vec()).collect(),
         positive: false,
         composite: None,
+        cancels: None,
     }
 }
 
@@ -500,7 +510,13 @@ fn table() -> Vec<Entry> {
     ];
     for rhs in [&[2, 3][..], &[3], &[2, 1], &[]] {
         for (name, op) in binary {
-            table.push(on(name, &[&[2, 3], rhs], op));
+            let entry = on(name, &[&[2, 3], rhs], op);
+            table.push(match (name, rhs.is_empty()) {
+                ("mul" | "div", true) => {
+                    entry.cancels("the scalar's gradient sums six terms of either sign")
+                }
+                _ => entry,
+            });
         }
     }
     table.push(on("div, broadcasting left", &[&[3], &[2, 3]], |x| {
@@ -593,8 +609,32 @@ fn narrowed(dtype: DType, value: f64) -> f64 {
 
 /// Compare two outcomes, the second of which counts as right, as numbers of
 /// `dtype`: up to `own` units in the last place of each element, or `largest`
-/// ones of the largest element.
+/// ones of the largest element of the same output or gradient, or of the whole
+/// outcome where that is below `floor` times it.
 fn compare(got: &Outcome, want: &Outcome, dtype: DType, own: f64, largest: f64) -> Checked {
+    compare_with_floor(got, want, dtype, own, largest, 0.0)
+}
+
+/// [`compare`] with a `floor`.
+fn compare_with_floor(
+    got: &Outcome,
+    want: &Outcome,
+    dtype: DType,
+    own: f64,
+    largest: f64,
+    floor: f64,
+) -> Checked {
+    let finite_peak = |values: &[f64]| {
+        let finite = values
+            .iter()
+            .map(|&w| narrowed(dtype, w))
+            .filter(|w| w.is_finite());
+        finite.fold(0.0f64, |peak, w| peak.max(w.abs()))
+    };
+    let overall = want
+        .iter()
+        .map(|part| finite_peak(part))
+        .fold(0.0, f64::max);
     // Past the largest number by one step, which is where rounding begins to
     // make infinities. `BF16` and `F32` have the same exponents.
     let limit = 2f64.powi(if dtype == DType::F16 { 16 } else { 128 });
@@ -607,6 +647,11 @@ fn compare(got: &Outcome, want: &Outcome, dtype: DType, own: f64, largest: f64) 
         let wants: Vec<f64> = want.iter().map(|&w| narrowed(dtype, w)).collect();
         let finite = wants.iter().filter(|w| w.is_finite());
         let peak = finite.fold(0.0f64, |peak, w| peak.max(w.abs()));
+        let peak = if peak < floor * overall {
+            overall
+        } else {
+            peak
+        };
         for (&g, &w) in got.iter().zip(&wants) {
             let same = g == w || (g.is_nan() && w.is_nan());
             let error = (bounded(g) - bounded(w)).abs();
@@ -720,6 +765,74 @@ fn strided_operands_compute_what_dense_ones_do() {
     });
 }
 
+/// [`run`], then the gradient of `Σ w·∂y/∂x` for fixed weights `w`, which takes
+/// every second derivative of the entry to compute. Those follow the first-order
+/// gradients and are numbered on from them.
+fn run_twice(entry: &Entry, inputs: &[Tensor]) -> Result<Outcome> {
+    let leaves = inputs.iter().map(Tensor::traced);
+    let leaves = leaves.collect::<Result<Vec<Tensor>>>()?;
+    let y = (entry.op)(&leaves)?;
+    let options = BackwardOptions::new().with_create_graph(true);
+    let first = y.backward_with(&options.with_cotangent(weights(&y, 0.2)?))?;
+    let mut total = Tensor::zeros((), y.dtype(), &y.device())?;
+    for leaf in &leaves {
+        // Keeps the total traced when the entry is linear.
+        total = total.add(&leaf.mul_scalar(0.0)?.sum_all()?)?;
+        let gradient = first.wrt_input(leaf)?;
+        total = total.add(&gradient.mul(&weights(&gradient, 1.0)?)?.sum_all()?)?;
+    }
+    let second = total.backward()?;
+    let mut outcome = run(entry, inputs, 1.0)?;
+    for leaf in &leaves {
+        outcome.push(to_f64_vec(&second.wrt_input(leaf)?)?);
+    }
+    Ok(outcome)
+}
+
+/// Weights of the shape of `like` with no symmetry for an error to hide behind,
+/// in values every float dtype holds.
+fn weights(like: &Tensor, phase: f64) -> Result<Tensor> {
+    let values: Vec<f64> = (0..like.num_elements())
+        .map(|i| narrowed(DType::BF16, (1.3 * i as f64 + phase).cos() + 0.4))
+        .collect();
+    from_f64_vec(&values, like)
+}
+
+/// How far an `F32` result may be from the `F64` one narrowed, in units in the
+/// last place of the largest element of the same output or gradient: rounding
+/// that cancels can leave little of a small element. A 1% error stays visible
+/// in any element above a thousandth of the largest. A part of which every
+/// element is below a millionth of the largest of the outcome is measured
+/// against that instead, since it is all cancellation.
+const F32_ULPS_OF_THE_LARGEST: f64 = 64.0;
+
+/// The fraction of the largest element of an outcome below which a part of it
+/// counts as zero, or for an entry that [cancels](Entry::cancels) all of it.
+fn floor(entry: &Entry) -> f64 {
+    if entry.cancels.is_some() {
+        1.0
+    } else {
+        2f64.powi(-20)
+    }
+}
+
+#[test]
+fn single_precision_is_the_double_precision_result_narrowed() {
+    check_all(|entry| {
+        let inputs = entry.inputs(1.0, DType::F64);
+        let want = run_twice(entry, &inputs)?;
+        let got = run_twice(entry, &cast(&inputs, DType::F32))?;
+        compare_with_floor(
+            &got,
+            &want,
+            DType::F32,
+            0.0,
+            F32_ULPS_OF_THE_LARGEST,
+            floor(entry),
+        )
+    });
+}
+
 /// How far a reduced-precision result of `entry` may be off, for [`compare`].
 fn reduced_tolerance(entry: &Entry) -> (f64, f64) {
     (1.0, entry.composite.map_or(0.0, |(_, ulps)| ulps))
@@ -805,7 +918,13 @@ fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
         .collect();
     check_all(|entry| {
         for &dtype in &dtypes {
-            let ulps = if dtype == DType::F32 { 2048.0 } else { 4.0 };
+            // A device rounds less exactly than the CPU, which shows most where
+            // terms cancel.
+            let ulps = match (dtype, entry.cancels) {
+                (DType::F32, None) => 64.0,
+                (DType::F32, Some(_)) => 2048.0,
+                _ => 4.0,
+            };
             let base = entry.inputs(1.0, dtype);
             let first = |value: f64| {
                 let special = with_special(&base[..1], value, 4);
