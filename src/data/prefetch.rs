@@ -312,6 +312,7 @@ mod tests {
     use crate::data::TensorDataset;
     use crate::device::Device;
     use crate::tensor::Tensor;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -431,6 +432,51 @@ mod tests {
                 .iter()
                 .all(|&first| !(3..40).contains(&first))
         );
+    }
+
+    /// Batch 0 is being built when it is skipped. Every batch is a handle on one
+    /// `Arc`, whose count says how many are alive.
+    #[test]
+    fn a_batch_skipped_while_it_is_built_is_dropped() {
+        struct Handles {
+            alive: Arc<()>,
+            started: Arc<Barrier>,
+            released: Arc<Barrier>,
+        }
+        impl Dataset for Handles {
+            type Batch = Arc<()>;
+
+            fn len(&self) -> usize {
+                4
+            }
+
+            fn batch(&self, indices: &[usize]) -> Result<Arc<()>> {
+                if indices == [0] {
+                    self.started.wait();
+                    self.released.wait();
+                }
+                Ok(Arc::clone(&self.alive))
+            }
+        }
+        let alive = Arc::new(());
+        let (started, released) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let dataset = Handles {
+            alive: Arc::clone(&alive),
+            started: Arc::clone(&started),
+            released: Arc::clone(&released),
+        };
+        let mut batches = DataLoader::new(dataset, 1).prefetch(2, 2).batches();
+        started.wait();
+        // Batches 0 and 1 are skipped, 2 and 3 taken and dropped.
+        batches.nth(2).unwrap().unwrap();
+        released.wait();
+        batches.next().unwrap().unwrap();
+        while !batches.workers.iter().all(JoinHandle::is_finished) {
+            std::thread::yield_now();
+        }
+        // Finished threads have dropped the dataset, but not what is in `ready`.
+        assert_eq!(Arc::strong_count(&alive), 1);
+        assert!(batches.next().is_none());
     }
 
     #[test]
