@@ -7,6 +7,10 @@
 //! The exception is an F32 or F64 `matmul` with at most five rows or columns,
 //! such as a matrix times a vector, which picks its kernel by memory layout.
 //! These shapes are left out below.
+//!
+//! With the `accelerate` feature every product goes to Apple's BLAS, which makes
+//! no such promise, so there is nothing to test.
+#![cfg(not(all(feature = "accelerate", target_os = "macos")))]
 
 use rstorch::persist::HostTensor;
 use rstorch::prelude::*;
