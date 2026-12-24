@@ -241,7 +241,9 @@ fn a_reduced_precision_step_peaks_well_below_an_f32_one() -> Result<()> {
             "transformer",
             transformer(DType::F32)?,
             transformer(DType::F16)?,
-            1050,
+            // 1.0.0 peaked at 1307 KiB. The weight gradients are formed in
+            // `F32`, where the CPU's matrix kernel is fast.
+            1150,
         ),
     ] {
         let kib = narrow >> 10;

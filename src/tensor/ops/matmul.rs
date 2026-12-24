@@ -40,7 +40,7 @@
 //! capture rule is satisfied trivially and no `Arc` cycle
 //! through the output node can form.
 
-use super::{gradient_from, same_device, same_dtype};
+use super::{gradient_from, same_device, same_dtype, widened};
 use crate::autograd::{Saved, record};
 use crate::backend::dispatch;
 use crate::error::{Error, Result};
@@ -186,9 +186,10 @@ fn record_matmul(out: Tensor, lhs: &Tensor, rhs: &Tensor, divisor: Option<f64>) 
             let on_cpu = g.device() == crate::Device::Cpu;
             let db = match &a {
                 // One matrix for the whole batch, the weight of a layer: the
-                // batch is more rows of a single product, which sums over them
-                // wide. A product for each member would be the largest tensor of
-                // the backward pass, and `F32`. An accelerator is faster with
+                // batch is more rows of a single product, which sums over them.
+                // A product for each member would be the largest tensor of the
+                // backward pass, and `F32`. It is formed in `F32` all the same,
+                // where the CPU has a fast kernel. An accelerator is faster with
                 // the batched product.
                 Some(a) if reduced && b_dims.len() == 2 && g.rank() > 2 && on_cpu => {
                     ctx.grad(1, || {
@@ -196,7 +197,10 @@ fn record_matmul(out: Tensor, lhs: &Tensor, rhs: &Tensor, divisor: Option<f64>) 
                             let (width, batch) = x.dims().split_last().expect("a matrix");
                             x.reshape([batch.iter().product(), *width])
                         };
-                        rows(&a.get(ctx))?.transpose(0, 1)?.matmul(&rows(g)?)
+                        widened(&rows(g)?, |g| {
+                            let a = rows(&a.get(ctx))?.to_dtype(g.dtype())?;
+                            a.transpose(0, 1)?.matmul(g)
+                        })
                     })?
                 }
                 Some(a) => ctx.grad(1, || {
