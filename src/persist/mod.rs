@@ -181,7 +181,8 @@ pub fn save_model_state<M: Module + ?Sized>(model: &M, envelope: &mut Envelope) 
 /// Missing and unexpected **model** paths follow `options`; shape and dtype
 /// mismatches are always errors. This helper selects model state from a
 /// composable envelope, ignoring its reserved optimizer section, `optim.*`
-/// tensors and the application tensors of a [`TrainState`]. Optimizer
+/// tensors and, in the file of a [`TrainState`], tensors that start with `@`.
+/// Optimizer
 /// restoration remains a separate caller operation; [`TrainState::restore`]
 /// restores both or neither.
 ///
@@ -196,21 +197,20 @@ pub fn load_model_state<M: Module + ?Sized>(
 ) -> Result<()> {
     let current = model.state_dict()?;
     reject_reserved_model_paths(current.paths(), "persist::load_model_state")?;
-    let replacements = stage_model_state(&current, model_tensors(envelope, &current), options)?;
+    let replacements = stage_model_state(&current, model_tensors(envelope), options)?;
     load_partial_state_dict(model, &replacements)
 }
 
-/// The tensors of `envelope` that are a model's, `current` being its state.
-fn model_tensors<'a>(
-    envelope: &'a Envelope,
-    current: &StateDict,
-) -> BTreeMap<String, &'a HostTensor> {
+/// The tensors of `envelope` that are a model's.
+pub(crate) fn model_tensors(envelope: &Envelope) -> BTreeMap<String, &HostTensor> {
+    // Only next to this section does an `@` mean anything. In another envelope
+    // it may be a path of a hand-written model, or a stray tensor to refuse.
+    let is_train_state = envelope.section(train_state::SECTION).is_some();
     envelope
         .tensors()
         .iter()
         .filter(|(path, _)| !reserved_optimizer_path(path))
-        // A hand-written module may use such a path; `TrainState` refuses it.
-        .filter(|(path, _)| !train_state::is_app_tensor(path) || current.contains_key(path))
+        .filter(|(path, _)| !(is_train_state && path.starts_with(train_state::RESERVED)))
         .map(|(path, tensor)| (path.clone(), tensor))
         .collect()
 }

@@ -4,9 +4,10 @@
 //! and the optimizer's `optim.*` tensors and `optimizer` section. What this
 //! module adds goes next to them:
 //!
-//! - application tensors as `@app.<name>`, and
-//! - the `train_state` section, `key=value` lines like the optimizer's. It is
-//!   always there, since having no `frozen` line says something too:
+//! - tensors whose name starts with `@`, which no path of the model may:
+//!   `@app.<name>` for the application's, `@optim.<name>` for what an optimizer
+//!   keeps beyond `optim.*`; and
+//! - the `train_state` section, `key=value` lines like the optimizer's:
 //!
 //! ```text
 //! version=1
@@ -15,39 +16,44 @@
 //! model_rng.dropout.rng=1234
 //! rng.sampler=5678
 //! ```
+//!
+//! The section is always there. It tells a file of this kind from other
+//! envelopes, where `@` means nothing, and without a `frozen` line it says that
+//! no parameter was frozen. What an envelope of another origin does not say is
+//! recorded as `frozen_unknown=1`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::nn::util::{check_rng_states, set_rng_states};
-use crate::nn::visit::{LeafMut, visit_all_mut};
-use crate::nn::{Module, ModuleExt, StateDict, load_partial_state_dict};
+use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut, visit_rngs, visit_rngs_mut};
+use crate::nn::{Module, ModuleExt, Param, StateDict, load_partial_state_dict};
 use crate::optim::{Adam, Sgd};
 use crate::persist::{
     Envelope, HostTensor, Limits, LoadOptions, model_tensors, reject_reserved_model_paths,
-    reserved_optimizer_path, save_model_state, stage_model_state,
+    save_model_state, stage_model_state,
 };
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
-const SECTION: &str = "train_state";
+pub(super) const SECTION: &str = "train_state";
 /// Version of the section's text, apart from the envelope's own.
 const ENCODING_VERSION: u64 = 1;
-/// `@` cannot start a Rust field name, so no derived module has such a path.
+/// The first character of every tensor that is neither the model's nor under
+/// `optim.`. It cannot start a Rust field name, so no derived module has such a
+/// path.
+pub(super) const RESERVED: char = '@';
 const APP_TENSOR: &str = "@app.";
+const OPTIM_TENSOR: &str = "@optim.";
 
 const COUNTER: &str = "counter.";
 const FROZEN: &str = "frozen.";
+const FROZEN_UNKNOWN: &str = "frozen_unknown";
 const MODEL_RNG: &str = "model_rng.";
 const RNG: &str = "rng.";
-
-/// Whether `path` is a tensor that [`TrainState::with_tensor`] stored.
-pub(super) fn is_app_tensor(path: &str) -> bool {
-    path.starts_with(APP_TENSOR)
-}
 
 /// An optimizer whose state a [`TrainState`] can save and restore.
 ///
@@ -56,12 +62,19 @@ pub(super) fn is_app_tensor(path: &str) -> bool {
 /// `examples/custom_optimizer.rs` does), or for an enum that chooses between
 /// several.
 ///
+/// # What to write
+///
+/// Put tensors under `optim.` or `@optim.` and everything else into a section.
+/// Check on loading that the file is yours, since it may come from a run with
+/// another optimizer: write a kind and a version, and refuse any other. Save the
+/// hyperparameters too, or a resumed run uses those it was built with.
+///
 /// # Wrapping another optimizer
 ///
-/// `Sgd` and `Adam` own the `optimizer` section and refuse `optim.*` tensors
-/// they do not know, except those under `optim.@`. So an optimizer that builds
-/// on one of them calls its `save_state` first, then adds tensors under
-/// `optim.@` and, for anything else, a section with a name of its own:
+/// `Sgd` and `Adam` own the `optimizer` section and refuse any `optim.*` tensor
+/// they do not know. So an optimizer that builds on one of them keeps its own
+/// tensors under `@optim.`, where they never look, and anything else in a
+/// section with a name of its own:
 ///
 /// ```
 /// use rstorch::persist::{Envelope, HostTensor, OptimizerState, TrainState};
@@ -75,18 +88,19 @@ pub(super) fn is_app_tensor(path: &str) -> bool {
 ///
 /// impl OptimizerState for Averaged {
 ///     fn save_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
-///         self.adam.save_state(model, envelope)?;
-///         envelope.insert_tensor("optim.@average", HostTensor::from_tensor(&self.average)?);
+///         // Spelled like this it also refuses a model that `adam` did not train.
+///         OptimizerState::save_state(&self.adam, model, envelope)?;
+///         envelope.insert_tensor("@optim.average", HostTensor::from_tensor(&self.average)?);
 ///         Ok(())
 ///     }
 ///
 ///     fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
 ///         let average = envelope
-///             .tensor("optim.@average")
-///             .ok_or_else(|| Error::persistence("no `optim.@average`"))?
+///             .tensor("@optim.average")
+///             .ok_or_else(|| Error::persistence("no `@optim.average`"))?
 ///             .to_tensor(&self.average.device())?;
 ///         if average.dims() != self.average.dims() {
-///             return Err(Error::persistence("`optim.@average` has another shape"));
+///             return Err(Error::persistence("`@optim.average` has another shape"));
 ///         }
 ///         // Last, because it changes `adam` if it succeeds.
 ///         self.adam.load_state(model, envelope)?;
@@ -117,22 +131,24 @@ pub trait OptimizerState {
     /// Write this optimizer's state into `envelope`, naming parameters by their
     /// path in `model`.
     ///
-    /// Tensors go under `optim.`, which no model path may use, and everything
-    /// else into the `optimizer` section, or into another one when wrapping an
-    /// optimizer that has it.
+    /// Tensors go under `optim.` or `@optim.`, neither of which a model may use,
+    /// and everything else into the `optimizer` section, or another one but
+    /// `train_state`. [`TrainState::new`] refuses anything else.
     ///
     /// # Errors
     ///
-    /// Implementation-defined.
+    /// Implementation-defined. `Sgd` and `Adam` refuse a `model` that lacks a
+    /// parameter they have state for, which their own `save_state` methods leave
+    /// out.
     fn save_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()>;
 
     /// Replace this optimizer's state by what
     /// [`save_state`](Self::save_state) wrote.
     ///
     /// All or nothing: check everything first, and on an error leave the state
-    /// as it was. The saved values are not in `model` yet at this point, so use
-    /// its parameters for their paths, shapes, dtypes, devices and identities
-    /// only.
+    /// as it was. [`TrainState::restore`] calls this last, when `model` already
+    /// holds the saved values and frozen parameters, and takes those back if
+    /// this fails.
     ///
     /// # Errors
     ///
@@ -145,6 +161,7 @@ macro_rules! impl_optimizer_state {
     ($($optimizer:ty),*) => {$(
         impl OptimizerState for $optimizer {
             fn save_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+                self.engine.check_trained(model)?;
                 <$optimizer>::save_state(self, model, envelope)
             }
 
@@ -170,19 +187,18 @@ impl_optimizer_state!(Sgd, Adam);
 ///   carried recurrent state or averaged weights, and counters.
 ///
 /// A resumed run then computes the same losses and weights as an uninterrupted
-/// one, bit for bit where the device is deterministic. The CPU is, for a given
-/// build and thread count. Metal is not: it adds up some gradients in an order
-/// that varies, so two runs drift apart whether or not one was interrupted.
+/// one, bit for bit on the CPU with a given build and thread count. Metal adds
+/// up some gradients in an order that varies, so there two runs drift apart
+/// whether or not one was interrupted.
 ///
-/// What is code has to be the same again: the architecture, the optimizer's
-/// parameter groups, the data and its seeds. A
+/// What is code has to be the same again: see below. A
 /// [`DataLoader`](crate::data::DataLoader) has no state of its own. Save the
 /// epoch and the number of batches done as counters, and continue with
 /// [`batches_from`](crate::data::DataLoader::batches_from).
 ///
 /// # What makes a resume inexact
 ///
-/// Nothing reports these:
+/// Nothing reports these. About the program that saves:
 ///
 /// - An [`Rng`] in a layer of your own whose field is marked `#[module(skip)]`,
 ///   which was the only way to have one before. Mark it `#[module(rng)]`
@@ -190,6 +206,27 @@ impl_optimizer_state!(Sgd, Adam);
 /// - Saving in the middle of accumulating gradients. [`Grads`](crate::Grads) are
 ///   not saved, so save between two optimizer steps.
 /// - A generator, tensor or counter of the application that was not added.
+///
+/// About the program that restores, whose configuration is not in the file:
+///
+/// - Other optimizer groups, another positive dropout probability, another
+///   activation, other data or other seeds for it.
+/// - A parameter that became a buffer of the same path and shape, or the
+///   reverse.
+/// - Parameters created in another order, if the run uses
+///   [`Grads::clip_norm`](crate::Grads::clip_norm), whose sum is taken in that
+///   order. Replacing a `Param` in the middle of the saved run, instead of its
+///   value with [`Param::set`](crate::nn::Param::set), and building layers on
+///   several threads at once change the order as well.
+///
+/// About memory layout: a restored tensor is always dense. If the model held a
+/// transposed or narrowed view, that makes no difference to the CPU kernels
+/// (`tests/layout.rs` compares them), with one exception. An F32 or F64 `matmul`
+/// with at most five rows or columns picks its kernel by layout. The
+/// `accelerate` feature makes no promise at all. Parameters are dense after
+/// their first update, so this concerns buffers, frozen parameters and tensors
+/// carried between steps. Restoring a state once before the first step makes
+/// everything in the model dense from the start.
 ///
 /// # Several models
 ///
@@ -245,14 +282,15 @@ impl_optimizer_state!(Sgd, Adam);
 ///
 /// # The file
 ///
-/// It is an [`Envelope`] with one more section, `train_state`, and the
-/// application's tensors under `@app.`. So
+/// It is an [`Envelope`] with one more section, `train_state`. Tensors of the
+/// application are named `@app.<name>`, and an optimizer may add
+/// `@optim.<name>`. So no path of the model may start with `@`.
 /// [`load_checkpoint`](crate::persist::load_checkpoint) can also load just the
-/// model from it, for evaluation.
+/// model from the file, for evaluation.
 ///
 /// rstorch 1.0.0 loads the model and the optimizer from such a file and ignores
-/// the section. Application tensors are the exception: it takes them for tensors
-/// of another model and refuses the file, unless told to
+/// the section. Tensors with an `@` are the exception: it takes them for tensors
+/// of another model and refuses to load the model, unless told to
 /// [allow unexpected ones](LoadOptions::allow_unexpected).
 ///
 /// Models of the `typed` API have separate checkpoint functions, which do not
@@ -270,22 +308,32 @@ impl TrainState {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArg`] for a malformed module walk or a path that cannot
-    /// be stored, any error of the optimizer's `save_state`, or a failed
-    /// transfer from the device.
+    /// [`Error::InvalidArg`] for a malformed module walk, a path that cannot be
+    /// stored, such as one that starts with `@`, or an optimizer with state for
+    /// parameters that `model` does not have. Any error of the optimizer's
+    /// `save_state`, or a failed transfer from the device.
     pub fn new(model: &dyn Module, optimizer: &dyn OptimizerState) -> Result<TrainState> {
         const OP: &str = "TrainState::new";
+        let state = model.state_dict()?;
+        reject_reserved_paths(state.paths(), OP)?;
         let mut envelope = Envelope::new();
         optimizer.save_state(model, &mut envelope)?;
         let mut tensors = envelope.tensors().keys();
-        if let Some(path) = tensors.find(|path| !reserved_optimizer_path(path)) {
+        if let Some(path) = tensors.find(|path| !is_optimizer_tensor(path)) {
             return Err(Error::invalid_arg(
                 OP,
-                format!("the optimizer saved a tensor `{path}` outside of `optim.*`"),
+                format!(
+                    "the optimizer saved a tensor `{path}` outside of `optim.*` and `@optim.*`"
+                ),
+            ));
+        }
+        if envelope.section(SECTION).is_some() {
+            return Err(Error::invalid_arg(
+                OP,
+                format!("the optimizer saved a section `{SECTION}`, which is reserved"),
             ));
         }
         save_model_state(model, &mut envelope)?;
-        reject_app_paths(envelope.tensors().keys().map(String::as_str), OP)?;
 
         let mut entries = BTreeMap::new();
         for (path, state) in model.rng_states()? {
@@ -373,19 +421,42 @@ impl TrainState {
     /// A checkpoint put together with [`save_model_state`] and an optimizer's
     /// `save_state` loads as well, though it says nothing about random streams
     /// or frozen parameters. [`restore`](Self::restore) refuses it for a model
-    /// that has any.
+    /// that has any. Extending or saving the loaded state does not change that:
+    /// it stays unknown which parameters were frozen.
     ///
     /// # Errors
     ///
     /// As [`Envelope::load`], and [`Error::Persistence`] if the `train_state`
-    /// section is malformed or from a later version of the crate.
+    /// section is malformed or from a later version of the crate, or if a
+    /// tensor starts with `@` that such a file cannot have.
     pub fn load(path: impl AsRef<Path>, limits: &Limits) -> Result<TrainState> {
         let envelope = Envelope::load(path, limits)?;
-        let entries = match envelope.section(SECTION) {
-            Some(text) => parse(text)?,
-            None => BTreeMap::new(),
+        let section = envelope.section(SECTION);
+        let is_known = |path: &str| {
+            let name = path.strip_prefix(APP_TENSOR);
+            name.or_else(|| path.strip_prefix(OPTIM_TENSOR))
+                .is_some_and(is_valid_name)
         };
-        Ok(TrainState { envelope, entries })
+        let mut reserved = envelope
+            .tensors()
+            .keys()
+            .filter(|path| path.starts_with(RESERVED));
+        if let Some(path) = reserved.find(|path| section.is_none() || !is_known(path)) {
+            return Err(Error::persistence(format!(
+                "unexpected tensor `{path}` in file: names with `{RESERVED}` are only for \
+                 `{APP_TENSOR}<name>` and `{OPTIM_TENSOR}<name>` next to a `{SECTION}` section"
+            )));
+        }
+        match section {
+            Some(text) => {
+                let entries = parse(text)?;
+                Ok(TrainState { envelope, entries })
+            }
+            None => {
+                let entries = BTreeMap::from([(FROZEN_UNKNOWN.to_owned(), 1)]);
+                TrainState { envelope, entries }.record()
+            }
+        }
     }
 
     /// Put the saved state into `model` and `optimizer`, which have to be built
@@ -404,9 +475,9 @@ impl TrainState {
     /// [`Error::Persistence`] or [`Error::InvalidArg`], naming the path, if a
     /// tensor, random stream or frozen parameter is missing on either side, or a
     /// shape or dtype differs. The same if one of `model`'s parameters is frozen
-    /// and the file was not written by [`save`](Self::save), so that it does not
-    /// say which ones were. Also any error of the optimizer's `load_state`, or a
-    /// failed transfer to the device.
+    /// and the file does not say which ones were, because a `TrainState` did not
+    /// write it. Also any error of the optimizer's `load_state`, or a failed
+    /// transfer to the device.
     pub fn restore(
         &self,
         model: &mut dyn Module,
@@ -416,41 +487,36 @@ impl TrainState {
         let strict = LoadOptions::strict();
         let current = model.state_dict()?;
         reject_reserved_model_paths(current.paths(), OP)?;
-        reject_app_paths(current.paths(), OP)?;
-        let values = stage_model_state(&current, model_tensors(&self.envelope, &current), &strict)?;
+        reject_reserved_paths(current.paths(), OP)?;
+        let values = stage_model_state(&current, model_tensors(&self.envelope), &strict)?;
         let rngs = self
             .entries_under(MODEL_RNG)
             .map(|(path, state)| (path.to_owned(), state))
             .collect();
         check_rng_states(model, &rngs, &strict)?;
         let frozen = self.check_frozen(model)?;
-        // Writes nothing, but finds out whether the mutable walk would accept
-        // the values, while the optimizer is still untouched.
-        load_partial_state_dict(model, &StateDict::new())?;
 
-        optimizer.load_state(model, &self.envelope)?;
-        load_partial_state_dict(model, &values)?;
-        set_rng_states(model, &rngs);
-        visit_all_mut(model, &mut |path, leaf| {
-            if let LeafMut::Param(param) = leaf {
-                if frozen.contains(path) {
-                    param.freeze();
-                } else {
-                    param.unfreeze();
-                }
-            }
-        });
-        Ok(())
+        // The optimizer comes last, because only it cannot be put back. That
+        // also lets it check its state against the parameters as they were
+        // saved, frozen or not.
+        let before = Snapshot::of(model);
+        let restored = load_values(model, &values, &rngs, &frozen)
+            .and_then(|()| before.check_walk(model))
+            .and_then(|()| optimizer.load_state(model, &self.envelope));
+        if restored.is_err() {
+            before.put_back(model);
+        }
+        restored
     }
 
     /// The paths that were frozen, all of which `model` has.
     fn check_frozen(&self, model: &dyn Module) -> Result<BTreeSet<&str>> {
         let frozen: BTreeSet<&str> = self.entries_under(FROZEN).map(|(path, _)| path).collect();
-        let recorded = self.envelope.section(SECTION).is_some();
-        let mut unknown = frozen.clone();
+        let is_unknown = self.entries.contains_key(FROZEN_UNKNOWN);
+        let mut absent = frozen.clone();
         model.for_each_param(&mut |path, param| {
-            unknown.remove(path);
-            if param.is_frozen() && !recorded {
+            absent.remove(path);
+            if param.is_frozen() && is_unknown {
                 return Err(Error::persistence(format!(
                     "the checkpoint does not record frozen parameters, but `{path}` is frozen; \
                      unfreeze it before restoring, and freeze it afterwards if the saved run \
@@ -459,7 +525,7 @@ impl TrainState {
             }
             Ok(())
         })?;
-        match unknown.first() {
+        match absent.first() {
             Some(path) => Err(Error::persistence(format!(
                 "the checkpoint has a frozen parameter `{path}`, which this model does not have"
             ))),
@@ -516,27 +582,161 @@ fn missing(what: &str, name: &str) -> Error {
     Error::persistence(format!("the checkpoint has no {what} `{name}`"))
 }
 
-/// Names become part of a `key=value` line.
-fn check_name(op: &'static str, name: &str) -> Result<()> {
-    if name.is_empty() || name.contains(['=', '\n', '\r']) {
-        return Err(Error::invalid_arg(
-            op,
-            format!("{name:?} cannot name a saved value: it is empty or has `=` or a line break"),
-        ));
-    }
+/// Set the parts of `model` that were checked already. An error can leave some of
+/// them set.
+fn load_values(
+    model: &mut dyn Module,
+    values: &StateDict,
+    rngs: &BTreeMap<String, u64>,
+    frozen: &BTreeSet<&str>,
+) -> Result<()> {
+    load_partial_state_dict(model, values)?;
+    set_rng_states(model, rngs);
+    visit_all_mut(model, &mut |path, leaf| {
+        if let LeafMut::Param(param) = leaf {
+            set_frozen(param, frozen.contains(path));
+        }
+    });
     Ok(())
 }
 
-fn reject_app_paths<'a>(mut paths: impl Iterator<Item = &'a str>, op: &'static str) -> Result<()> {
-    match paths.find(|path| is_app_tensor(path)) {
+fn set_frozen(param: &mut Param, frozen: bool) {
+    if frozen {
+        param.freeze();
+    } else {
+        param.unfreeze();
+    }
+}
+
+/// Everything [`TrainState::restore`] changes in a model, by the address of the
+/// field that holds it. Paths would not do: a hand-written module may name its
+/// leaves by a value it holds, which is one of the things that change.
+struct Snapshot {
+    params: HashMap<usize, (Tensor, bool)>,
+    buffers: HashMap<usize, Tensor>,
+    rngs: HashMap<usize, Rng>,
+    /// The path and address of every leaf and stream, in walk order.
+    walk: Vec<(String, usize)>,
+}
+
+fn address<T>(field: &T) -> usize {
+    std::ptr::from_ref(field) as usize
+}
+
+impl Snapshot {
+    fn of(model: &dyn Module) -> Snapshot {
+        let mut snapshot = Snapshot {
+            params: HashMap::new(),
+            buffers: HashMap::new(),
+            rngs: HashMap::new(),
+            walk: walk(model),
+        };
+        visit_all(model, &mut |_, leaf| match leaf {
+            Leaf::Param(p) => {
+                let held = (p.value().clone(), p.is_frozen());
+                snapshot.params.insert(address(p), held);
+            }
+            Leaf::Buffer(t) => {
+                snapshot.buffers.insert(address(t), t.clone());
+            }
+        });
+        visit_rngs(model, &mut |_, rng| {
+            snapshot.rngs.insert(address(rng), rng.clone());
+        });
+        snapshot
+    }
+
+    /// Refuse a model that names its leaves differently now that it holds the
+    /// saved values: they went to where the names were before.
+    fn check_walk(&self, model: &dyn Module) -> Result<()> {
+        if walk(model) == self.walk {
+            return Ok(());
+        }
+        Err(Error::invalid_arg(
+            "TrainState::restore",
+            "the paths of the module's leaves depend on the values it holds; build it with the \
+             values that decide them as they were in the saved run",
+        ))
+    }
+
+    fn put_back(&self, model: &mut dyn Module) {
+        // Twice, for a module whose walk depends on its values: the first pass
+        // may miss some leaves, but it restores the walk that reaches them.
+        for _ in 0..2 {
+            visit_all_mut(model, &mut |_, leaf| match leaf {
+                LeafMut::Param(p) => {
+                    if let Some((value, frozen)) = self.params.get(&address(p)) {
+                        // Fails for another shape only, and this is its own.
+                        let _ = p.set(value.clone());
+                        set_frozen(p, *frozen);
+                    }
+                }
+                LeafMut::Buffer(t) => {
+                    if let Some(value) = self.buffers.get(&address(t)) {
+                        *t = value.clone();
+                    }
+                }
+            });
+            visit_rngs_mut(model, &mut |_, rng| {
+                if let Some(state) = self.rngs.get(&address(rng)) {
+                    *rng = state.clone();
+                }
+            });
+        }
+    }
+}
+
+fn walk(model: &dyn Module) -> Vec<(String, usize)> {
+    let mut walk = Vec::new();
+    visit_all(model, &mut |path, leaf| {
+        let address = match leaf {
+            Leaf::Param(p) => address(p),
+            Leaf::Buffer(t) => address(t),
+        };
+        walk.push((path.to_owned(), address));
+    });
+    visit_rngs(model, &mut |path, rng| {
+        walk.push((path.to_owned(), address(rng)));
+    });
+    walk
+}
+
+/// Names become part of a `key=value` line, and nobody can ask for an empty one.
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\n', '\r'])
+}
+
+fn check_name(op: &'static str, name: &str) -> Result<()> {
+    if is_valid_name(name) {
+        return Ok(());
+    }
+    Err(Error::invalid_arg(
+        op,
+        format!("{name:?} cannot name a saved value: it is empty or has `=` or a line break"),
+    ))
+}
+
+fn is_optimizer_tensor(path: &str) -> bool {
+    let name = path.strip_prefix("optim.");
+    name.or_else(|| path.strip_prefix(OPTIM_TENSOR))
+        .is_some_and(is_valid_name)
+}
+
+fn reject_reserved_paths<'a>(
+    mut paths: impl Iterator<Item = &'a str>,
+    op: &'static str,
+) -> Result<()> {
+    match paths.find(|path| path.starts_with(RESERVED)) {
         Some(path) => Err(Error::invalid_arg(
             op,
-            format!("model path `{path}` conflicts with the application tensors, `{APP_TENSOR}*`"),
+            format!("model path `{path}` starts with `{RESERVED}`, which is reserved here"),
         )),
         None => Ok(()),
     }
 }
 
+/// Reads what [`TrainState::record`] writes, and refuses everything else:
+/// ignoring an entry would resume a run that differs from the saved one.
 fn parse(text: &str) -> Result<BTreeMap<String, u64>> {
     let mut entries = BTreeMap::new();
     for line in text.lines() {
@@ -557,18 +757,25 @@ fn parse(text: &str) -> Result<BTreeMap<String, u64>> {
             )));
         }
     }
-    // Ignoring an entry would resume a run that differs from the saved one.
-    let known = |key: &str| {
-        [COUNTER, FROZEN, MODEL_RNG, RNG]
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
+    let is_known = |key: &str, value: u64| {
+        let named = |prefix| key.strip_prefix(prefix).is_some_and(is_valid_name);
+        if key == FROZEN_UNKNOWN || named(FROZEN) {
+            return value == 1;
+        }
+        named(COUNTER) || named(MODEL_RNG) || named(RNG)
     };
-    match entries.keys().find(|key| !known(key)) {
-        Some(key) => Err(Error::persistence(format!(
-            "unknown `{SECTION}` key `{key}`"
-        ))),
-        None => Ok(entries),
+    if let Some((key, value)) = entries.iter().find(|&(key, &value)| !is_known(key, value)) {
+        return Err(Error::persistence(format!(
+            "unknown `{SECTION}` entry `{key}={value}`"
+        )));
     }
+    let has_frozen = entries.keys().any(|key| key.starts_with(FROZEN));
+    if has_frozen && entries.contains_key(FROZEN_UNKNOWN) {
+        return Err(Error::persistence(format!(
+            "`{SECTION}` section has frozen parameters and says they are unknown"
+        )));
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::dtype::DType;
 use crate::nn::{Dropout, Forward, Linear, Mode, Param, Visitor, VisitorMut};
@@ -48,13 +50,24 @@ fn snapshot(model: &dyn Module, optimizer: &dyn OptimizerState) -> Envelope {
     TrainState::new(model, optimizer).unwrap().envelope
 }
 
-/// `state` as a file with some lines of its section replaced.
-fn edited(state: &TrainState, edit: impl Fn(&str) -> String) -> Result<TrainState> {
+/// `envelope` as a file.
+fn file(envelope: &Envelope) -> Result<TrainState> {
+    static FILES: AtomicUsize = AtomicUsize::new(0);
+    let number = FILES.fetch_add(1, Ordering::Relaxed);
+    let name = format!("rstorch-train-state-{}-{number}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    envelope.save(&path, &Limits::defaults())?;
+    let loaded = TrainState::load(&path, &Limits::defaults());
+    std::fs::remove_file(&path)?;
+    loaded
+}
+
+/// `state` as a file with some lines of its `section` replaced.
+fn edited(state: &TrainState, section: &str, edit: impl Fn(&str) -> String) -> Result<TrainState> {
     let mut envelope = state.envelope.clone();
-    let text = edit(envelope.section(SECTION).unwrap());
-    let entries = parse(&text)?;
-    envelope.set_section(SECTION, text)?;
-    Ok(TrainState { envelope, entries })
+    let text = edit(envelope.section(section).unwrap());
+    envelope.set_section(section, text)?;
+    file(&envelope)
 }
 
 #[test]
@@ -135,15 +148,18 @@ fn a_rejected_restore_changes_nothing() {
         ("head.bias.m", bad_moment),
         (
             "missing the state of random stream `noise`",
-            edited(&good, |text| text.replace("model_rng.noise=", "rng.noise=")).unwrap(),
+            edited(&good, SECTION, |text| {
+                text.replace("model_rng.noise=", "rng.noise=")
+            })
+            .unwrap(),
         ),
         (
             "unexpected random stream `other`",
-            edited(&good, |text| format!("{text}model_rng.other=1\n")).unwrap(),
+            edited(&good, SECTION, |text| format!("{text}model_rng.other=1\n")).unwrap(),
         ),
         (
             "frozen parameter `gone`",
-            edited(&good, |text| format!("{text}frozen.gone=1\n")).unwrap(),
+            edited(&good, SECTION, |text| format!("{text}frozen.gone=1\n")).unwrap(),
         ),
     ];
     let (mut target, mut target_optimizer) = trained(1);
@@ -179,20 +195,22 @@ fn a_saved_state_always_says_which_parameters_were_frozen() {
     state.restore(&mut model, &mut optimizer).unwrap();
     assert_eq!(model.num_trainable_params(), model.num_params());
 
-    // The older functions write the same tensors, but not that.
+    // The older functions write the same tensors, but not that. Nothing done to
+    // the loaded state turns "unknown" into "none".
     let mut envelope = Envelope::new();
     save_model_state(&model, &mut envelope).unwrap();
     optimizer.save_state(&model, &mut envelope).unwrap();
     assert_eq!(state.envelope.tensors(), envelope.tensors());
-    let older = TrainState {
-        envelope,
-        entries: BTreeMap::new(),
-    };
-    older.restore(&mut model, &mut optimizer).unwrap();
-    model.freeze(&mut |path| path == "bias");
-    let error = older.restore(&mut model, &mut optimizer).unwrap_err();
-    assert!(error.to_string().contains("`bias` is frozen"), "{error}");
-    assert!(model.bias().unwrap().is_frozen());
+    let older = file(&envelope).unwrap();
+    let extended = older.clone().with_counter("epoch", 3).unwrap();
+    for older in [&older, &extended, &file(&extended.envelope).unwrap()] {
+        model.unfreeze(&mut |_| true);
+        older.restore(&mut model, &mut optimizer).unwrap();
+        model.freeze(&mut |path| path == "bias");
+        let error = older.restore(&mut model, &mut optimizer).unwrap_err();
+        assert!(error.to_string().contains("`bias` is frozen"), "{error}");
+        assert!(model.bias().unwrap().is_frozen());
+    }
 }
 
 #[test]
@@ -206,8 +224,17 @@ fn malformed_sections_and_names_are_rejected() {
         ("duplicate", "version=1\ncounter.a=1\ncounter.a=1\n"),
         ("malformed", "version=1\ncounter.a\n"),
         ("malformed", "version=1\ncounter.a=-1\n"),
+        ("unknown", "version=1\ncounter.=1\n"),
+        ("unknown", "version=1\nrng.=1\n"),
+        ("unknown", "version=1\nfrozen.=1\n"),
+        ("unknown", "version=1\nfrozen.head.bias=0\n"),
+        ("unknown", "version=1\nfrozen_unknown=0\n"),
+        (
+            "unknown",
+            "version=1\nfrozen_unknown=1\nfrozen.head.bias=1\n",
+        ),
     ] {
-        let error = edited(&state, |_| text.to_owned()).unwrap_err();
+        let error = edited(&state, SECTION, |_| text.to_owned()).unwrap_err();
         assert!(error.to_string().contains(expected), "{text}: {error}");
     }
     for name in ["", "a=b", "a\nb"] {
@@ -222,34 +249,192 @@ fn malformed_sections_and_names_are_rejected() {
     }
 }
 
-/// A hand-written module that uses a path of the application tensors.
-struct Odd(Param);
+/// A hand-written module with one parameter of any path.
+struct Odd(&'static str, Param);
 
 impl Module for Odd {
     fn visit(&self, v: &mut Visitor) {
-        v.param("@app.w", &self.0);
+        v.param(self.0, &self.1);
     }
 
     fn visit_mut(&mut self, v: &mut VisitorMut) {
-        v.param("@app.w", &mut self.0);
+        v.param(self.0, &mut self.1);
+    }
+}
+
+fn full(value: f64) -> Tensor {
+    Tensor::full([1], value, DType::F32, &CPU).unwrap()
+}
+
+fn odd(path: &'static str, value: f64) -> Odd {
+    Odd(path, Param::new(full(value)))
+}
+
+#[test]
+fn an_at_sign_is_reserved_in_these_files_and_nowhere_else() {
+    let strict = LoadOptions::strict();
+    let host = HostTensor::from_tensor(&full(8.0)).unwrap();
+    for path in ["@app.w", "@ema"] {
+        let error = TrainState::new(&odd(path, 1.0), &Sgd::new(0.1)).unwrap_err();
+        assert!(error.to_string().contains(path), "{error}");
+        // The model-only functions accept such a model, as they always have.
+        let mut envelope = Envelope::new();
+        save_model_state(&odd(path, 1.0), &mut envelope).unwrap();
+        let mut target = odd(path, 0.0);
+        crate::persist::load_model_state(&mut target, &envelope, &strict).unwrap();
+        assert_eq!(target.1.value().item().unwrap(), 1.0);
+        // As a training file it has an owner for the tensor that nobody named.
+        assert!(file(&envelope).is_err());
+    }
+
+    let state = TrainState::new(&odd("w", 1.0), &Sgd::new(0.1)).unwrap();
+    let state = state.with_tensor("extra", &full(8.0)).unwrap();
+    let load = |target: &mut Odd, envelope: &Envelope| {
+        crate::persist::load_model_state(target, envelope, &strict)
+    };
+    load(&mut odd("w", 0.0), &state.envelope).unwrap();
+    // An application tensor never becomes a parameter,
+    assert!(load(&mut odd("@app.extra", 0.0), &state.envelope).is_err());
+    let mut target = odd("@app.extra", 0.0);
+    assert!(state.restore(&mut target, &mut Sgd::new(0.1)).is_err());
+    // and in another envelope it is as unexpected as any other tensor.
+    let mut plain = Envelope::new();
+    save_model_state(&odd("w", 1.0), &mut plain).unwrap();
+    plain.insert_tensor("@app.extra", host.clone());
+    assert!(load(&mut odd("w", 0.0), &plain).is_err());
+
+    for path in ["@app.", "@optim.", "@other.x", "@app.a=b"] {
+        let mut envelope = state.envelope.clone();
+        envelope.insert_tensor(path, host.clone());
+        let error = file(&envelope).unwrap_err();
+        assert!(error.to_string().contains(path), "{error}");
     }
 }
 
 #[test]
-fn a_model_path_among_the_application_tensors_is_refused_here_only() {
-    let odd = |value| {
-        Odd(Param::new(
-            Tensor::full([1], value, DType::F32, &CPU).unwrap(),
-        ))
-    };
-    let error = TrainState::new(&odd(1.0), &Sgd::new(0.1)).unwrap_err();
-    assert!(error.to_string().contains("@app.w"), "{error}");
-    // The model-only functions accept it, as they always have.
+fn an_optimizer_of_another_model_is_refused() {
+    let (model, optimizer) = trained(0);
+    let error = TrainState::new(&net(0, 0.5), &optimizer).unwrap_err();
+    assert!(
+        error.to_string().contains("trained another model"),
+        "{error}"
+    );
+    TrainState::new(&model, &optimizer).unwrap();
+
+    // The remedy the message gives for a parameter that was replaced.
+    let (mut model, mut optimizer) = (model, optimizer);
+    model.head = net(1, 0.5).head;
+    assert!(TrainState::new(&model, &optimizer).is_err());
     let mut envelope = Envelope::new();
-    save_model_state(&odd(1.0), &mut envelope).unwrap();
-    let mut target = odd(0.0);
-    crate::persist::load_model_state(&mut target, &envelope, &LoadOptions::strict()).unwrap();
-    assert_eq!(target.0.value().to_vec::<f32>().unwrap(), [1.0]);
+    optimizer.save_state(&model, &mut envelope).unwrap();
+    optimizer.load_state(&model, &envelope).unwrap();
+    TrainState::new(&model, &optimizer).unwrap();
+    assert_eq!(optimizer.steps(), 1);
+}
+
+/// Mixed precision with the F32 half frozen, where an epsilon that only F64 can
+/// represent is fine.
+#[test]
+fn an_optimizer_is_checked_against_the_saved_frozen_set() {
+    let build = || {
+        let wide = full(1.0).to_dtype(DType::F64).unwrap();
+        let model = Pair {
+            a: Param::new(wide),
+            b: Param::new(full(3.0)),
+        };
+        (model, Adam::new(0.1).eps(1e-50))
+    };
+    let (mut model, mut optimizer) = build();
+    model.b.freeze();
+    let loss = model.a.get(Mode::TRAIN);
+    optimizer
+        .step(&mut model, loss.backward().unwrap())
+        .unwrap();
+    let state = TrainState::new(&model, &optimizer).unwrap();
+    let (mut resumed, mut resumed_optimizer) = build();
+    state.restore(&mut resumed, &mut resumed_optimizer).unwrap();
+    assert_eq!(snapshot(&resumed, &resumed_optimizer), state.envelope);
+
+    // The reverse: freezing the target does not hide a bad learning rate.
+    let (mut model, mut optimizer) = trained(0);
+    let state = TrainState::new(&model, &optimizer).unwrap();
+    let bad = edited(&state, "optimizer", |text| {
+        text.replace("hyper.lr=0.1\n", "hyper.lr=-1\n")
+    })
+    .unwrap();
+    assert_ne!(bad, state);
+    model.freeze(&mut |_| true);
+    let before = snapshot(&model, &optimizer);
+    assert!(bad.restore(&mut model, &mut optimizer).is_err());
+    assert_eq!(snapshot(&model, &optimizer), before);
+}
+
+#[derive(crate::Module)]
+struct Pair {
+    a: Param,
+    b: Param,
+}
+
+/// Names its parameters by the value of a buffer, which it visits first or last.
+struct Switch {
+    active: Tensor,
+    left: Param,
+    right: Param,
+    active_first: bool,
+}
+
+fn switch(active: f64, active_first: bool) -> Switch {
+    Switch {
+        active: full(active),
+        left: Param::new(full(active + 1.0)),
+        right: Param::new(full(active + 2.0)),
+        active_first,
+    }
+}
+
+impl Module for Switch {
+    fn visit(&self, v: &mut Visitor) {
+        let is_left = self.active.item().unwrap() == 0.0;
+        if self.active_first {
+            v.buffer("active", &self.active);
+        }
+        v.param(if is_left { "current" } else { "other" }, &self.left);
+        v.param(if is_left { "other" } else { "current" }, &self.right);
+        if !self.active_first {
+            v.buffer("active", &self.active);
+        }
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        if self.active_first {
+            v.buffer("active", &mut self.active);
+        }
+        let is_left = self.active.item().unwrap() == 0.0;
+        v.param(if is_left { "current" } else { "other" }, &mut self.left);
+        v.param(if is_left { "other" } else { "current" }, &mut self.right);
+        if !self.active_first {
+            v.buffer("active", &mut self.active);
+        }
+    }
+}
+
+#[test]
+fn values_that_rename_leaves_are_refused_with_everything_put_back() {
+    for active_first in [true, false] {
+        let saved = TrainState::new(&switch(1.0, active_first), &Adam::new(0.2)).unwrap();
+        let mut model = switch(0.0, active_first);
+        model.right.freeze();
+        let mut optimizer = Adam::new(0.8);
+        let before = snapshot(&model, &optimizer);
+        assert!(saved.restore(&mut model, &mut optimizer).is_err());
+        assert_eq!(snapshot(&model, &optimizer), before);
+        assert_eq!(model.left.value().item().unwrap(), 1.0);
+
+        // Built the way it was saved, it restores.
+        let mut model = switch(1.0, active_first);
+        saved.restore(&mut model, &mut optimizer).unwrap();
+        assert_eq!(snapshot(&model, &optimizer), saved.envelope);
+    }
 }
 
 /// An optimizer from outside the crate: one tensor and no `optimizer` section.
@@ -277,16 +462,48 @@ impl OptimizerState for Custom {
 fn a_custom_optimizer_is_restored_and_kept_to_its_namespace() {
     let custom = |key, value| Custom {
         key,
-        average: Tensor::full([1], value, DType::F32, &CPU).unwrap(),
+        average: full(value),
     };
     let mut model = net(0, 0.5);
-    let state = TrainState::new(&model, &custom("optim.average", 3.0)).unwrap();
-    let mut resumed = custom("optim.average", 0.0);
-    state.restore(&mut model, &mut resumed).unwrap();
-    assert_eq!(resumed.average.to_vec::<f32>().unwrap(), [3.0]);
+    for key in ["optim.average", "@optim.average"] {
+        let state = TrainState::new(&model, &custom(key, 3.0)).unwrap();
+        let mut resumed = custom(key, 0.0);
+        let state = file(&state.envelope).unwrap();
+        state.restore(&mut model, &mut resumed).unwrap();
+        assert_eq!(resumed.average.to_vec::<f32>().unwrap(), [3.0]);
+    }
+    for key in ["average", "@app.average", "optim", "optim.", "@optim."] {
+        let error = TrainState::new(&model, &custom(key, 3.0)).unwrap_err();
+        assert!(error.to_string().contains(&format!("`{key}`")), "{error}");
+    }
 
-    let error = TrainState::new(&model, &custom("average", 3.0)).unwrap_err();
-    assert!(error.to_string().contains("`average`"), "{error}");
+    struct Greedy;
+    impl OptimizerState for Greedy {
+        fn save_state(&self, _: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+            envelope.set_section(SECTION, "mine")
+        }
+
+        fn load_state(&mut self, _: &dyn Module, _: &Envelope) -> Result<()> {
+            Ok(())
+        }
+    }
+    assert!(TrainState::new(&model, &Greedy).is_err());
+}
+
+/// A built-in optimizer refuses a file with someone else's `optim.*` tensor, so
+/// that damage to its own cannot look like one.
+#[test]
+fn built_in_optimizers_stay_strict_about_their_namespace() {
+    let (mut model, mut optimizer) = trained(0);
+    let state = TrainState::new(&model, &optimizer).unwrap();
+    let host = HostTensor::from_tensor(&full(9.0)).unwrap();
+    for (path, accepted) in [("optim.@slow.a", false), ("@optim.slow.a", true)] {
+        let mut envelope = state.envelope.clone();
+        envelope.insert_tensor(path, host.clone());
+        let state = file(&envelope).unwrap();
+        let restored = state.restore(&mut model, &mut optimizer);
+        assert_eq!(restored.is_ok(), accepted, "{path}: {restored:?}");
+    }
 }
 
 /// Its mutable walk can forget the second parameter.
@@ -333,4 +550,37 @@ fn a_module_whose_walks_disagree_is_refused_before_the_optimizer_changes() {
     state.restore(&mut model, &mut optimizer).unwrap();
     assert_eq!(optimizer.average.item().unwrap(), 3.0);
     assert_eq!(model.a.value().item().unwrap(), 1.0);
+}
+
+/// Visits one of its two parameters, whichever a buffer says.
+struct Either {
+    params: [Param; 2],
+    active: Tensor,
+}
+
+impl Module for Either {
+    fn visit(&self, v: &mut Visitor) {
+        let active = self.active.item().unwrap() as usize;
+        v.param("current", &self.params[active]);
+        v.buffer("active", &self.active);
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        let active = self.active.item().unwrap() as usize;
+        v.param("current", &mut self.params[active]);
+        v.buffer("active", &mut self.active);
+    }
+}
+
+#[test]
+fn a_leaf_that_the_saved_values_hide_is_put_back_too() {
+    let either = |active| Either {
+        params: [1.0, 2.0].map(|value| Param::new(full(value))),
+        active: full(active),
+    };
+    let saved = TrainState::new(&either(1.0), &Sgd::new(0.1)).unwrap();
+    let mut model = either(0.0);
+    assert!(saved.restore(&mut model, &mut Sgd::new(0.1)).is_err());
+    let values = model.params.each_ref().map(|p| p.value().item().unwrap());
+    assert_eq!((values, model.active.item().unwrap()), ([1.0, 2.0], 0.0));
 }

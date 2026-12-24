@@ -77,7 +77,9 @@ application state. Model and optimizer loads can be restored independently.
 streams, frozen parameters, and your own generators, tensors and counters. It
 restores model and optimizer together or not at all, and with
 `DataLoader::batches_from` the resumed run computes the same losses as one that
-was never stopped, bit for bit on the CPU. See
+was never stopped, bit for bit on the CPU. That takes the same program: optimizer
+groups, dropout probabilities and data are not in the file. The type's
+documentation lists what else can make a difference. See
 [`examples/resume.rs`](examples/resume.rs).
 Save the tokenizer next to it with `CharTokenizer::save` or `BpeTokenizer::save`.
 Checkpoint files have no checksum or authentication; add an integrity check

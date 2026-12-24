@@ -191,7 +191,7 @@ fn without_the_random_streams_the_same_run_diverges() -> Result<()> {
     Ok(())
 }
 
-// ---- stacked LSTM, dropout between layers, carried state, momentum --------
+// ---- stacked LSTM, dropout between layers, carried state, late momentum ---
 
 #[derive(Module)]
 struct Recurrent {
@@ -202,6 +202,7 @@ struct Recurrent {
 struct LstmRun {
     model: Recurrent,
     optimizer: Sgd,
+    steps: u64,
     carried: Option<LstmState>,
     /// Draws the next chunk of the sequence.
     source: Rng,
@@ -219,7 +220,8 @@ impl Run for LstmRun {
                 lstm: Lstm::from_config(config, device, &mut rng)?,
                 head: Linear::new(5, 3, device, &mut rng)?,
             },
-            optimizer: Sgd::new(0.1).momentum(0.9),
+            optimizer: Sgd::new(0.1),
+            steps: 0,
             carried: None,
             source: rng.split(),
             device: *device,
@@ -237,12 +239,19 @@ impl Run for LstmRun {
         self.carried = Some(state);
         self.optimizer
             .step(&mut self.model, loss.into_backward()?)?;
+        self.steps += 1;
+        // Saved right after this, the optimizer has taken steps but has no
+        // velocity yet.
+        if self.steps == 2 {
+            self.optimizer = std::mem::replace(&mut self.optimizer, Sgd::new(0.0)).momentum(0.9);
+        }
         Ok(step)
     }
 
     fn save(&self) -> Result<TrainState> {
         let state = TrainState::new(&self.model, &self.optimizer)?
             .with_rng("source", &self.source)?
+            .with_counter("steps", self.steps)?
             .with_counter("carried", u64::from(self.carried.is_some()))?;
         match &self.carried {
             Some(carried) => state
@@ -255,6 +264,7 @@ impl Run for LstmRun {
     fn restore(&mut self, state: &TrainState) -> Result<()> {
         state.restore(&mut self.model, &mut self.optimizer)?;
         self.source = state.rng("source")?;
+        self.steps = state.counter("steps")?;
         if state.counter("carried")? == 1 {
             self.carried = Some(LstmState::new(
                 state.tensor("lstm.h", &self.device)?,
@@ -345,6 +355,55 @@ impl Run for TransformerRun {
 #[test]
 fn fine_tuning_a_transformer_resumes_exactly() -> Result<()> {
     check_every_stop::<TransformerRun>("transformer", 6)
+}
+
+// ---- a transposed buffer, which comes back dense ----------------------------
+
+#[derive(Module)]
+struct Mixture {
+    logits: Tensor,
+    scale: Param,
+}
+
+struct MixtureRun {
+    model: Mixture,
+    optimizer: Sgd,
+}
+
+impl Run for MixtureRun {
+    fn build(seed: u64, device: &Device) -> Result<Self> {
+        let logits = Tensor::randn([6, 4], DType::F32, device, &mut Rng::seed(seed))?;
+        let model = Mixture {
+            logits: logits.transpose(0, 1)?,
+            scale: Param::new(Tensor::ones([1], DType::F32, device)?),
+        };
+        let optimizer = Sgd::new(0.5);
+        Ok(MixtureRun { model, optimizer })
+    }
+
+    fn step(&mut self) -> Result<Step> {
+        let scale = self.model.scale.get(Mode::TRAIN);
+        let weights = self.model.logits.mul(&scale)?.softmax(-1)?;
+        let loss = weights.pow(2.0)?.sum_all()?;
+        let raw = self.model.logits.softmax(-1)?;
+        let step = (loss.item()?, vec![weights.to_vec()?, raw.to_vec()?]);
+        self.optimizer
+            .step(&mut self.model, loss.into_backward()?)?;
+        Ok(step)
+    }
+
+    fn save(&self) -> Result<TrainState> {
+        TrainState::new(&self.model, &self.optimizer)
+    }
+
+    fn restore(&mut self, state: &TrainState) -> Result<()> {
+        state.restore(&mut self.model, &mut self.optimizer)
+    }
+}
+
+#[test]
+fn a_model_with_a_transposed_buffer_resumes_exactly() -> Result<()> {
+    check_every_stop::<MixtureRun>("mixture", 4)
 }
 
 /// These names are in saved files, so they must not change.

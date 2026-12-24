@@ -25,6 +25,8 @@ use rstorch::prelude::*;
 
 /// Optimizer tensors go under `optim.`, apart from the model's.
 const PREFIX: &str = "optim.rmsprop.";
+/// What the optimizer's section starts with, to recognize it on loading.
+const HEADER: &str = "kind=rmsprop version=1";
 
 /// The dtype to compute an update of a `dtype` parameter in. In 16 bits a small
 /// `g²` and the `ε` that guards the division both round to zero.
@@ -97,6 +99,9 @@ impl Rmsprop {
 /// What [`TrainState`] needs to save and restore the optimizer with the model.
 impl OptimizerState for Rmsprop {
     fn save_state(&self, _model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+        // `{:?}` writes a float so that it parses back to the same bits.
+        let scalars = [self.lr, self.alpha, self.eps].map(|value| format!("{value:?}"));
+        envelope.set_section("optimizer", format!("{HEADER}\n{}", scalars.join("\n")))?;
         for (path, square) in &self.squares {
             envelope.insert_tensor(format!("{PREFIX}{path}"), HostTensor::from_tensor(square)?);
         }
@@ -106,15 +111,31 @@ impl OptimizerState for Rmsprop {
     /// Checks everything before it changes anything, so that a file of another
     /// model or optimizer is refused as a whole.
     fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
+        let refuse = |what: &str| Err(Error::persistence(format!("not Rmsprop state: {what}")));
+        let Some(text) = envelope.section("optimizer") else {
+            return refuse("no `optimizer` section");
+        };
+        // First of all, is it ours? The tensors alone cannot tell: before the
+        // first step there are none.
+        let Some(scalars) = text.strip_prefix(HEADER) else {
+            return refuse("it has another kind or version");
+        };
+        let scalars: std::result::Result<Vec<f64>, _> =
+            scalars.split_whitespace().map(str::parse).collect();
+        let Ok(&[lr, alpha, eps]) = scalars.as_deref() else {
+            return refuse("it needs three hyperparameters");
+        };
+        if !(lr >= 0.0 && (0.0..1.0).contains(&alpha) && eps > 0.0) {
+            return refuse("a hyperparameter is out of range");
+        }
+
         let mut squares = BTreeMap::new();
         model.for_each_param(&mut |path, param| {
             // Absent for a parameter that was never updated.
             if let Some(saved) = envelope.tensor(&format!("{PREFIX}{path}")) {
                 let value = param.value();
                 if saved.dims() != value.dims() || saved.dtype() != wide(value.dtype()) {
-                    return Err(Error::persistence(format!(
-                        "`{PREFIX}{path}` does not fit its parameter"
-                    )));
+                    return refuse(&format!("`{path}` has another shape or dtype"));
                 }
                 squares.insert(path.to_owned(), saved.to_tensor(&value.device())?);
             }
@@ -122,11 +143,14 @@ impl OptimizerState for Rmsprop {
         })?;
         let saved = envelope.tensors().keys();
         if saved.filter(|key| key.starts_with("optim.")).count() != squares.len() {
-            return Err(Error::persistence(
-                "the file has optimizer state that is not of this model's Rmsprop",
-            ));
+            return refuse("it has a tensor for no parameter of this model");
         }
-        self.squares = squares;
+        *self = Rmsprop {
+            lr,
+            alpha,
+            eps,
+            squares,
+        };
         Ok(())
     }
 }
@@ -176,12 +200,19 @@ fn main() -> Result<()> {
     std::fs::remove_file(&path).ok();
 
     let mut resumed = Linear::new(1, 1, &device, &mut rng)?;
-    let mut resumed_optimizer = Rmsprop::new(0.02);
+    // Another learning rate, to show that the saved one replaces it.
+    let mut resumed_optimizer = Rmsprop::new(9.0);
     state?.restore(&mut resumed, &mut resumed_optimizer)?;
     let expected = train(&mut model, &mut optimizer, (&x, &y), 10)?;
     let got = train(&mut resumed, &mut resumed_optimizer, (&x, &y), 10)?;
     assert_eq!(expected, got, "the resumed run diverged");
     println!("a run resumed from the checkpoint continues identically");
+
+    // The state of another optimizer is refused, not taken for an empty one.
+    let foreign = TrainState::new(&resumed, &Sgd::new(0.1))?;
+    let refused = foreign.restore(&mut resumed, &mut resumed_optimizer);
+    println!("{}", refused.unwrap_err());
+    assert_eq!(resumed_optimizer.squares.len(), 2);
 
     // The step respects freezing like the built-in optimizers do.
     model.freeze(&mut |path| path == "bias");

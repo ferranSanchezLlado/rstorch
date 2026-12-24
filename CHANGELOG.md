@@ -133,10 +133,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   optimizer (`Sgd`, `Adam`, or your own through `persist::OptimizerState`),
   random streams, frozen parameters, and named generators, tensors and counters
   of the application. On the CPU a resumed run computes the same losses and
-  weights as an uninterrupted one, bit for bit. A restore that fails leaves
-  model and optimizer as they were. The file is a normal checkpoint, which
-  `load_checkpoint` can load the model from. 1.0.0 can too, unless it contains
-  application tensors, which it refuses in a strict load. See
+  weights as an uninterrupted one, bit for bit, with the exceptions its
+  documentation lists. The configuration of the program is not in the file and
+  is not checked: optimizer groups, dropout probabilities, data. A restore that
+  fails leaves model and optimizer as they were. The file is a normal
+  checkpoint, which `load_checkpoint` can load the model from. 1.0.0 can too,
+  unless it contains tensors of the application (`@app.*`) or extra ones of an
+  optimizer (`@optim.*`), which it refuses in a strict load. See
   `examples/resume.rs`.
 - `ModuleExt::rng_states` and `load_rng_states` read and set the random streams
   of a model by path: those of `Dropout`, the recurrent layers and
@@ -146,8 +149,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   1.0.0, change that to `#[module(rng)]`, or save the stream yourself with
   `TrainState::with_rng`. Otherwise a resumed run silently differs.
 - `DataLoader::batches_from` and `PrefetchLoader::batches_from` start in the
-  middle of an epoch without building the batches before it, and `nth` on their
-  iterators no longer builds the batches it passes over.
+  middle of an epoch without building the batches before it. `nth` on their
+  iterators does not build the batches it passes over either, except the few that
+  a prefetching loader had started already.
 
 ### Changed
 
@@ -210,9 +214,13 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
-- `Grads::norm` and `Grads::clip_norm` give the same bits in every run. They
-  added up the parameters in a random order, so two identical runs that clip
-  drifted apart.
+- `Grads::norm` and `Grads::clip_norm` give the same bits in every run that
+  creates its parameters in the same order. They added them up in a random
+  order, so two identical runs that clip drifted apart.
+- F32 `softmax` over the last axis on the CPU gives a transposed or narrowed
+  tensor the same bits as a dense copy of it. They could differ in the last one.
+- The state of an `Sgd` whose momentum was turned on after steps without it can
+  be saved and loaded before the next step. Loading it used to fail.
 - `index_select` on the CPU no longer panics when an empty index is a view that
   starts past the end of its storage.
 - With the `rayon` feature, a first CPU kernel call inside a one-thread pool no

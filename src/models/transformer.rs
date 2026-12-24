@@ -14,7 +14,7 @@ use crate::models::generate::{GenerateOptions, generate_tokens};
 use crate::nn::{
     Dropout, Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, attention_with, init,
 };
-use crate::persist::{Envelope, Limits, reserved_optimizer_path};
+use crate::persist::{Envelope, Limits, model_tensors};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -521,14 +521,13 @@ impl TransformerConfig {
     /// Check that `envelope` holds exactly the tensors this architecture owns, in
     /// the shapes the config implies and in one shared float dtype.
     fn check_tensors(&self, envelope: &Envelope) -> Result<()> {
-        let tensors = envelope.tensors().iter();
-        // Optimizer tensors share the envelope without belonging to the model.
-        let tensors = tensors.filter(|(path, _)| !reserved_optimizer_path(path));
-        let shapes = tensors.clone().map(|(path, t)| (path.as_str(), t.dims()));
+        // Other tensors share the envelope without belonging to the model.
+        let tensors = model_tensors(envelope);
+        let shapes = tensors.iter().map(|(path, t)| (path.as_str(), t.dims()));
         self.check_shapes(&shapes.collect())?;
 
         let mut shared = None;
-        for (path, tensor) in tensors {
+        for (path, tensor) in &tensors {
             let dtype = tensor.dtype();
             let first = *shared.get_or_insert(dtype);
             if !dtype.is_float() || dtype != first {
