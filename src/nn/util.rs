@@ -182,22 +182,66 @@ fn for_each_param_mut<M: Module + ?Sized>(
     }
 }
 
+/// Collects the random streams of one walk by path, each with its address: one
+/// stream under two paths could only be restored to one of its two states.
+struct Streams {
+    op: &'static str,
+    by_path: BTreeMap<String, (usize, u64)>,
+    seen: BTreeMap<usize, String>,
+    failure: Option<Error>,
+}
+
+impl Streams {
+    fn new(op: &'static str) -> Streams {
+        Streams {
+            op,
+            by_path: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            failure: None,
+        }
+    }
+
+    fn add(&mut self, path: &str, rng: &Rng) {
+        if self.failure.is_some() {
+            return;
+        }
+        self.failure = validate_path(path, self.op).err();
+        let address = std::ptr::from_ref(rng) as usize;
+        if let Some(first) = self.seen.insert(address, path.to_owned()) {
+            self.failure = Some(Error::invalid_arg(
+                self.op,
+                format!("module emits one random stream as both `{first}` and `{path}`"),
+            ));
+        }
+        let entry = (address, rng.state());
+        if self.by_path.insert(path.to_owned(), entry).is_some() {
+            self.failure = Some(Error::invalid_arg(
+                self.op,
+                format!("module emits two random streams as `{path}`"),
+            ));
+        }
+    }
+
+    fn finish(self) -> Result<BTreeMap<String, (usize, u64)>> {
+        self.failure.map_or(Ok(self.by_path), Err)
+    }
+}
+
+/// The address and state of every random stream of `module`, by path.
+fn streams<M: Module + ?Sized>(
+    op: &'static str,
+    module: &M,
+) -> Result<BTreeMap<String, (usize, u64)>> {
+    let mut streams = Streams::new(op);
+    visit_rngs(module, &mut |path, rng| streams.add(path, rng));
+    streams.finish()
+}
+
 /// The state of every random stream of `module`, by path.
 pub(crate) fn rng_states<M: Module + ?Sized>(module: &M) -> Result<BTreeMap<String, u64>> {
-    const OP: &str = "rng_states";
-    let mut states = BTreeMap::new();
-    let mut failure = None;
-    visit_rngs(module, &mut |path, rng| {
-        if failure.is_none() {
-            failure = validate_path(path, OP).err();
-        }
-        if states.insert(path.to_string(), rng.state()).is_some() {
-            failure.get_or_insert_with(|| {
-                Error::invalid_arg(OP, format!("module emits the random stream `{path}` twice"))
-            });
-        }
-    });
-    failure.map_or(Ok(states), Err)
+    let streams = streams("rng_states", module)?;
+    let states = streams.into_iter().map(|(path, (_, state))| (path, state));
+    Ok(states.collect())
 }
 
 /// Whether `states` can be given to [`set_rng_states`]. Takes the module
@@ -208,11 +252,10 @@ pub(crate) fn check_rng_states<M: Module + ?Sized>(
     options: &LoadOptions,
 ) -> Result<()> {
     const OP: &str = "load_rng_states";
-    let current = rng_states(module)?;
-    let mut mutable = Vec::new();
-    visit_rngs_mut(module, &mut |path, _| mutable.push(path.to_string()));
-    mutable.sort_unstable();
-    if !mutable.iter().eq(current.keys()) {
+    let current = streams(OP, module)?;
+    let mut mutable = Streams::new(OP);
+    visit_rngs_mut(module, &mut |path, rng| mutable.add(path, rng));
+    if mutable.finish()? != current {
         return Err(Error::invalid_arg(
             OP,
             "visit and visit_mut disagree about the module's random streams",
@@ -728,7 +771,8 @@ pub trait ModuleExt: Module {
     /// # Errors
     ///
     /// [`Error::InvalidArg`](crate::Error::InvalidArg) if a hand-written
-    /// [`Module`] emits two streams under one path, or an invalid path.
+    /// [`Module`] emits two streams under one path, one stream under two, or an
+    /// invalid path.
     ///
     /// ```
     /// use rstorch::persist::LoadOptions;
@@ -1836,6 +1880,25 @@ mod tests {
             .unwrap();
         assert_eq!(m.rng_states().unwrap(), states(&[("a", 0), ("b", 8)]));
 
+        // One stream under two names could not have both states.
+        struct Shared(Rng);
+        impl Module for Shared {
+            fn visit(&self, v: &mut Visitor) {
+                v.rng("a", &self.0);
+                v.rng("b", &self.0);
+            }
+
+            fn visit_mut(&mut self, v: &mut VisitorMut) {
+                v.rng("a", &mut self.0);
+                v.rng("b", &mut self.0);
+            }
+        }
+        let mut shared = Shared(Rng::from_state(0));
+        assert!(shared.rng_states().is_err());
+        let both = states(&[("a", 1), ("b", 2)]);
+        assert!(shared.load_rng_states(&both, &strict).is_err());
+        assert_eq!(shared.0.state(), 0);
+
         let mut twice = streams(&["a", "a"], &["a", "a"]);
         assert!(twice.rng_states().is_err());
         assert!(
@@ -1843,7 +1906,12 @@ mod tests {
                 .load_rng_states(&states(&[("a", 7)]), &strict)
                 .is_err()
         );
-        for (read, write) in [(&["a", "b"][..], &["a"][..]), (&["a"], &["a", "b"])] {
+        let walks: [(&[_], &[_]); 3] = [
+            (&["a", "b"], &["a"]),
+            (&["a"], &["a", "b"]),
+            (&["a", "b"], &["b", "a"]),
+        ];
+        for (read, write) in walks {
             let mut lopsided = streams(read, write);
             let current = lopsided.rng_states().unwrap();
             assert!(lopsided.load_rng_states(&current, &lax).is_err());

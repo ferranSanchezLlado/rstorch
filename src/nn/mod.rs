@@ -225,7 +225,8 @@ use crate::tensor::Tensor;
 /// both walks, under the same dotted path and leaf kind. The model utilities
 /// validate this contract before mutating state, but the trait itself remains
 /// safe so custom implementations can report malformed walks as ordinary
-/// errors rather than creating undefined behavior.
+/// errors rather than creating undefined behavior. The same holds for a random
+/// stream emitted with [`Visitor::rng`].
 ///
 /// Both walks must also be *stable*: called again with nothing changed in
 /// between, they emit the same leaves under the same paths. An optimizer step
