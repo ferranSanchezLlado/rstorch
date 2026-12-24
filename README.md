@@ -176,6 +176,20 @@ Metal and CUDA from 64 elements on as partial sums, so a `sum` or `mean` of
 values near the F32 limit can overflow there although its result would not.
 `[3e38, -3e38, 3e38, -3e38]` sums to `0` on the CPU and to NaN on WGPU.
 
+The accelerators run asynchronously, so an index out of range in
+`index_select`, `gather`, an embedding or `cross_entropy` is found after the call
+has returned. On all of them the error then belongs to the result: every read of
+it, or of anything computed from it, returns the same `Error::IndexOutOfBounds`,
+however often it is read. That includes `Tensor::realize`, `to_device` and saving
+a checkpoint, which leaves the file alone. Other tensors are unaffected, dropping
+the result is silent, and `Device::synchronize` does not report it. An optimizer
+step does not wait, so a bad batch leaves parameters that fail to read; realize
+the loss before the step to keep it out. On the CPU the call itself fails.
+
+A device that runs out of memory fails the call that needed it, or on Metal the
+result that was being computed, with an `Error::Backend`, and can be used again.
+Once a device is lost, every call fails.
+
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU
 ordinals are process-local adapter indices, not stable device identities; do

@@ -197,6 +197,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   pooling on WGPU visit only the windows over each input element. They used to
   try every output position, so their cost grew with the square of the image: on
   a 56x56 image the convolution's is over 100x faster. Results are unchanged.
+- An index out of range that Metal or CUDA finds while running is reported by the
+  tensors it affects, as on WGPU: by every read of the result, or of anything
+  computed from it, instead of once by whichever call synchronized the device
+  next. `Device::synchronize` no longer returns that `Error::IndexOutOfBounds`,
+  and `Tensor::realize` returns it for the tensor it is called on, now on WGPU
+  too. CUDA's part is type-checked for Linux but has not been run.
 
 ### Fixed
 
@@ -328,10 +334,24 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   multiply halves first, so `[1e30, 1e-30, 1e30, 1e-30]` gave NaN instead of 1.
   A product along one very long axis is slower for it: 65,536 elements take
   10 ms instead of 2 ms on an Apple M4 Pro.
-- `prod` along a very long axis on WGPU and Metal is split over several
-  submissions of a tenth of a second or less. A line of 16.7 million elements
-  was one dispatch of 2-3 seconds, which a driver may kill (Windows does after
-  two). The factors are still multiplied in order, so results are unchanged.
+- Loops that run in order along a very long axis are split over several
+  submissions of about a tenth of a second or less: `prod`, `argmax`, `argmin`
+  and `matmul` on WGPU and Metal, reductions of I64 on Metal, and the gradients
+  of `index_select` and `gather`, and convolutions, on WGPU. A line of 16.7
+  million elements was one dispatch of one to five seconds, which a driver may
+  kill (Windows does after two). Results are unchanged to the last bit. `argmax`
+  and `argmin` on WGPU are also about three times faster.
+- After an index out of range on Metal or CUDA had been reported once, the
+  results computed from it could be read, or saved to a checkpoint, as if
+  they were valid. A second thread could receive the error instead of the one
+  that caused it.
+- On Metal, running out of memory is an `Error::Backend` instead of a panic that
+  left the device unusable, and a tensor above the device's `maxBufferLength` an
+  `Error::InvalidArg`. A command buffer that fails invalidates what it computed
+  and what depends on that; it used to fail an unrelated later call, once.
+- On WGPU, running out of memory, driver errors and a lost device are
+  `Error::Backend` instead of a panic. Memory that is cached but unused is given
+  up before either backend reports that there is none.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, every gradient reports an out-of-range index or class label behind

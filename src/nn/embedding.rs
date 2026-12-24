@@ -184,7 +184,8 @@ impl Embedding {
     ///   on another device than the table.
     /// - [`Error::IndexOutOfBounds`] for a negative id or one at/past
     ///   [`num_embeddings`](Embedding::num_embeddings) — ids are validated
-    ///   before any row is read.
+    ///   before any row is read, on an accelerator when the result is
+    ///   [read](crate::Device::synchronize).
     pub fn lookup(&self, ids: &Tensor, mode: Mode) -> Result<Tensor> {
         const OP: &str = "Embedding::lookup";
         if ids.dtype() != DType::I64 {

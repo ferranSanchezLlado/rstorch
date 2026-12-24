@@ -45,8 +45,8 @@ impl Device {
     /// or Windows when the `cuda` feature is enabled, the highest-ranked
     /// eligible WGPU adapter when the `wgpu` feature is enabled, and finally
     /// [`Device::Cpu`]. Metal availability includes runtime shader
-    /// compilation, command-queue creation, and validation-buffer allocation;
-    /// a Metal ordinal that fails any of those steps is skipped. WGPU adapter
+    /// compilation and command-queue creation; a Metal ordinal that fails
+    /// either of those steps is skipped. WGPU adapter
     /// type and backend are driver-reported; automatic selection excludes
     /// adapters reported as `Cpu`, while other software classification is
     /// backend-dependent. WGPU ranking prefers a discrete GPU over an
@@ -82,16 +82,15 @@ impl Device {
     /// appear to have produced its tensors — Metal and WGPU accumulate encoded
     /// work in one command buffer and submit it in batches. This is the explicit
     /// flush for the cases where the waiting *is* the point rather than a side
-    /// effect of reading values back: timing a kernel, or forcing a deferred
-    /// error to surface now.
+    /// effect of reading values back, such as timing a kernel.
     ///
     /// Per backend:
     ///
     /// - [`Cpu`](Device::Cpu): a **documented no-op** returning `Ok(())`. A CPU
     ///   kernel has finished by the time it returns, so nothing is ever queued.
     /// - Metal: commits the open command buffer and waits for every submitted
-    ///   one, then collects deferred bounds verdicts.
-    /// - CUDA: synchronizes the stream, then collects deferred bounds verdicts.
+    ///   one.
+    /// - CUDA: synchronizes the stream.
     /// - WGPU: submits the open batch and waits until the queue has drained.
     ///
     /// A device-wide synchronize does not discover pending lazy tensors because
@@ -102,24 +101,33 @@ impl Device {
     /// # Errors
     ///
     /// Returns [`Error::Backend`](crate::Error::Backend) if the device cannot
-    /// be reached or the drained work failed.
+    /// be reached or could not run the drained work. On Metal the device can go
+    /// on after that, and it is reported here once; a lost device fails every
+    /// call.
     ///
-    /// On Metal and CUDA it also returns
-    /// [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a
-    /// deferred bounds check — an earlier `index_select`/`gather` with an
-    /// out-of-range index, whose verdict this flush is the first to read.
-    /// WGPU cannot do that: a pending verdict is attached to the storage that
-    /// carries it rather than to the device, so there is no device-wide set to
-    /// read here, and it surfaces at the host read of the tensor that carries
-    /// it instead.
+    /// # Deferred failures
     ///
-    /// A deferred failure can arrive after an optimizer step has already used
-    /// the invalid values. Metal and CUDA report it once. On WGPU it stays with
-    /// everything the step updated, and each read names the failed operation
-    /// again. To recover, restore the model *and* the optimizer (`load_state`,
-    /// or a new one): momentum and Adam's moments came from the same gradient,
-    /// and would pass the failure back to a restored model at the next step.
-    /// Reading the loss before the step keeps a bad batch out on every device.
+    /// An index out of range in an `index_select`, `gather`, embedding or
+    /// `cross_entropy` is *not* reported here. The accelerators find it while
+    /// they run, so the call succeeds and the failure belongs to its result, on
+    /// every one of them alike:
+    ///
+    /// - Every read of that tensor, and of any tensor computed from it, returns
+    ///   the same [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds),
+    ///   as often as it is read: `to_vec`, `to_scalar`, `item`, `to_device`,
+    ///   [`Tensor::realize`](crate::Tensor::realize), or saving it, which fails
+    ///   before the file is touched.
+    /// - Other tensors on the device are unaffected, and dropping the failed one
+    ///   unread is silent.
+    ///
+    /// The CPU looks at the indices first and fails the call itself.
+    ///
+    /// An optimizer step does not wait for the device, so it goes through with a
+    /// failed gradient, and everything it updated then fails to read. To
+    /// recover, restore the model *and* the optimizer (`load_state`, or a new
+    /// one): momentum and Adam's moments came from the same gradient, and would
+    /// pass the failure back to a restored model at the next step. Reading or
+    /// realizing the loss before the step keeps a bad batch out on every device.
     ///
     /// # Examples
     ///

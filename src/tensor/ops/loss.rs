@@ -290,7 +290,8 @@ impl Tensor {
     ///   on another device.
     /// - [`InvalidArg`](crate::Error::InvalidArg) if there are no classes,
     ///   and [`IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a
-    ///   negative label or one at/past `classes`.
+    ///   negative label or one at/past `classes`, on an accelerator when the
+    ///   loss is [read](crate::Device::synchronize).
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};

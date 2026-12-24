@@ -28,12 +28,13 @@
 //! index lives. An out-of-range *argument* is metadata and reports at the call
 //! site. An out-of-range *element of an index tensor* can only be found by
 //! looking at the data: the CPU backend reads it on the host and reports
-//! immediately, while Metal, CUDA and WGPU validate on device and collect the
-//! verdict at the next host boundary, so the error arrives from the following
-//! transfer. No wrong value is observable in between — the host cannot see a
-//! result without passing the check. Parameters and optimizer state updated in
-//! between were computed from invalid values: restore both, as
-//! [`Device::synchronize`](crate::Device::synchronize) explains.
+//! immediately, while Metal, CUDA and WGPU validate on device. There the error
+//! belongs to the result: every read of it, or of anything computed from it,
+//! returns the error, and nothing else on the device does. No wrong value is
+//! observable, because the host cannot see a result without passing the check.
+//! Parameters and optimizer state updated from such a result are invalid with
+//! it: restore both, as [`Device::synchronize`](crate::Device::synchronize)
+//! explains.
 //!
 //! Variant set ownership: this initial set is
 //! deliberately small; later additions are appends. The enum is

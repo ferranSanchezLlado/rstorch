@@ -7,7 +7,6 @@
 //! updated parameters are compared against the CPU reference.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rstorch::lazy::set_fusion;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
@@ -289,7 +288,6 @@ fn step_on_a_bad_index(
 /// later than the first read of the loss or of any updated parameter, and as
 /// the same kind of error.
 pub(crate) fn bad_indices_are_reported(device: &Device) {
-    let _exclusive = exclusive();
     let mut missed = Vec::new();
     for case in [
         BadIndex::Label,
@@ -327,30 +325,20 @@ pub(crate) fn bad_indices_are_reported(device: &Device) {
     assert!(missed.is_empty(), "not reported:\n{}", missed.join("\n"));
 }
 
-/// Some backends collect failed bounds checks per device, so whichever test
-/// synchronizes next receives them. The workloads of one binary take turns.
-fn exclusive() -> MutexGuard<'static, ()> {
-    static DEVICE: Mutex<()> = Mutex::new(());
-    DEVICE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The README classifier: MLP, cross-entropy, Adam, and on-device accuracy.
 pub(crate) fn classifier_matches_cpu(device: &Device) -> Result<()> {
-    let _exclusive = exclusive();
     assert_matches_cpu(run_classifier, device)
 }
 
 /// `DecoderTransformer`: embeddings, causal attention, ignored labels, global
 /// norm clipping, and `AdamW`.
 pub(crate) fn transformer_matches_cpu(device: &Device) -> Result<()> {
-    let _exclusive = exclusive();
     assert_matches_cpu(run_transformer, device)
 }
 
 /// A transform must report an index out of range that its function used, also
 /// where the derivative is a zero that nothing was computed for.
 pub(crate) fn transforms_report_bad_indices(device: &Device) -> Result<()> {
-    let _exclusive = exclusive();
     let x = Tensor::ones([2], DType::F32, device)?;
     let indices = Tensor::from_vec(vec![7i64], [1], device)?;
     let linear = |x: &Tensor| x.index_select(0, &indices)?.sum_all();
@@ -385,7 +373,6 @@ pub(crate) fn transforms_report_bad_indices(device: &Device) -> Result<()> {
 /// family of rule, and the parameter gradients of a gradient penalty.
 pub(crate) fn second_order_matches_cpu(device: &Device) -> Result<()> {
     type Function = fn(&Tensor) -> Result<Tensor>;
-    let _exclusive = exclusive();
     let functions: [(&str, Function); 12] = [
         ("activations", |x| {
             let h = x.gelu()?.add(&x.tanh()?)?.add(&x.sigmoid()?)?;
