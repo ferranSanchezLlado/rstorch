@@ -19,7 +19,8 @@
 //! Add a line to [`table`], named after the public method or layer. Anything
 //! after a space or a comma in the name tells variants apart. Without a line the
 //! tests at the end of this file fail: they compare the table with the public
-//! functions of `src/tensor`, `src/nn` and `src/models` that return tensors,
+//! functions and methods of `src/tensor`, `src/nn` and `src/models` that return
+//! tensors (those of layers and models only when they return one they made),
 //! with the types there that implement `Forward`, and with the names that reach
 //! [`record`](crate::autograd::record) while the table runs. What has no gradient
 //! goes in [`NOT_DIFFERENTIABLE`] instead, and what is written so that a scan of
@@ -139,6 +140,37 @@ fn layer<M: Module>(
     layer.to_dtype(x.dtype())?;
     layer.to_device(&x.device())?;
     run(&mut layer)
+}
+
+/// Run a small attention layer, as [`layer`] does.
+fn attention(
+    x: &Tensor,
+    run: impl FnOnce(&mut nn::MultiHeadAttention) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let build = |rng: &mut Rng| nn::MultiHeadAttention::new(4, 2, &CPU, rng);
+    layer(x, build, run)
+}
+
+/// Run a small model with GPT-2's options, as [`layer`] does.
+fn gpt(x: &Tensor, run: impl FnOnce(&mut DecoderTransformer) -> Result<Tensor>) -> Result<Tensor> {
+    let build = |rng: &mut Rng| {
+        let config = TransformerConfig::new(11, 4, 8, 2, 1)
+            .with_attention_bias(true)
+            .with_tied_output(true)
+            .with_activation(Activation::GeluTanh);
+        DecoderTransformer::new(config, &CPU, rng)
+    };
+    layer(x, build, run)
+}
+
+/// The rows of an embedding table plus the same rows of `x`, which is shaped like
+/// the table: what is differentiated is the table, and it has to be an input.
+fn embedding(x: &Tensor, run: impl FnOnce(&mut nn::Embedding) -> Result<Tensor>) -> Result<Tensor> {
+    let mut table = nn::Embedding::new(3, 2, &CPU, &mut Rng::seed(3))?;
+    table.to_dtype(x.dtype())?;
+    table.to_device(&x.device())?;
+    let rows = run(&mut table)?;
+    x.index_select(0, &ids(x, &[2, 0], &[2])?)?.add(&rows)
 }
 
 fn ids(like: &Tensor, values: &[i64], dims: &[usize]) -> Result<Tensor> {
@@ -403,13 +435,12 @@ fn table() -> Vec<Entry> {
             nn::AvgPool2d::new((2, 2)).forward(&x[0], Mode::TRAIN)
         }),
         on("Embedding", &[&[3, 2]], |x| {
-            // The table is the only thing to differentiate in.
-            let mut lookup = nn::Embedding::new(3, 2, &CPU, &mut Rng::seed(3))?;
-            lookup.to_dtype(x[0].dtype())?;
-            lookup.to_device(&x[0].device())?;
-            let rows = lookup.forward(&ids(&x[0], &[2, 0], &[2])?, Mode::EVAL)?;
-            x[0].index_select(0, &ids(&x[0], &[2, 0], &[2])?)?
-                .add(&rows)
+            let ids = ids(&x[0], &[2, 0], &[2])?;
+            embedding(&x[0], |l| l.forward(&ids, Mode::EVAL))
+        }),
+        on("lookup", &[&[3, 2]], |x| {
+            let ids = ids(&x[0], &[2, 0], &[2])?;
+            embedding(&x[0], |l| l.lookup(&ids, Mode::EVAL))
         }),
         on("Linear", &[&[2, 3]], |x| {
             let build = |rng: &mut Rng| nn::Linear::new(3, 2, &CPU, rng);
@@ -458,23 +489,69 @@ fn table() -> Vec<Entry> {
         )
         .composite(1.0, 16.0),
         on("MultiHeadAttention", &[&[1, 3, 4]], |x| {
-            let build = |rng: &mut Rng| nn::MultiHeadAttention::new(4, 2, &CPU, rng);
-            layer(&x[0], build, |l| l.attend(&x[0], None, Mode::TRAIN))
+            let input = nn::AttentionInput::new(x[0].clone(), None);
+            attention(&x[0], |l| l.forward(&input, Mode::TRAIN))
         })
         .composite(5.0, 16.0),
+        on("attend", &[&[1, 3, 4]], |x| {
+            attention(&x[0], |l| l.attend(&x[0], None, Mode::TRAIN))
+        })
+        .composite(5.0, 16.0),
+        on("attend_to", &[&[1, 2, 4], &[1, 3, 4]], |x| {
+            attention(&x[0], |l| l.attend_to(&x[0], &x[1], None, Mode::TRAIN))
+        })
+        .composite(5.0, 16.0),
+        on("project_query", &[&[1, 3, 4]], |x| {
+            attention(&x[0], |l| l.project_query(&x[0], Mode::TRAIN))
+        })
+        .composite(1e2, 2.0),
+        on("project_keys", &[&[1, 3, 4]], |x| {
+            attention(&x[0], |l| l.project_keys(&x[0], Mode::TRAIN))
+        })
+        .composite(1e2, 2.0),
+        on("project_values", &[&[1, 3, 4]], |x| {
+            attention(&x[0], |l| l.project_values(&x[0], Mode::TRAIN))
+        })
+        .composite(1e2, 2.0),
+        on("project_keys_values", &[&[1, 3, 4]], |x| {
+            attention(&x[0], |l| {
+                let (keys, values) = l.project_keys_values(&x[0], Mode::TRAIN)?;
+                Tensor::cat(&[&keys, &values], 0)
+            })
+        })
+        .composite(1e2, 2.0),
+        on("project_output", &[&[1, 2, 3, 2]], |x| {
+            attention(&x[0], |l| l.project_output(&x[0], Mode::TRAIN))
+        })
+        .composite(1e2, 2.0),
         // ---- models ----
-        // GPT-2's options. The parameters are no inputs of the table, so the
-        // logits are what is checked, through the gradient of the input.
+        // The parameters are no inputs of the table, so the logits are what is
+        // checked, through the gradient of the input.
         on("DecoderTransformer", &[&[1, 3, 11]], |x| {
-            let build = |rng: &mut Rng| {
-                let config = TransformerConfig::new(11, 4, 8, 2, 1)
-                    .with_attention_bias(true)
-                    .with_tied_output(true)
-                    .with_activation(Activation::GeluTanh);
-                DecoderTransformer::new(config, &CPU, rng)
-            };
             let ids = ids(&x[0], &[3, 1, 7], &[1, 3])?;
-            layer(&x[0], build, |l| l.logits(&ids, Mode::TRAIN)?.mul(&x[0]))
+            gpt(&x[0], |l| l.forward(&ids, Mode::TRAIN)?.mul(&x[0]))
+        })
+        .composite(1.0, 16.0),
+        on("logits", &[&[1, 3, 11]], |x| {
+            let ids = ids(&x[0], &[3, 1, 7], &[1, 3])?;
+            gpt(&x[0], |l| l.logits(&ids, Mode::TRAIN)?.mul(&x[0]))
+        })
+        .composite(1.0, 16.0),
+        on("prefill", &[&[1, 1, 11]], |x| {
+            let ids = ids(&x[0], &[3, 1, 7], &[1, 3])?;
+            gpt(&x[0], |l| {
+                let mut cache = l.empty_cache();
+                l.prefill(&ids, &mut cache, Mode::TRAIN)?.mul(&x[0])
+            })
+        })
+        .composite(1.0, 16.0),
+        on("logits_cached", &[&[1, 1, 11]], |x| {
+            let (prompt, next) = (ids(&x[0], &[3, 1], &[1, 2])?, ids(&x[0], &[7], &[1, 1])?);
+            gpt(&x[0], |l| {
+                let mut cache = l.empty_cache();
+                l.prefill(&prompt, &mut cache, Mode::TRAIN)?;
+                l.logits_cached(&next, &mut cache, Mode::TRAIN)?.mul(&x[0])
+            })
         })
         .composite(1.0, 16.0),
         // ---- recurrence ----
@@ -594,6 +671,10 @@ const NOT_DIFFERENTIABLE: &[&str] = &[
     // Token ids.
     "sample",
     "generate_tokens",
+    "generate",
+    "generate_with_cache",
+    // `Param::get`, which hands out the leaf a gradient is for.
+    "get",
 ];
 
 /// What needs an entry whether or not the scans below find it. They cannot see
@@ -1090,8 +1171,11 @@ fn name_after<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// The public functions and methods in the files below `dir` that return a
-/// tensor, at any indentation. A free function only counts at the top level.
-fn functions_returning_tensors(dir: &str, methods: bool) -> Vec<String> {
+/// tensor, at any indentation. A layer has methods that hand out a reference to
+/// a tensor it holds, an iterator over them, or `None`: with `owned`, a function
+/// only counts if what it returns is a tensor, or a `Result` of one or a tuple
+/// of them.
+fn functions_returning_tensors(dir: &str, owned: bool) -> Vec<String> {
     let lines = source_lines(dir);
     let mut names = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -1099,9 +1183,6 @@ fn functions_returning_tensors(dir: &str, methods: bool) -> Vec<String> {
         let Some(name) = name_after(trimmed, "pub fn ") else {
             continue;
         };
-        if !methods && trimmed.len() != line.len() {
-            continue;
-        }
         // The signature, up to the body.
         let signature: String = lines[i..]
             .iter()
@@ -1113,7 +1194,13 @@ fn functions_returning_tensors(dir: &str, methods: bool) -> Vec<String> {
         let head = signature.split('{').next().unwrap_or("");
         let head = head.split(" where").next().unwrap_or("");
         let returns = head.rsplit_once("->").map_or("", |(_, returns)| returns);
-        if returns.contains("Tensor") {
+        let returns = returns.trim();
+        let owns = ["Tensor", "Result<Tensor", "Result<(Tensor"];
+        let counts = match owned {
+            true => owns.iter().any(|start| returns.starts_with(start)),
+            false => returns.contains("Tensor"),
+        };
+        if counts {
             names.push(name.to_owned());
         }
     }
@@ -1142,20 +1229,25 @@ fn every_public_operation_and_layer_has_an_entry() {
         let known = |name: &str| methods.contains(name) || NOT_DIFFERENTIABLE.contains(&name);
         names.iter().filter(|name| !known(name)).cloned().collect()
     };
-    let ops = functions_returning_tensors("src/tensor/ops", true);
+    let ops = functions_returning_tensors("src/tensor/ops", false);
     assert!(ops.len() > 90, "{ops:?}");
-    let tensor = functions_returning_tensors("src/tensor", true);
+    let tensor = functions_returning_tensors("src/tensor", false);
     assert!(tensor.len() > 10, "{tensor:?}");
-    let free = [
-        functions_returning_tensors("src/nn", false),
-        functions_returning_tensors("src/models", false),
+    let layer_methods_and_functions = [
+        functions_returning_tensors("src/nn", true),
+        functions_returning_tensors("src/models", true),
     ]
     .concat();
-    assert!(free.contains(&"scaled_dot_product_attention".to_owned()));
+    for name in ["scaled_dot_product_attention", "attend", "lookup", "logits"] {
+        assert!(
+            layer_methods_and_functions.contains(&name.to_owned()),
+            "{name}"
+        );
+    }
     let layers = [layers("src/nn"), layers("src/models")].concat();
     assert!(layers.len() >= 16, "{layers:?}");
     let required: Vec<String> = REQUIRED.iter().map(|&name| name.to_owned()).collect();
-    for names in [ops, tensor, free, layers, required] {
+    for names in [ops, tensor, layer_methods_and_functions, layers, required] {
         assert_eq!(missing(&names), Vec::<String>::new());
     }
 }
