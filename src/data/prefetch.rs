@@ -121,6 +121,7 @@ where
             state: Mutex::new(State {
                 claimed: first,
                 taken: first,
+                skipped: 0,
                 stopped: false,
                 ready: BTreeMap::new(),
             }),
@@ -156,12 +157,16 @@ struct Shared<B> {
     room: Condvar,
 }
 
-/// Batches are numbered in delivery order; `taken <= claimed` always.
+/// Batches are numbered in delivery order; `taken <= claimed` always. At most
+/// `depth` of them are alive here: the `claimed - taken` ones ahead of the
+/// consumer, and the `skipped` ones behind it.
 struct State<B> {
     /// The next batch a worker will start on.
     claimed: usize,
     /// The next batch the consumer will receive.
     taken: usize,
+    /// How many batches the consumer skipped that a worker is still building.
+    skipped: usize,
     stopped: bool,
     /// Finished batches not taken yet, which can finish out of order.
     ready: BTreeMap<usize, Result<B>>,
@@ -184,7 +189,7 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
                 .wait_while(shared.lock(), |state| {
                     !state.stopped
                         && state.claimed < plan.num_batches()
-                        && state.claimed - state.taken >= depth
+                        && state.claimed - state.taken + state.skipped >= depth
                 })
                 .unwrap_or_else(PoisonError::into_inner);
             if state.stopped || state.claimed >= plan.num_batches() {
@@ -207,12 +212,17 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
             )))
         });
         let mut state = shared.lock();
-        // The consumer may have skipped this batch while it was being built.
         if number >= state.taken {
             state.ready.insert(number, batch);
+            drop(state);
+            shared.finished.notify_one();
+        } else {
+            // The consumer skipped it. Its place is free once it is gone.
+            drop(state);
+            drop(batch);
+            shared.lock().skipped -= 1;
+            shared.room.notify_all();
         }
-        drop(state);
-        shared.finished.notify_one();
     }
 }
 
@@ -227,7 +237,8 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
 /// whichever read back to the host comes next (see [`Error`]).
 ///
 /// `nth` drops the batches it passes over, and no thread starts on one of them
-/// any more. To start an epoch late, use [`PrefetchLoader::batches_from`], which
+/// any more. One that is being built at that moment counts towards the depth
+/// until it is finished. To start an epoch late, use [`PrefetchLoader::batches_from`], which
 /// never builds them.
 ///
 /// Dropping the iterator stops the threads and waits for them, so an early
@@ -265,12 +276,17 @@ impl<B> Iterator for PrefetchBatches<B> {
     fn nth(&mut self, n: usize) -> Option<Result<B>> {
         let mut state = self.shared.lock();
         let next = state.taken.saturating_add(n).min(self.total);
+        let kept = state.ready.split_off(&next);
+        let finished = std::mem::replace(&mut state.ready, kept);
+        state.skipped += state.claimed.min(next) - state.taken;
         state.taken = next;
         state.claimed = state.claimed.max(next);
-        let kept = state.ready.split_off(&next);
-        let skipped = std::mem::replace(&mut state.ready, kept);
         drop(state);
-        drop(skipped);
+        // The finished ones go here, outside of the lock. The others go in the
+        // worker that is building them.
+        let dropped = finished.len();
+        drop(finished);
+        self.shared.lock().skipped -= dropped;
         self.shared.room.notify_all();
         self.next()
     }
@@ -437,7 +453,7 @@ mod tests {
     /// Batch 0 is being built when it is skipped. Every batch is a handle on one
     /// `Arc`, whose count says how many are alive.
     #[test]
-    fn a_batch_skipped_while_it_is_built_is_dropped() {
+    fn a_batch_skipped_while_it_is_built_counts_until_it_is_dropped() {
         struct Handles {
             alive: Arc<()>,
             started: Arc<Barrier>,
@@ -447,7 +463,7 @@ mod tests {
             type Batch = Arc<()>;
 
             fn len(&self) -> usize {
-                4
+                7
             }
 
             fn batch(&self, indices: &[usize]) -> Result<Arc<()>> {
@@ -469,8 +485,17 @@ mod tests {
         started.wait();
         // Batches 0 and 1 are skipped, 2 and 3 taken and dropped.
         batches.nth(2).unwrap().unwrap();
+        // The other worker goes on to build batch 3, and has to stop there:
+        // with the unfinished batch 0 that makes two.
+        while !batches.shared.lock().ready.contains_key(&3) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let claimed = batches.shared.lock().claimed;
         released.wait();
+        assert_eq!(claimed, 4);
         batches.next().unwrap().unwrap();
+        assert_eq!(batches.by_ref().map(Result::unwrap).count(), 3);
         while !batches.workers.iter().all(JoinHandle::is_finished) {
             std::thread::yield_now();
         }
