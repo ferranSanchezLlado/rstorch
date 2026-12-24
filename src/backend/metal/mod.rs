@@ -515,6 +515,19 @@ impl Context {
             .map(MetalBuffer::from)
     }
 
+    /// Whether one of the latest dispatches computed `result` from `source`. A
+    /// `false` may only mean that it was longer ago.
+    fn just_linked(&self, source: &Health, result: &Health) -> bool {
+        const LATEST: usize = 8;
+        let submission = lock(&self.submission);
+        submission.open.as_ref().is_some_and(|open| {
+            let edges = open.journal.edges.iter().rev().take(LATEST);
+            edges
+                .into_iter()
+                .any(|(from, to)| Arc::ptr_eq(from, source) && Arc::ptr_eq(to, result))
+        })
+    }
+
     /// Record that each `result` is only as valid as its `source`, where that
     /// does not follow from the operands of a dispatch.
     ///
@@ -717,8 +730,11 @@ impl OpenBuffer {
         Ok(OpenBuffer {
             command: command.into(),
             encoder: encoder.into(),
-            resources: Vec::new(),
-            journal: Journal::default(),
+            resources: Vec::with_capacity(4 * COMMIT_THRESHOLD),
+            journal: Journal {
+                edges: Vec::with_capacity(4 * COMMIT_THRESHOLD),
+                ..Journal::default()
+            },
             dispatches: 0,
         })
     }
@@ -2719,6 +2735,11 @@ impl BackendOps for MetalBackend {
         if Arc::ptr_eq(&value.health, &source.health)
             || !Arc::ptr_eq(&value.context, &source.context)
         {
+            return Ok(None);
+        }
+        // Most gradients were computed from the cotangent just now, and so
+        // depend on it already.
+        if value.context.just_linked(&source.health, &value.health) {
             return Ok(None);
         }
         // A handle of its own: others may hold `value` for what it is.
