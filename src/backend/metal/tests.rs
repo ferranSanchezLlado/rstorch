@@ -169,6 +169,9 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
         &[
             ("gemm_f16", "needs simdgroup matrices"),
             ("gemm_f32", "needs simdgroup matrices"),
+            ("conv_gemm_f16", "needs simdgroup matrices"),
+            ("conv_gemm_f16_to_f32", "needs simdgroup matrices"),
+            ("conv_gemm_f32", "needs simdgroup matrices"),
         ]
     };
     generated::check(METAL, &declared_kernels(), excused, |seeds| {

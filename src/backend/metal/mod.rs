@@ -1405,14 +1405,16 @@ const PARTIAL_GROUPS: usize = 256;
 const PARTIAL_DEPTH: usize = 256;
 
 /// Whether a [`ConvProduct`] beats the loops that compute one output element per
-/// thread. From a few channels up it does so by 5x and more, for every op. The
-/// exception is an input gradient of few channels, which are rows of a 32-row
-/// tile: its loops are the cheapest, and under a stride they also skip the taps
-/// that reach no output position, which the product multiplies as zeros.
+/// thread. From a few channels up it does so by 5x and more, for nearly every
+/// shape. The exception is an input gradient of few channels, which are rows of
+/// a 32-row tile: its loops are the cheapest, and under a stride they also skip
+/// the taps that reach no output position, which the product multiplies as
+/// zeros. The factor is the measured break-even for a kernel as wide as its
+/// stride.
 fn product_pays_off(op: ConvOp, geometry: &Conv2dGeometry, params: &Conv2dParams) -> bool {
     let [_, channels, ..] = geometry.input_dims();
     let skipped = params.stride.0.min(params.kernel.0) * params.stride.1.min(params.kernel.1);
-    op != ConvOp::Conv2dInputGrad || (channels > 1 && 8 * channels >= skipped)
+    op != ConvOp::Conv2dInputGrad || (channels > 1 && 4 * channels >= skipped)
 }
 
 fn conv_params(geometry: &Conv2dGeometry, params: &Conv2dParams) -> [u64; 15] {
