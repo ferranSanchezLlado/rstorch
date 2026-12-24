@@ -207,6 +207,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `Grads::norm` and `Grads::clip_norm` give the same bits in every run. They
+  added up the parameters in a random order, so two identical runs that clip
+  drifted apart.
 - `index_select` on the CPU no longer panics when an empty index is a view that
   starts past the end of its storage.
 - With the `rayon` feature, a first CPU kernel call inside a one-thread pool no

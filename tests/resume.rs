@@ -320,8 +320,11 @@ impl Run for TransformerRun {
         let targets = ids.narrow(1, 1, 6)?.reshape([12])?;
         let loss = logits.reshape([12, 7])?.cross_entropy(&targets)?;
         let step = (loss.item()?, vec![logits.to_vec()?]);
+        // Always over the budget, so that every gradient is scaled by the norm.
+        let grads = loss.into_backward()?;
+        assert!(grads.norm()? > 0.1);
         self.optimizer
-            .step(&mut self.model, loss.into_backward()?)?;
+            .step(&mut self.model, grads.clip_norm(0.1)?)?;
         Ok(step)
     }
 
