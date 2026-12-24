@@ -87,14 +87,39 @@ fn each<const N: usize>(
 /// How many of the `rows` of `x` to compute at once: on the CPU enough to keep a
 /// kernel busy, and so few that a dozen wide copies of them are small beside a
 /// narrow copy of all. An accelerator would pay for every piece.
+///
+/// With the `rayon` feature, a tensor large enough to be computed in parallel at
+/// all is cut into runs large enough for that too: a task of the smallest size
+/// for every thread of the pool, 64Ki elements each. The wide copies then hold
+/// at most a dozen times that, some 36 MiB on twelve threads, and only for
+/// tensors of more elements than the run.
 fn rows_at_once(x: &Tensor, rows: usize, width: usize) -> usize {
     if x.device() != Device::Cpu {
         return rows;
     }
     // One row at a time in the tests of this crate, whose tensors are small.
     let elements: usize = if cfg!(test) { 1 } else { 2048 };
+    let elements = elements.max(parallel_run(x.num_elements()));
     let busy = elements.div_ceil(width.max(1));
     rows.div_ceil(64).max(busy).min(rows)
+}
+
+/// The fewest elements a run of `total` needs to keep a parallel kernel parallel,
+/// or zero where it would not be parallel anyway. The figures are those of
+/// `backend::parallel` for its cheapest kernels: a task is at least `2^18` units
+/// of work, an element costs 4, and a job of two tasks goes parallel.
+fn parallel_run(total: usize) -> usize {
+    #[cfg(feature = "rayon")]
+    const TASK: usize = 1 << 16;
+    #[cfg(feature = "rayon")]
+    {
+        let threads = rayon::current_num_threads();
+        if threads > 1 && total >= 2 * TASK {
+            return threads * TASK;
+        }
+    }
+    let _ = total;
+    0
 }
 
 /// The rows that `f` computes for those of `x`, which are `width` elements each,
