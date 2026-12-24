@@ -39,6 +39,7 @@
 
 use super::{
     gradient_from, require_dtype, require_fillable, same_device, same_dtype, widened, widened_rows,
+    widened_sum,
 };
 use crate::autograd::{self, BackwardCtx, Saved};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View, dispatch};
@@ -435,25 +436,25 @@ impl Tensor {
             let b = Saved::input(1, rhs);
             let quotient = ctx.needs(1).then(|| Saved::for_wide_output(self, &out_d));
             move |ctx, g| {
+                let db = match &quotient {
+                    Some(quotient) => ctx.grad(1, || {
+                        let slope = |[g, a, b]: [Tensor; 3]| {
+                            let quotient = quotient.wide_output(ctx, || a.div(&b))?;
+                            g.mul(&quotient)?.div(&b)?.neg()
+                        };
+                        let (a, b) = (quotient.get(ctx), b.get(ctx));
+                        if a.dims() == g.dims() && b.dims() == g.dims() {
+                            widened_rows(1, [g, &a, &b], slope)
+                        } else {
+                            widened_sum(&rd, [g, &a, &b], slope)
+                        }
+                    })?,
+                    None => None,
+                };
                 let da = ctx.grad(0, || {
                     let broadcast_from = (g.dims() != ld).then_some(&ld[..]);
                     gradient_from(g, &b.get(ctx), broadcast_from, Tensor::div)
                 })?;
-                let db = match &quotient {
-                    Some(quotient) => ctx.grad(1, || {
-                        let slope = |g: &Tensor, a: &Tensor, b: &Tensor| {
-                            let quotient = quotient.wide_output(ctx, || a.div(b))?;
-                            g.mul(&quotient)?.div(b)?.neg()
-                        };
-                        let (a, b) = (quotient.get(ctx), b.get(ctx));
-                        if a.dims() == g.dims() && b.dims() == g.dims() {
-                            return widened_rows(1, [g, &a, &b], |[g, a, b]| slope(&g, &a, &b));
-                        }
-                        let wide = |x: Tensor| x.to_dtype(x.dtype().accumulation_dtype());
-                        widened(g, |g| slope(g, &wide(a)?, &wide(b)?)?.sum_to(&rd))
-                    })?,
-                    None => None,
-                };
                 Ok(vec![da, db])
             }
         }))

@@ -55,15 +55,6 @@ pub(crate) fn widened_rows<const N: usize>(
     operands: [&Tensor; N],
     f: impl Fn([Tensor; N]) -> Result<Tensor>,
 ) -> Result<Tensor> {
-    fn each<const N: usize>(
-        mut tensors: [Tensor; N],
-        f: impl Fn(&Tensor) -> Result<Tensor>,
-    ) -> Result<[Tensor; N]> {
-        for tensor in &mut tensors {
-            *tensor = f(tensor)?;
-        }
-        Ok(tensors)
-    }
     let like = operands[0];
     let owned = operands.map(Tensor::clone);
     let (dtype, wide) = (like.dtype(), like.dtype().accumulation_dtype());
@@ -82,6 +73,17 @@ pub(crate) fn widened_rows<const N: usize>(
     in_runs(&matrices[0], width, run)?.reshape(like.dims())
 }
 
+/// `f` of each of `tensors`.
+fn each<const N: usize>(
+    mut tensors: [Tensor; N],
+    f: impl Fn(&Tensor) -> Result<Tensor>,
+) -> Result<[Tensor; N]> {
+    for tensor in &mut tensors {
+        *tensor = f(tensor)?;
+    }
+    Ok(tensors)
+}
+
 /// How many of the `rows` of `x` to compute at once: on the CPU enough to keep a
 /// kernel busy, and so few that a dozen wide copies of them are small beside a
 /// narrow copy of all. An accelerator would pay for every piece.
@@ -89,7 +91,9 @@ fn rows_at_once(x: &Tensor, rows: usize, width: usize) -> usize {
     if x.device() != Device::Cpu {
         return rows;
     }
-    let busy = 2048usize.div_ceil(width.max(1));
+    // One row at a time in the tests of this crate, whose tensors are small.
+    let elements: usize = if cfg!(test) { 1 } else { 2048 };
+    let busy = elements.div_ceil(width.max(1));
     rows.div_ceil(64).max(busy).min(rows)
 }
 
@@ -140,12 +144,59 @@ pub(crate) fn gradient_from(
     g: &Tensor,
     other: &Tensor,
     broadcast_from: Option<&[usize]>,
-    f: impl FnOnce(&Tensor, &Tensor) -> Result<Tensor>,
+    f: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
 ) -> Result<Tensor> {
     match broadcast_from {
         None => f(g, other),
-        Some(dims) => widened(g, |g| f(g, &other.to_dtype(g.dtype())?)?.sum_to(dims)),
+        Some(dims) => widened_sum(dims, [g, other], |[g, other]| f(&g, &other)),
     }
+}
+
+/// [`widened`] for the sum of the terms `f` makes of the operands back to the
+/// shape `dims`. The first operand has the shape of the terms along all but the
+/// last two axes, and `f` treats its slices along the first axis by themselves,
+/// so that here too the CPU holds only a few of the terms at a time.
+pub(crate) fn widened_sum<const N: usize>(
+    dims: &[usize],
+    operands: [&Tensor; N],
+    f: impl Fn([Tensor; N]) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let like = operands[0];
+    let owned = operands.map(Tensor::clone);
+    let (dtype, wide) = (like.dtype(), like.dtype().accumulation_dtype());
+    if wide == dtype {
+        return f(owned)?.sum_to(dims);
+    }
+    let sum = |operands, dims: &[usize]| f(each(operands, |x| x.to_dtype(wide))?)?.sum_to(dims);
+    let rows = like.dims().first().copied().unwrap_or(1);
+    let step = rows_at_once(like, rows, like.num_elements() / rows.max(1));
+    let traced = operands.iter().any(|operand| operand.node().is_some());
+    if traced || step >= rows {
+        return sum(owned, dims)?.to_dtype(dtype);
+    }
+    let run = |start, len| {
+        each(owned.clone(), |x| {
+            // An operand without the axis, or with a size of 1, is broadcast.
+            let has_rows = x.rank() == like.rank() && x.dims()[0] == rows;
+            if has_rows {
+                x.narrow(0, start, len)
+            } else {
+                Ok(x.clone())
+            }
+        })
+    };
+    if dims.len() == like.rank() && dims[0] == rows {
+        return in_runs(like, like.num_elements() / rows, |start, len| {
+            let dims = [&[len], &dims[1..]].concat();
+            sum(run(start, len)?, &dims)?.to_dtype(dtype)
+        });
+    }
+    let mut total = Tensor::zeros(dims, DType::F64, &like.device())?;
+    for start in (0..rows).step_by(step) {
+        let part = sum(run(start, step.min(rows - start))?, dims)?;
+        total = total.add(&part.to_dtype(DType::F64)?)?;
+    }
+    total.to_dtype(dtype)
 }
 
 /// Both operands must live on the same device; there are no implicit
