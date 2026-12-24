@@ -25,7 +25,7 @@ use rstorch::prelude::*;
 
 /// Optimizer tensors go under `optim.`, apart from the model's.
 const PREFIX: &str = "optim.rmsprop.";
-/// What the optimizer's section starts with, to recognize it on loading.
+/// The first line of the optimizer's section, to recognize it on loading.
 const HEADER: &str = "kind=rmsprop version=1";
 
 /// The dtype to compute an update of a `dtype` parameter in. In 16 bits a small
@@ -100,8 +100,8 @@ impl Rmsprop {
 impl OptimizerState for Rmsprop {
     fn save_state(&self, _model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
         // `{:?}` writes a float so that it parses back to the same bits.
-        let scalars = [self.lr, self.alpha, self.eps].map(|value| format!("{value:?}"));
-        envelope.set_section("optimizer", format!("{HEADER}\n{}", scalars.join("\n")))?;
+        let Rmsprop { lr, alpha, eps, .. } = self;
+        envelope.set_section("optimizer", format!("{HEADER}\n{lr:?}\n{alpha:?}\n{eps:?}"))?;
         for (path, square) in &self.squares {
             envelope.insert_tensor(format!("{PREFIX}{path}"), HostTensor::from_tensor(square)?);
         }
@@ -117,15 +117,15 @@ impl OptimizerState for Rmsprop {
         };
         // First of all, is it ours? The tensors alone cannot tell: before the
         // first step there are none.
-        let Some(scalars) = text.strip_prefix(HEADER) else {
+        let Some((HEADER, scalars)) = text.split_once('\n') else {
             return refuse("it has another kind or version");
         };
-        let scalars: std::result::Result<Vec<f64>, _> =
-            scalars.split_whitespace().map(str::parse).collect();
+        let scalars: std::result::Result<Vec<f64>, _> = scalars.lines().map(str::parse).collect();
         let Ok(&[lr, alpha, eps]) = scalars.as_deref() else {
             return refuse("it needs three hyperparameters");
         };
-        if !(lr >= 0.0 && (0.0..1.0).contains(&alpha) && eps > 0.0) {
+        let in_range = lr >= 0.0 && (0.0..1.0).contains(&alpha) && eps > 0.0;
+        if !(in_range && lr.is_finite() && eps.is_finite()) {
             return refuse("a hyperparameter is out of range");
         }
 

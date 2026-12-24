@@ -552,9 +552,10 @@ impl<R: Rule> Engine<R> {
         state::store::<R>(envelope, &hypers, steps, model, &self.groups, &self.state)
     }
 
-    /// Refuse a `model` that is not the one this optimizer trained.
-    /// [`save`](Self::save) leaves out what `model` does not have, which for a
-    /// whole training run would lose moments without a word.
+    /// Refuse a `model` that is not the one this optimizer trained, or that was
+    /// converted since. [`save`](Self::save) leaves out what `model` does not
+    /// have, which for a whole training run would lose moments without a word,
+    /// and writes buffers that [`load`](Self::load) refuses.
     pub(crate) fn check_trained(&self, model: &dyn Module) -> Result<()> {
         let known: HashSet<GradKey> = param_paths(model).into_iter().map(|(_, key)| key).collect();
         let foreign = self.state.keys().filter(|key| !known.contains(key)).count();
@@ -568,6 +569,28 @@ impl<R: Rule> Engine<R> {
                      `Envelope` and give that back to its `load_state`, both with this model"
                 ),
             ));
+        }
+        let values = param_values(model);
+        for (path, key) in param_paths(model) {
+            let Some(state) = self.state.get(&key) else {
+                continue;
+            };
+            let value = &values[&path];
+            let dtype = value.dtype().accumulation_dtype();
+            for (name, buffer) in R::buffers(&state.buffers) {
+                if buffer.dtype() != dtype || buffer.dims() != value.dims() {
+                    return Err(Error::invalid_arg(
+                        "TrainState::new",
+                        format!(
+                            "the optimizer's `{name}` of `{path}` is {} {}, which a parameter of \
+                             dtype {} cannot be resumed with: the model was converted after a step",
+                            buffer.dtype(),
+                            buffer.shape(),
+                            value.dtype()
+                        ),
+                    ));
+                }
+            }
         }
         Ok(())
     }

@@ -259,6 +259,13 @@ impl Rule for SgdRule {
                 saved.clock
             )));
         }
+        // Only a parameter that the next update starts a velocity for is marked.
+        if momentum == 0.0 && saved.unstarted {
+            return Err(Error::persistence(format!(
+                "optimizer state says that `{path}` has yet to start a velocity, but its \
+                 momentum is zero"
+            )));
+        }
         Ok(velocity)
     }
 }
@@ -952,6 +959,9 @@ mod tests {
             ("unstarted.trunk.weight=1", "unstarted.trunk.weight=0"),
             ("unstarted.trunk.weight=1", "unstarted.trunk.gone=1"),
             ("clock.trunk.weight=1", "clock.trunk.weight=0"),
+            ("clock.trunk.weight=1\n", ""),
+            ("unstarted.trunk.weight=1", "unstarted.trunk.bias=1"),
+            ("hyper.momentum=0.9", "hyper.momentum=0.0"),
         ] {
             let mut damaged = Envelope::new();
             let text = section.replace(from, to);

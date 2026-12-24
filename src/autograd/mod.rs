@@ -1448,8 +1448,9 @@ impl Grads {
     /// within budget leaves the gradients untouched. The norm itself is
     /// [`norm`](Self::norm).
     ///
-    /// The norm adds up the parameters in the order they were created, so a run
-    /// gives the same bits again if it creates them in the same order. Building
+    /// The norm adds up the parameters and [traced](crate::Tensor::traced)
+    /// inputs in the order they were created, so a run gives the same bits again
+    /// if it creates them in the same order. Building
     /// layers on several threads at once, or replacing a
     /// [`Param`](crate::nn::Param) by a new one, changes that order.
     ///
