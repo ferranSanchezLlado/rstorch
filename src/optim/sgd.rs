@@ -95,17 +95,11 @@ impl Rule for SgdRule {
         hyper.lr_scale
     }
 
-    fn check(&self, param: &Param, hyper: SgdGroup, lr: f64, _clock: u64) -> Result<()> {
+    fn check(&self, dtype: DType, hyper: SgdGroup, lr: f64, _clock: u64) -> Result<()> {
         // Exactly the scalars the step will hand the kernel for this
         // parameter. SGD does not read its step clock: it has no bias
         // correction.
-        validate::sgd_scalars(
-            "step",
-            lr,
-            hyper.momentum,
-            hyper.weight_decay,
-            param.value().dtype().accumulation_dtype(),
-        )
+        validate::sgd_scalars("step", lr, hyper.momentum, hyper.weight_decay, dtype)
     }
 
     fn start(&self, _weights: &Tensor) -> Result<Velocity> {
@@ -206,21 +200,22 @@ impl Rule for SgdRule {
         [velocity.as_ref().filter(|_| read), None]
     }
 
+    fn lacks_buffer(velocity: &Velocity) -> bool {
+        velocity.is_none()
+    }
+
+    fn keeps_buffers(hyper: SgdGroup, dtype: DType) -> bool {
+        hyper.effective_momentum(dtype) != 0.0
+    }
+
     fn adopt(&mut self, base: &mut SgdGroup, incoming: &Incoming) -> Result<()> {
         base.momentum = incoming.hyper("momentum")?;
         base.weight_decay = incoming.hyper("weight_decay")?;
         Ok(())
     }
 
-    fn decode(&self, decode: Decode<'_, Self>) -> Result<Velocity> {
-        let Decode {
-            path,
-            saved,
-            value,
-            incoming,
-            base,
-            groups,
-        } = decode;
+    fn decode(&self, decode: Decode<'_>) -> Result<Velocity> {
+        let Decode { path, saved, value } = decode;
         let mut velocity = None;
         for (name, host) in &saved.buffers {
             match name.as_str() {
@@ -229,29 +224,6 @@ impl Rule for SgdRule {
                 }
                 other => return Err(state::unknown_buffer(Self::KIND, path, other)),
             }
-        }
-        // Whether a velocity is *required* depends on the momentum in force for
-        // this parameter's group, not on the base the file recorded. A group
-        // that sets `momentum(0.0)` keeps no velocity however large the base is,
-        // and a group that sets a non-zero momentum over a zero base keeps one —
-        // checking the base alone rejects the first (a valid configuration that
-        // then cannot be resumed at all) and waves the second through (the
-        // truncated file this check exists to catch). Overrides are code and so
-        // are the optimizer's own; only the base comes from the file.
-        let saved_base = SgdGroup {
-            momentum: incoming.hyper("momentum")?,
-            ..base
-        };
-        let momentum = groups
-            .resolve_with_base(saved_base, path)
-            .effective_momentum(value.dtype());
-        if velocity.is_none() && momentum != 0.0 && saved.clock > 0 {
-            return Err(Error::persistence(format!(
-                "optimizer state for `{path}` has no velocity buffer, but it was \
-                     saved by a momentum run (momentum={momentum}) after {} update(s), \
-                     which always writes one",
-                saved.clock
-            )));
         }
         Ok(velocity)
     }
@@ -339,6 +311,11 @@ impl Sgd {
     /// predicate first. `configure` is re-evaluated on every step against the
     /// current defaults, so a later [`set_lr`](Sgd::set_lr) or builder call
     /// still reaches groups that do not override that particular field.
+    ///
+    /// The closures should do nothing but answer. A step asks them once per
+    /// parameter, and saving or loading may ask them too. What they remember is
+    /// in no checkpoint, so a run whose groups change over time by themselves is
+    /// not resumed exactly.
     #[must_use]
     pub fn group(
         mut self,
@@ -417,6 +394,8 @@ impl Sgd {
     /// has already been updated carries no velocity — a momentum step always
     /// writes one, so its absence is a truncated file, and resuming without it
     /// would silently restart that parameter's velocity from its next gradient.
+    /// The file says so when there was none because momentum was turned on after
+    /// the last step.
     pub fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
         self.engine.load(model, envelope)
     }
@@ -916,6 +895,52 @@ mod tests {
         resumed.load_state(&model, &envelope).unwrap();
         close(resumed.lr(), 0.25, 1e-12);
         assert_eq!(resumed.param_steps(&model.trunk.weight), 1);
+    }
+
+    #[test]
+    fn momentum_turned_on_after_plain_steps_can_be_saved_and_resumed() {
+        let mut model = Net::ones();
+        // One group stays plain, so its parameters are not marked.
+        let mut opt = Sgd::new(0.1).group(|path| path.ends_with("bias"), |g| g.momentum(0.0));
+        step(&mut opt, &mut model);
+        opt = opt.momentum(0.9);
+        let mut envelope = Envelope::new();
+        opt.save_state(&model, &mut envelope).unwrap();
+        let section = envelope.section("optimizer").unwrap().to_owned();
+        assert!(section.contains("unstarted.trunk.weight=1\n"), "{section}");
+        assert!(!section.contains("unstarted.trunk.bias"), "{section}");
+
+        let build = || Sgd::new(9.0).group(|path| path.ends_with("bias"), |g| g.momentum(0.0));
+        let mut resumed = build();
+        resumed.load_state(&model, &envelope).unwrap();
+        let mut again = Envelope::new();
+        resumed.save_state(&model, &mut again).unwrap();
+        assert_eq!(again, envelope);
+
+        // The mark is only believed where it can be true.
+        for (from, to) in [
+            ("unstarted.trunk.weight=1\n", ""),
+            ("unstarted.trunk.weight=1", "unstarted.trunk.weight=0"),
+            ("unstarted.trunk.weight=1", "unstarted.trunk.gone=1"),
+            ("clock.trunk.weight=1", "clock.trunk.weight=0"),
+            ("clock.trunk.weight=1\n", ""),
+            ("unstarted.trunk.weight=1", "unstarted.trunk.bias=1"),
+            ("hyper.momentum=0.9", "hyper.momentum=0.0"),
+        ] {
+            let mut damaged = Envelope::new();
+            let text = section.replace(from, to);
+            assert_ne!(text, section);
+            damaged.set_section("optimizer", text).unwrap();
+            assert!(build().load_state(&model, &damaged).is_err(), "{to:?}");
+        }
+        step(&mut opt, &mut model);
+        let mut started = Envelope::new();
+        opt.save_state(&model, &mut started).unwrap();
+        assert!(!started.section("optimizer").unwrap().contains("unstarted"));
+        for (key, tensor) in started.tensors() {
+            envelope.insert_tensor(key.clone(), tensor.clone());
+        }
+        assert!(build().load_state(&model, &envelope).is_err());
     }
 
     #[test]

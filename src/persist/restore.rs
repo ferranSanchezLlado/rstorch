@@ -17,6 +17,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::persist::host_tensor::HostTensor;
 use crate::persist::options::{LoadOptions, MissingPolicy, UnexpectedPolicy};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One entry of the target's expected schema: its path and the dtype/dims a
@@ -144,24 +145,10 @@ pub fn stage(
     Ok(StagedTensors { entries })
 }
 
-/// [`stage`] for a caller that owns the loaded map, so a model-sized set of
-/// tensors is moved rather than copied.
-pub(crate) fn stage_owned(
+/// The checks of [`stage`] without its copy of every tensor.
+pub(crate) fn validate<T: Borrow<HostTensor>>(
     schema: &[Expected],
-    mut loaded: BTreeMap<String, HostTensor>,
-    options: &LoadOptions,
-) -> Result<StagedTensors> {
-    validate(schema, &loaded, options)?;
-    let entries = schema
-        .iter()
-        .filter_map(|exp| loaded.remove_entry(&exp.path))
-        .collect();
-    Ok(StagedTensors { entries })
-}
-
-fn validate(
-    schema: &[Expected],
-    loaded: &BTreeMap<String, HostTensor>,
+    loaded: &BTreeMap<String, T>,
     options: &LoadOptions,
 ) -> Result<()> {
     let mut expected_paths = BTreeSet::new();
@@ -203,6 +190,7 @@ fn validate(
     for exp in schema {
         match loaded.get(&exp.path) {
             Some(tensor) => {
+                let tensor = tensor.borrow();
                 if tensor.dtype() != exp.dtype {
                     return Err(Error::persistence(format!(
                         "tensor `{}` dtype mismatch: file has {}, target expects {}",

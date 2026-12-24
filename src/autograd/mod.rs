@@ -90,7 +90,7 @@ use std::sync::{Arc, Weak};
 /// Minted from a single process-wide atomic counter. This is *identity*,
 /// not ambient grad state — nothing about tracing is decided by a global;
 /// recording happens iff an input actually carries a [`Node`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct GradKey(u64);
 
 static NEXT_GRAD_KEY: AtomicU64 = AtomicU64::new(1);
@@ -1490,6 +1490,12 @@ impl Grads {
     /// within budget leaves the gradients untouched. The norm itself is
     /// [`norm`](Self::norm).
     ///
+    /// The norm adds up the parameters and [traced](crate::Tensor::traced)
+    /// inputs in the order they were created, so a run gives the same bits again
+    /// if it creates them in the same order. Building
+    /// layers on several threads at once, or replacing a
+    /// [`Param`](crate::nn::Param) by a new one, changes that order.
+    ///
     /// Traced gradients (see [`BackwardOptions::with_create_graph`]) stay
     /// differentiable, through the norm they were divided by as well.
     ///
@@ -1535,7 +1541,7 @@ impl Grads {
         // cancels, so that it leaves no trace in the derivative.
         let mut unit = self.scale(1.0 / norm)?;
         // One dtype and device to sum in, wide enough for all of them.
-        let values = || unit.grads.values().map(|grad| &grad.value);
+        let values = || unit.in_key_order().map(|grad| &grad.value);
         let Some(home) = values().max_by_key(|value| value.dtype() == DType::F64) else {
             return Ok(unit);
         };
@@ -1567,9 +1573,18 @@ impl Grads {
         if (1e-20..=f64::MAX).contains(&total) {
             return Ok(total.sqrt());
         }
-        self.grads
-            .values()
+        self.in_key_order()
             .try_fold(0.0f64, |norm, value| Ok(norm.hypot(value.norm()?)))
+    }
+
+    /// Every gradient, ordered by key: for a sum over all of them, whose last
+    /// bits depend on the order. The order of the map is another one in every
+    /// `Grads`. Keys are minted in the order parameters are created, so a model
+    /// built again by the same code sums in the same order.
+    fn in_key_order(&self) -> impl Iterator<Item = &Accumulated> {
+        let mut entries: Vec<_> = self.grads.iter().collect();
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        entries.into_iter().map(|(_, value)| value)
     }
 
     /// `Σ term(gₖ)` over every gradient in its accumulation dtype, where
@@ -1588,7 +1603,7 @@ impl Grads {
         // is one group, hence one read; a mixed model reads once per group,
         // still a constant rather than a per-parameter cost.
         let mut partials: Vec<Tensor> = Vec::new();
-        for value in self.grads.values() {
+        for value in self.in_key_order() {
             let partial = term(&value.wide()?)?;
             match partials
                 .iter_mut()

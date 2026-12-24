@@ -49,7 +49,9 @@ use std::sync::Arc;
 /// repeatedly for the same order every time. A fresh permutation per epoch is
 /// [`batches_for_epoch`](DataLoader::batches_for_epoch), which is also what
 /// makes an interrupted run resumable: epoch 7's order does not depend on
-/// epochs 0–6 having been walked.
+/// epochs 0–6 having been walked. [`batches_from`](DataLoader::batches_from)
+/// starts in the middle of an epoch, so an epoch and a batch number are all
+/// there is to save.
 ///
 /// # Multiple loaders over one dataset
 ///
@@ -219,10 +221,39 @@ impl<D: Dataset> DataLoader<D> {
     /// # }
     /// ```
     pub fn batches_for_epoch(&self, epoch: u64) -> Batches<'_, D> {
+        self.batches_from(epoch, 0)
+    }
+
+    /// The batches of epoch `epoch` from batch number `batch` on, for a run
+    /// that stopped after `batch` batches of it.
+    ///
+    /// They are exactly the ones the uninterrupted epoch would have ended with,
+    /// random [transforms](crate::data::transforms) included, and the batches
+    /// before them are not built. Build the loader as before, with the same
+    /// seeds and batch size over the same data; a loader has no other state.
+    /// If `batch` is [`num_batches`](DataLoader::num_batches) or more, the epoch
+    /// is over and nothing is left.
+    ///
+    /// ```
+    /// # use rstorch::data::{DataLoader, TensorDataset};
+    /// # use rstorch::{DType, Device, Result, Tensor};
+    /// # fn main() -> Result<()> {
+    /// # let x = Tensor::arange(0.0, 10.0, 1.0, DType::F32, &Device::Cpu)?;
+    /// let loader = DataLoader::new(TensorDataset::new(x.clone(), x)?, 2).shuffle(0);
+    /// let third = loader.batches_for_epoch(1).nth(2).unwrap()?.0;
+    ///
+    /// let mut resumed = loader.batches_from(1, 2);
+    /// assert_eq!(resumed.len(), 3);
+    /// assert_eq!(resumed.next().unwrap()?.0.to_vec::<f32>()?, third.to_vec::<f32>()?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn batches_from(&self, epoch: u64, batch: usize) -> Batches<'_, D> {
+        let plan = self.plan(epoch);
         Batches {
             dataset: &self.dataset,
-            plan: self.plan(epoch),
-            next: 0,
+            next: batch.min(plan.num_batches()),
+            plan,
         }
     }
 
@@ -279,6 +310,10 @@ impl Plan {
 /// [`Dataset::batch`] surfaces as an `Err` **item** — the loop can log and
 /// continue, or `?` out of the epoch, and iteration is not poisoned either
 /// way.
+///
+/// `nth` passes over batches without building them. `skip` may still build the
+/// last one it skips, so to start late use
+/// [`batches_from`](DataLoader::batches_from).
 #[derive(Debug)]
 pub struct Batches<'a, D> {
     dataset: &'a D,
@@ -297,6 +332,11 @@ impl<D: Dataset> Iterator for Batches<'_, D> {
         let indices = self.plan.indices(self.next);
         self.next += 1;
         Some(self.dataset.batch_for_epoch(self.plan.epoch, indices))
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Result<D::Batch>> {
+        self.next = self.next.saturating_add(n).min(self.plan.num_batches());
+        self.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

@@ -916,13 +916,6 @@ fn same_bits(got: &Outcome, want: &Outcome, dtype: DType) -> Checked {
     }
 }
 
-/// Entries, and the dtype, whose kernel rounds differently by layout today.
-///
-/// TEMPORARY: the `F32` softmax kernel divides when its rows are strided and
-/// multiplies by the reciprocal when they are dense (`backend::cpu::fused`).
-/// Fixed on improve/resume; delete after that merge.
-const LAYOUT_EXEMPT: &[(&str, DType)] = &[("softmax", DType::F32)];
-
 #[test]
 fn strided_operands_compute_the_bits_dense_ones_do() {
     check_all(|entry| {
@@ -933,8 +926,7 @@ fn strided_operands_compute_the_bits_dense_ones_do() {
             let dtypes = [DType::F64, DType::F32, DType::F16, DType::BF16];
             dtypes.map(|dtype| (scale, dtype))
         });
-        let exempt = |dtype| LAYOUT_EXEMPT.contains(&(entry.name, dtype));
-        for (scale, dtype) in cases.filter(|&(_, dtype)| !exempt(dtype)) {
+        for (scale, dtype) in cases {
             for kind in ["permuted", "narrowed", "broadcast"] {
                 let inputs = strided(&entry.inputs(scale, dtype), kind);
                 let dense = inputs.iter().map(|x| from_f64_vec(&to_f64_vec(x)?, x));

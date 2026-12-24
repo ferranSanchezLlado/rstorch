@@ -68,11 +68,19 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 | `data` | `Dataset`, `DataLoader` with samplers and background prefetching, augmentation, padding, in-memory, CSV and text-line datasets, MNIST, CIFAR-10, Tiny Shakespeare, and Hugging Face Hub downloads |
 | `text` | Trainable `CharTokenizer` and `BpeTokenizer` with save/load, and `ByteLevelBpe` for GPT-2 and compatible Hugging Face `tokenizer.json` files |
 | `models` | `DecoderTransformer`, which can also load GPT-2, its key/value cache, and token sampling with streaming output for any language model |
-| `persist` | Safetensors state, versioned checkpoint envelopes, and importing PyTorch / Hugging Face weights |
+| `persist` | Safetensors state, versioned checkpoint envelopes, exact training resume (`TrainState`), and importing PyTorch / Hugging Face weights |
 
 Model checkpoints contain model state. The transformer convenience checkpoint
 contains its config and model tensors, not optimizer, RNG, cache, tokenizer, or
 application state. Model and optimizer loads can be restored independently.
+`persist::TrainState` saves a whole run instead: model, optimizer, dropout
+streams, frozen parameters, and your own generators, tensors and counters. It
+restores model and optimizer together or not at all, and with
+`DataLoader::batches_from` the resumed run computes the same losses as one that
+was never stopped, bit for bit on the CPU. That takes the same program: optimizer
+groups, dropout probabilities and data are not in the file. The type's
+documentation lists what else can make a difference. See
+[`examples/resume.rs`](examples/resume.rs).
 Save the tokenizer next to it with `CharTokenizer::save` or `BpeTokenizer::save`.
 Checkpoint files have no checksum or authentication; add an integrity check
 when loading files from an untrusted or transported source.
@@ -114,6 +122,7 @@ println!("{}", String::from_utf8_lossy(&tokenizer.decode_bytes(&rows[0])?));
 cargo run --example tensors
 cargo run --example mlp
 cargo run --example custom_optimizer
+cargo run --example resume
 cargo run --release --example lstm
 cargo run --example import_weights
 cargo run --example typed --features typed

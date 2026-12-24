@@ -97,12 +97,11 @@ impl Rule for AdamRule {
         hyper.lr_scale
     }
 
-    fn check(&self, param: &Param, hyper: AdamGroup, lr: f64, clock: u64) -> Result<()> {
+    fn check(&self, dtype: DType, hyper: AdamGroup, lr: f64, clock: u64) -> Result<()> {
         // Exactly the scalars the step will hand the kernel, including its
         // own bias-correction clock.
         let scalars = kernel_scalars(lr, hyper, self.decoupled, clock);
-        let acc = param.value().dtype().accumulation_dtype();
-        crate::optim::validate::adam_scalars("step", &scalars, acc)
+        crate::optim::validate::adam_scalars("step", &scalars, dtype)
     }
 
     fn start(&self, weights: &Tensor) -> Result<Moments> {
@@ -246,10 +245,8 @@ impl Rule for AdamRule {
         Ok(())
     }
 
-    fn decode(&self, decode: Decode<'_, Self>) -> Result<Moments> {
-        let Decode {
-            path, saved, value, ..
-        } = decode;
+    fn decode(&self, decode: Decode<'_>) -> Result<Moments> {
+        let Decode { path, saved, value } = decode;
         let mut m = None;
         let mut v = None;
         for (name, host) in &saved.buffers {
@@ -418,6 +415,11 @@ impl Adam {
     /// predicate first. `configure` is re-evaluated on every step against the
     /// current defaults, so a later [`set_lr`](Adam::set_lr) or builder call
     /// still reaches groups that do not override that particular field.
+    ///
+    /// The closures should do nothing but answer. A step asks them once per
+    /// parameter, and saving or loading may ask them too. What they remember is
+    /// in no checkpoint, so a run whose groups change over time by themselves is
+    /// not resumed exactly.
     #[must_use]
     pub fn group(
         mut self,
