@@ -23,7 +23,7 @@
 //! One more line, `unstarted.<path>=1`, marks a parameter that has been updated
 //! but has no buffer yet although its next update will read one: SGD whose
 //! momentum was turned on after plain steps. Without it a missing buffer is a
-//! truncated file.
+//! truncated file. (1.0.0 refuses the line, as it did such a file without it.)
 //!
 //! Reads are strict: an unknown key, an unparseable number, a wrong `kind` or a
 //! stale `version` is an [`Error::Persistence`](crate::Error::Persistence)
@@ -44,7 +44,7 @@ use crate::nn::Module;
 use crate::persist::{Envelope, HostTensor};
 use crate::tensor::Tensor;
 
-use super::engine::{self, Decode, Groups, ParamState, Rule, States};
+use super::engine::{self, Decode, ParamState, Rule, States};
 use crate::checkpoint::{from_host_tensor, to_host_tensor};
 
 /// The envelope section name (the one `persist` documents for this purpose).
@@ -163,8 +163,8 @@ pub(crate) fn store<R: Rule>(
     hypers: &[(&'static str, f64)],
     steps: u64,
     model: &dyn Module,
-    groups: &Groups<R::Hyper>,
     state: &States<R::Buffers>,
+    is_unstarted: impl Fn(&str, &Tensor, &ParamState<R::Buffers>) -> bool,
 ) -> Result<()> {
     let paths = engine::param_paths(model);
     let values = engine::param_values(model);
@@ -172,12 +172,10 @@ pub(crate) fn store<R: Rule>(
         .iter()
         .filter_map(|(path, key)| {
             let entry = state.get(key)?;
-            let dtype = values[path].dtype();
             Some(OutgoingParam {
                 path,
                 clock: entry.clock,
-                unstarted: entry.clock > 0
-                    && R::is_unstarted(&entry.buffers, groups.resolve(path), dtype),
+                unstarted: is_unstarted(path, &values[path], entry),
                 buffers: R::buffers(&entry.buffers),
             })
         })
@@ -206,6 +204,20 @@ impl Incoming {
     /// The number of `step` calls the saved optimizer had made.
     pub(crate) fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// Refuse clocks that no run of successful steps can have. A parameter with
+    /// state was updated at least once, and at most once in every step.
+    pub(crate) fn check_clocks(&self) -> Result<()> {
+        for (path, param) in &self.params {
+            if param.clock == 0 || param.clock > self.steps {
+                return Err(Error::persistence(format!(
+                    "optimizer state has {} update(s) of `{path}` in {} step(s)",
+                    param.clock, self.steps
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Per-parameter state, keyed by dotted path.
@@ -382,8 +394,6 @@ pub(crate) fn restore<R: Rule>(
     model: &dyn Module,
     incoming: &Incoming,
     rule: &R,
-    groups: &Groups<R::Hyper>,
-    base: R::Hyper,
 ) -> Result<States<R::Buffers>> {
     let values = engine::param_values(model);
     let keys: HashMap<String, GradKey> = engine::param_paths(model).into_iter().collect();
@@ -394,14 +404,7 @@ pub(crate) fn restore<R: Rule>(
             key,
             ParamState {
                 clock: saved.clock,
-                buffers: rule.decode(Decode {
-                    path,
-                    saved,
-                    value,
-                    incoming,
-                    base,
-                    groups,
-                })?,
+                buffers: rule.decode(Decode { path, saved, value })?,
             },
         );
     }

@@ -95,17 +95,11 @@ impl Rule for SgdRule {
         hyper.lr_scale
     }
 
-    fn check(&self, param: &Param, hyper: SgdGroup, lr: f64, _clock: u64) -> Result<()> {
+    fn check(&self, dtype: DType, hyper: SgdGroup, lr: f64, _clock: u64) -> Result<()> {
         // Exactly the scalars the step will hand the kernel for this
         // parameter. SGD does not read its step clock: it has no bias
         // correction.
-        validate::sgd_scalars(
-            "step",
-            lr,
-            hyper.momentum,
-            hyper.weight_decay,
-            param.value().dtype().accumulation_dtype(),
-        )
+        validate::sgd_scalars("step", lr, hyper.momentum, hyper.weight_decay, dtype)
     }
 
     fn start(&self, _weights: &Tensor) -> Result<Velocity> {
@@ -206,10 +200,12 @@ impl Rule for SgdRule {
         [velocity.as_ref().filter(|_| read), None]
     }
 
-    /// Plain steps keep no velocity, so turning momentum on after some leaves
-    /// updated parameters without one.
-    fn is_unstarted(velocity: &Velocity, hyper: SgdGroup, dtype: DType) -> bool {
-        velocity.is_none() && hyper.effective_momentum(dtype) != 0.0
+    fn lacks_buffer(velocity: &Velocity) -> bool {
+        velocity.is_none()
+    }
+
+    fn keeps_buffers(hyper: SgdGroup, dtype: DType) -> bool {
+        hyper.effective_momentum(dtype) != 0.0
     }
 
     fn adopt(&mut self, base: &mut SgdGroup, incoming: &Incoming) -> Result<()> {
@@ -218,15 +214,8 @@ impl Rule for SgdRule {
         Ok(())
     }
 
-    fn decode(&self, decode: Decode<'_, Self>) -> Result<Velocity> {
-        let Decode {
-            path,
-            saved,
-            value,
-            incoming,
-            base,
-            groups,
-        } = decode;
+    fn decode(&self, decode: Decode<'_>) -> Result<Velocity> {
+        let Decode { path, saved, value } = decode;
         let mut velocity = None;
         for (name, host) in &saved.buffers {
             match name.as_str() {
@@ -235,36 +224,6 @@ impl Rule for SgdRule {
                 }
                 other => return Err(state::unknown_buffer(Self::KIND, path, other)),
             }
-        }
-        // Whether a velocity is *required* depends on the momentum in force for
-        // this parameter's group, not on the base the file recorded. A group
-        // that sets `momentum(0.0)` keeps no velocity however large the base is,
-        // and a group that sets a non-zero momentum over a zero base keeps one —
-        // checking the base alone rejects the first (a valid configuration that
-        // then cannot be resumed at all) and waves the second through (the
-        // truncated file this check exists to catch). Overrides are code and so
-        // are the optimizer's own; only the base comes from the file.
-        let saved_base = SgdGroup {
-            momentum: incoming.hyper("momentum")?,
-            ..base
-        };
-        let momentum = groups
-            .resolve_with_base(saved_base, path)
-            .effective_momentum(value.dtype());
-        if velocity.is_none() && momentum != 0.0 && saved.clock > 0 && !saved.unstarted {
-            return Err(Error::persistence(format!(
-                "optimizer state for `{path}` has no velocity buffer, but it was \
-                     saved by a momentum run (momentum={momentum}) after {} update(s), \
-                     which always writes one",
-                saved.clock
-            )));
-        }
-        // Only a parameter that the next update starts a velocity for is marked.
-        if momentum == 0.0 && saved.unstarted {
-            return Err(Error::persistence(format!(
-                "optimizer state says that `{path}` has yet to start a velocity, but its \
-                 momentum is zero"
-            )));
         }
         Ok(velocity)
     }
@@ -352,6 +311,11 @@ impl Sgd {
     /// predicate first. `configure` is re-evaluated on every step against the
     /// current defaults, so a later [`set_lr`](Sgd::set_lr) or builder call
     /// still reaches groups that do not override that particular field.
+    ///
+    /// The closures should do nothing but answer. A step asks them once per
+    /// parameter, and saving or loading may ask them too. What they remember is
+    /// in no checkpoint, so a run whose groups change over time by themselves is
+    /// not resumed exactly.
     #[must_use]
     pub fn group(
         mut self,

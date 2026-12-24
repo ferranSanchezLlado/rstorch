@@ -88,7 +88,8 @@
 //! The **first** matching predicate wins, and a group states only its
 //! differences from the optimizer's own hyperparameters — so
 //! [`set_lr`](Adam::set_lr) and the [`schedule`] functions keep moving every
-//! group together.
+//! group together. The closures should have no memory: they are asked in every
+//! step and sometimes when saving or loading, and are in no checkpoint.
 //!
 //! # Per-parameter step clocks
 //!

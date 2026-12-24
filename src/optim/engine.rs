@@ -53,9 +53,9 @@ pub(crate) trait Rule: Copy {
     /// moving every group together — so the engine, not the rule, applies it.
     fn lr_scale(hyper: &Self::Hyper) -> f64;
 
-    /// Reject out-of-range scalars for one parameter, given the effective
-    /// learning rate and the step clock this parameter's update will use.
-    fn check(&self, param: &Param, hyper: Self::Hyper, lr: f64, clock: u64) -> Result<()>;
+    /// Reject out-of-range scalars for a parameter accumulated in `dtype`, given
+    /// the effective learning rate and the step clock its update will use.
+    fn check(&self, dtype: DType, hyper: Self::Hyper, lr: f64, clock: u64) -> Result<()>;
 
     /// The buffers a parameter shaped like `weights` starts from.
     fn start(&self, weights: &Tensor) -> Result<Self::Buffers>;
@@ -80,10 +80,15 @@ pub(crate) trait Rule: Copy {
         dtype: DType,
     ) -> [Option<&Tensor>; 2];
 
-    /// Whether the next update of a parameter of `dtype` starts a buffer that an
-    /// updated parameter would normally have.
-    fn is_unstarted(_buffers: &Self::Buffers, _hyper: Self::Hyper, _dtype: DType) -> bool {
+    /// Whether an updated parameter with these buffers has fewer than it might.
+    fn lacks_buffer(_buffers: &Self::Buffers) -> bool {
         false
+    }
+
+    /// Whether an update with `hyper` of a parameter accumulated in `dtype`
+    /// leaves every buffer behind.
+    fn keeps_buffers(_hyper: Self::Hyper, _dtype: DType) -> bool {
+        true
     }
 
     /// Take a checkpoint's hyperparameters, rejecting a file this optimizer
@@ -91,10 +96,11 @@ pub(crate) trait Rule: Copy {
     /// rejection here has changed nothing.
     fn adopt(&mut self, base: &mut Self::Hyper, incoming: &Incoming) -> Result<()>;
 
-    /// Rebuild one parameter's buffers from a checkpoint. This is also where an
-    /// optimizer's own integrity rules live: SGD refuses a momentum run with no
-    /// velocity, Adam refuses half a moment pair.
-    fn decode(&self, decode: Decode<'_, Self>) -> Result<Self::Buffers>;
+    /// Rebuild one parameter's buffers from a checkpoint. Adam refuses half a
+    /// moment pair here. SGD cannot say yet whether a velocity is missing, since
+    /// that depends on the parameter's group: see
+    /// [`lacks_buffer`](Rule::lacks_buffer).
+    fn decode(&self, decode: Decode<'_>) -> Result<Self::Buffers>;
 }
 
 /// A parameter-path predicate: given a dotted visitor path
@@ -225,21 +231,13 @@ pub(crate) struct Update<'a, R: Rule> {
 }
 
 /// Everything one parameter's buffers are decoded from, on the way back in.
-pub(crate) struct Decode<'a, R: Rule> {
+pub(crate) struct Decode<'a> {
     /// The dotted path the checkpoint filed this parameter under.
     pub(crate) path: &'a str,
     /// Its saved clock and its host-side buffers, by name.
     pub(crate) saved: &'a IncomingParam,
     /// The parameter itself, to check those buffers against.
     pub(crate) value: &'a Tensor,
-    /// The whole incoming section, for a rule whose integrity check depends on
-    /// a saved hyperparameter.
-    pub(crate) incoming: &'a Incoming,
-    /// The adopted base hyperparameters from the checkpoint.
-    pub(crate) base: R::Hyper,
-    /// The optimizer's current groups: overrides are code and are never
-    /// persisted, so only a base can come from the file.
-    pub(crate) groups: &'a Groups<R::Hyper>,
 }
 
 /// One optimizer's whole state — base learning rate, the rule's own
@@ -254,6 +252,9 @@ pub(crate) struct Engine<R: Rule> {
     groups: Groups<R::Hyper>,
     state: States<R::Buffers>,
     steps: u64,
+    /// Whether hyperparameters or groups were changed after a step, so that a
+    /// parameter can lack a buffer that its next update would read.
+    reconfigured: bool,
 }
 
 impl<R: Rule> Engine<R> {
@@ -266,11 +267,13 @@ impl<R: Rule> Engine<R> {
             groups: Groups::new(base),
             state: States::new(),
             steps: 0,
+            reconfigured: false,
         }
     }
 
     /// Mutate the base hyperparameters (the optimizer's builder methods).
     pub(crate) fn base_mut(&mut self) -> &mut R::Hyper {
+        self.reconfigured |= !self.state.is_empty();
         self.groups.base_mut()
     }
 
@@ -280,6 +283,7 @@ impl<R: Rule> Engine<R> {
         predicate: impl Fn(&str) -> bool + Send + Sync + 'static,
         configure: impl Fn(R::Hyper) -> R::Hyper + Send + Sync + 'static,
     ) {
+        self.reconfigured |= !self.state.is_empty();
         self.groups.push(predicate, configure);
     }
 
@@ -369,7 +373,8 @@ impl<R: Rule> Engine<R> {
             }
             let hyper = self.groups.resolve(path);
             let lr = self.lr * R::lr_scale(&hyper);
-            if let Err(error) = self.rule.check(param, hyper, lr, clock) {
+            let dtype = param.value().dtype().accumulation_dtype();
+            if let Err(error) = self.rule.check(dtype, hyper, lr, clock) {
                 invalid = Some(error);
                 return;
             }
@@ -548,20 +553,34 @@ impl<R: Rule> Engine<R> {
     pub(crate) fn save(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
         let mut hypers = vec![("lr", self.lr)];
         hypers.extend(self.rule.hypers(*self.groups.base()));
+        // Groups are closures of the user's, and asking them has side effects if
+        // they have. So only ask where the answer is not known.
+        let is_unstarted = |path: &str, value: &Tensor, state: &ParamState<R::Buffers>| {
+            self.reconfigured
+                && state.clock > 0
+                && R::lacks_buffer(&state.buffers)
+                && R::keeps_buffers(
+                    self.groups.resolve(path),
+                    value.dtype().accumulation_dtype(),
+                )
+        };
         let steps = self.steps;
-        state::store::<R>(envelope, &hypers, steps, model, &self.groups, &self.state)
+        state::store::<R>(envelope, &hypers, steps, model, &self.state, is_unstarted)
     }
 
     /// Refuse a `model` that is not the one this optimizer trained, or that was
     /// converted since. [`save`](Self::save) leaves out what `model` does not
     /// have, which for a whole training run would lose moments without a word,
-    /// and writes buffers that [`load`](Self::load) refuses.
+    /// and writes what [`load_run`](Self::load_run) refuses.
     pub(crate) fn check_trained(&self, model: &dyn Module) -> Result<()> {
+        const OP: &str = "TrainState::new";
+        let base = *self.groups.base();
+        self.rule.check(DType::F64, base, self.lr, 1)?;
         let known: HashSet<GradKey> = param_paths(model).into_iter().map(|(_, key)| key).collect();
         let foreign = self.state.keys().filter(|key| !known.contains(key)).count();
         if foreign > 0 {
             return Err(Error::invalid_arg(
-                "TrainState::new",
+                OP,
                 format!(
                     "the optimizer has state for {foreign} parameter(s) that this model does not \
                      have: it trained another model, or one of the model's `Param`s was replaced \
@@ -575,12 +594,22 @@ impl<R: Rule> Engine<R> {
             let Some(state) = self.state.get(&key) else {
                 continue;
             };
+            if state.clock == 0 || state.clock > self.steps {
+                return Err(Error::invalid_arg(
+                    OP,
+                    format!(
+                        "`{path}` has {} updates in {} steps of the optimizer, which no run of \
+                         successful steps can have",
+                        state.clock, self.steps
+                    ),
+                ));
+            }
             let value = &values[&path];
             let dtype = value.dtype().accumulation_dtype();
             for (name, buffer) in R::buffers(&state.buffers) {
                 if buffer.dtype() != dtype || buffer.dims() != value.dims() {
                     return Err(Error::invalid_arg(
-                        "TrainState::new",
+                        OP,
                         format!(
                             "the optimizer's `{name}` of `{path}` is {} {}, which a parameter of \
                              dtype {} cannot be resumed with: the model was converted after a step",
@@ -601,21 +630,37 @@ impl<R: Rule> Engine<R> {
     /// All-or-nothing: the hyperparameters are adopted onto copies, range
     /// checked, and every buffer is decoded and checked against its parameter
     /// before *any* of this optimizer's own state is replaced.
+    ///
+    /// The groups are asked last, because asking may have side effects.
     pub(crate) fn load(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
+        self.adopt(model, state::load(envelope, R::KIND)?)
+    }
+
+    /// [`load`](Self::load), refusing clocks that no run can have.
+    pub(crate) fn load_run(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
         let incoming = state::load(envelope, R::KIND)?;
+        incoming.check_clocks()?;
+        self.adopt(model, incoming)
+    }
+
+    fn adopt(&mut self, model: &dyn Module, incoming: Incoming) -> Result<()> {
         incoming.expect_hypers(R::HYPERS)?;
         let lr = incoming.hyper("lr")?;
         let mut rule = self.rule;
         let mut base = *self.groups.base();
         rule.adopt(&mut base, &incoming)?;
-        self.check_adopted(model, &rule, lr, base)?;
-        let restored = state::restore(model, &incoming, &rule, &self.groups, base)?;
+        // Whatever the groups make of them, and also if every parameter is
+        // frozen, these have to be numbers that some parameter could use.
+        rule.check(DType::F64, base, lr, 1)?;
+        let restored = state::restore(model, &incoming, &rule)?;
+        self.check_adopted(model, &incoming, &restored, &rule, lr, base)?;
 
         self.lr = lr;
         self.rule = rule;
         *self.groups.base_mut() = base;
         self.steps = incoming.steps();
         self.state = restored;
+        self.reconfigured = incoming.params().values().any(|param| param.unstarted);
         Ok(())
     }
 
@@ -628,24 +673,56 @@ impl<R: Rule> Engine<R> {
     /// this method's caller documents. The clock is `1` rather than the
     /// restored count: the checked quantity is the *scalars*, and every
     /// reachable clock produces a bias correction in the same validated range.
-    fn check_adopted(&self, model: &dyn Module, rule: &R, lr: f64, base: R::Hyper) -> Result<()> {
-        let mut invalid = None;
+    ///
+    /// Whether a velocity is *required* depends on the momentum in force for a
+    /// parameter's group as well, not on the base the file recorded. A group
+    /// that sets `momentum(0.0)` keeps none however large the base is, and one
+    /// that sets a non-zero momentum over a zero base keeps one.
+    fn check_adopted(
+        &self,
+        model: &dyn Module,
+        incoming: &Incoming,
+        restored: &States<R::Buffers>,
+        rule: &R,
+        lr: f64,
+        base: R::Hyper,
+    ) -> Result<()> {
+        let mut result = Ok(());
         visit_all(model, &mut |path, leaf| {
             let Leaf::Param(param) = leaf else {
                 return;
             };
-            if param.is_frozen() || invalid.is_some() {
+            let lacking = restored
+                .get(&param.grad_key())
+                .filter(|state| state.clock > 0 && R::lacks_buffer(&state.buffers));
+            if result.is_err() || (param.is_frozen() && lacking.is_none()) {
                 return;
             }
             let hyper = self.groups.resolve_with_base(base, path);
-            if let Err(error) = rule.check(param, hyper, lr * R::lr_scale(&hyper), 1) {
-                invalid = Some(error);
+            let dtype = param.value().dtype().accumulation_dtype();
+            if !param.is_frozen() {
+                result = rule.check(dtype, hyper, lr * R::lr_scale(&hyper), 1);
             }
+            let Some(state) = lacking.filter(|_| result.is_ok()) else {
+                return;
+            };
+            result = match (
+                R::keeps_buffers(hyper, dtype),
+                incoming.params()[path].unstarted,
+            ) {
+                (true, false) => Err(Error::persistence(format!(
+                    "optimizer state for `{path}` has no velocity buffer, but it was saved by a \
+                     momentum run after {} update(s), which always writes one",
+                    state.clock
+                ))),
+                (false, true) => Err(Error::persistence(format!(
+                    "optimizer state says that `{path}` has yet to start a velocity, but its \
+                     momentum is zero"
+                ))),
+                _ => Ok(()),
+            };
         });
-        match invalid {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        result
     }
 }
 
