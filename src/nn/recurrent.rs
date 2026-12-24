@@ -731,6 +731,7 @@ impl Stack {
         for (i, weights) in self.weights.iter().enumerate() {
             weights.visit(&Stack::suffix(self.config.directions(), i), visitor);
         }
+        // The name is part of the file format of `persist::TrainState`.
         visitor.module("dropout", &self.dropout);
     }
 

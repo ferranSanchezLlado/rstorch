@@ -77,6 +77,7 @@ pub struct Dropout {
     rng: Rng,
 }
 
+// The name is part of the file format of `persist::TrainState`.
 impl Module for Dropout {
     fn visit(&self, visitor: &mut Visitor) {
         if self.p > 0.0 {

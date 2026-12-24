@@ -347,6 +347,7 @@ fn fine_tuning_a_transformer_resumes_exactly() -> Result<()> {
     check_every_stop::<TransformerRun>("transformer", 6)
 }
 
+/// These names are in saved files, so they must not change.
 #[test]
 fn every_layer_that_drops_has_a_named_stream() -> Result<()> {
     let names = |model: &dyn Module| -> Result<Vec<String>> {
@@ -366,8 +367,16 @@ fn every_layer_that_drops_has_a_named_stream() -> Result<()> {
             "dropouts.residual.rng"
         ]
     );
-    // Nothing is drawn without dropout, so there is nothing to save.
     let mut rng = Rng::seed(0);
+    let config = RecurrentConfig::new(2, 2).with_dropout(0.1);
+    let lstm = Lstm::from_config(config.clone(), cpu, &mut rng)?;
+    let rnn = Rnn::from_config(config.clone(), cpu, &mut rng)?;
+    let gru = Gru::from_config(config, cpu, &mut rng)?;
+    for layer in [&lstm as &dyn Module, &rnn, &gru] {
+        assert_eq!(names(layer)?, ["dropout.rng"]);
+    }
+    assert_eq!(names(&Dropout::new(0.1, &mut rng)?)?, ["rng"]);
+    // Nothing is drawn without dropout, so there is nothing to save.
     assert!(Lstm::new(2, 2, cpu, &mut rng)?.rng_states()?.is_empty());
     let config = TransformerConfig::new(7, 6, 8, 2, 1);
     assert!(

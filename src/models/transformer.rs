@@ -621,6 +621,10 @@ where
 
 /// The dropout layers of a model. All blocks share them, so that each kind
 /// draws from one random stream whatever the number of blocks.
+///
+/// The names of these fields, and of the one that holds this struct, are the
+/// paths of the streams in a saved [`TrainState`](crate::persist::TrainState).
+/// Renaming one breaks existing files.
 #[derive(rstorch::Module)]
 struct Dropouts {
     embedding: Dropout,

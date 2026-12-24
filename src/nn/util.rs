@@ -540,7 +540,8 @@ pub(crate) fn to_dtype<M: Module + ?Sized>(module: &mut M, dtype: DType) -> Resu
 /// A model's own inherent method of the same name takes precedence over the one
 /// here if both take the same kind of `self`. If the model's takes `&mut self`
 /// where this trait takes `&self` ([`for_each_param`](Self::for_each_param),
-/// [`num_trainable_params`](Self::num_trainable_params)), calling it on an owned
+/// [`num_trainable_params`](Self::num_trainable_params),
+/// [`rng_states`](Self::rng_states)), calling it on an owned
 /// `model` picks the trait's. A qualified call is unambiguous either way:
 /// `MyModel::for_each_param(&mut model, ..)` or
 /// `ModuleExt::for_each_param(&model, ..)`.
@@ -719,7 +720,10 @@ pub trait ModuleExt: Module {
     ///
     /// A layer of your own takes part by marking its `Rng` field
     /// `#[module(rng)]`, or by calling [`Visitor::rng`](crate::nn::Visitor::rng)
-    /// in a hand-written walk.
+    /// in a hand-written walk. An `Rng` under `#[module(skip)]`, which was the
+    /// only way to have one before, is missing here without any error.
+    ///
+    /// The paths of the built-in layers do not change between versions.
     ///
     /// # Errors
     ///
