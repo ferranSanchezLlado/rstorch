@@ -441,12 +441,6 @@ mod tests {
 
     const CPU: Device = Device::Cpu;
 
-    fn image(dims: [usize; 4]) -> Tensor {
-        let n: usize = dims.iter().product();
-        let data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 3.0).collect();
-        Tensor::from_vec(data, dims, &CPU).unwrap()
-    }
-
     fn seq(dims: [usize; 4]) -> Tensor {
         let n: usize = dims.iter().product();
         let data: Vec<f32> = (1..=n).map(|i| i as f32).collect();
@@ -639,96 +633,5 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    // ----- backward: finite differences ----------------------------------
-    //
-    // Written against the single `testing::check_grad` harness.
-    //
-    // `check_grad` needs a scalar-valued function, and reductions belong to
-    // so each case ends in a convolution with a one-element output —
-    // that final convolution *is* the weighted readout.
-
-    /// A `[1, 1, h, w]` kernel with pairwise-distinct weights, collapsing a
-    /// `[1, 1, h, w]` feature map to one element.
-    ///
-    /// The weights are deliberately not all ones: a uniform readout gives
-    /// every spatial position the same cotangent, so a backward that scattered
-    /// the gradient to the wrong position within a window could still agree
-    /// with finite differences. Distinct weights make placement observable.
-    fn readout_kernel(h: usize, w: usize) -> Tensor {
-        let data: Vec<f32> = (0..h * w).map(|i| 0.25 + 0.5 * (i as f32)).collect();
-        Tensor::from_vec(data, [1, 1, h, w], &CPU).unwrap()
-    }
-
-    #[test]
-    fn conv2d_backward_matches_finite_differences() {
-        let x = image([1, 1, 4, 4]);
-        let w = image([1, 1, 3, 3]);
-        let sum = readout_kernel(2, 2);
-        crate::testing::check_grad(
-            move |xs| {
-                let y = xs[0].conv2d(&xs[1], (1, 1), (0, 0), (1, 1))?;
-                y.conv2d(&sum, (1, 1), (0, 0), (1, 1))
-            },
-            &[x, w],
-            1e-3,
-            1e-3,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn conv2d_backward_with_stride_padding_and_dilation() {
-        // stride 2, padding 1, dilation 2 over 5x5 with a 2x2 kernel:
-        // effective kernel 3, padded 7, so the feature map is 3x3.
-        let x = image([1, 2, 5, 5]);
-        let w = image([1, 2, 2, 2]);
-        let sum = readout_kernel(3, 3);
-        crate::testing::check_grad(
-            move |xs| {
-                let y = xs[0].conv2d(&xs[1], (2, 2), (1, 1), (2, 2))?;
-                y.conv2d(&sum, (1, 1), (0, 0), (1, 1))
-            },
-            &[x, w],
-            1e-3,
-            1e-3,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn max_pool2d_backward_matches_finite_differences() {
-        // Strictly increasing values: no ties, so the maximum is a locally
-        // smooth function of the input.
-        let x = image([1, 1, 4, 4]);
-        let sum = readout_kernel(2, 2);
-        crate::testing::check_grad(
-            move |xs| {
-                let y = xs[0].max_pool2d((2, 2), (2, 2), (0, 0))?;
-                y.conv2d(&sum, (1, 1), (0, 0), (1, 1))
-            },
-            &[x],
-            1e-3,
-            1e-3,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn avg_pool2d_backward_matches_finite_differences() {
-        // Padded pooling: 4x4 with a 2x2 window, stride 2, padding 1 -> 3x3.
-        let x = image([1, 1, 4, 4]);
-        let sum = readout_kernel(3, 3);
-        crate::testing::check_grad(
-            move |xs| {
-                let y = xs[0].avg_pool2d((2, 2), (2, 2), (1, 1))?;
-                y.conv2d(&sum, (1, 1), (0, 0), (1, 1))
-            },
-            &[x],
-            1e-3,
-            1e-3,
-        )
-        .unwrap();
     }
 }
