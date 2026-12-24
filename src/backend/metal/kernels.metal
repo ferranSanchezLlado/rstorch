@@ -254,32 +254,29 @@ TILED_MATMUL(float, f32, FROM_F32)
 #define GEMM_BLOCK 32
 #define GEMM_DEPTH 16
 #define GEMM_THREADS 128
-#define GEMM_KERNEL(TYPE, NAME, FROM_ACC) \
-kernel void gemm_##NAME( \
-    device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device TYPE* out [[buffer(2)]], \
-    constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
-    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], \
-    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+// The body, given `m`, `k` and `n`. At depth `q` a thread packs `LHS(i)`, the
+// element of `lhs` in row `row + ar` and column `q + ac + i`, and `RHS(i)`, that
+// of `rhs` in row `q + bq` and column `col + bc + i`. `BEGIN` and `END` run
+// around that for whatever the four elements share.
+#define GEMM_BODY(FROM_ACC, SETUP, BEGIN, LHS, RHS, END) \
     threadgroup float a[GEMM_BLOCK * GEMM_DEPTH]; \
     threadgroup float b[GEMM_DEPTH * GEMM_BLOCK]; \
     threadgroup float c[GEMM_BLOCK * GEMM_BLOCK]; \
-    uint m = uint(p[0]), k = uint(p[1]), n = uint(p[2]), row = group.y * GEMM_BLOCK, col = group.x * GEMM_BLOCK; \
-    ulong li = p[3], ri = p[4]; uint rest = group.z; \
-    for (uint x = br; x > 0; --x) { ulong at = take_coord(rest, bd[x - 1]); li += at * lbs[x - 1]; ri += at * rbs[x - 1]; } \
+    uint row = group.y * GEMM_BLOCK, col = group.x * GEMM_BLOCK; \
     /* Each thread packs four neighbouring elements of either operand. */ \
     uint ar = tid / (GEMM_DEPTH / 4), ac = tid % (GEMM_DEPTH / 4) * 4; \
     uint bq = tid / (GEMM_BLOCK / 4), bc = tid % (GEMM_BLOCK / 4) * 4; \
-    device const TYPE* lrow = lhs + li + (row + ar) * p[5]; \
-    device const TYPE* rcol = rhs + ri + (col + bc) * p[8]; \
+    SETUP \
     uint sr = sg / 2 * 16, sc = sg % 2 * 16; \
     simdgroup_float8x8 acc[2][2]; \
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
     for (uint q = 0; q < k; q += GEMM_DEPTH) { \
+        BEGIN \
         for (uint i = 0; i < 4; ++i) { \
-            a[ar * GEMM_DEPTH + ac + i] = row + ar < m && q + ac + i < k ? float(lrow[(q + ac + i) * p[6]]) : 0.0f; \
-            b[bq * GEMM_BLOCK + bc + i] = q + bq < k && col + bc + i < n ? float(rcol[(q + bq) * p[7] + i * p[8]]) : 0.0f; \
+            a[ar * GEMM_DEPTH + ac + i] = row + ar < m && q + ac + i < k ? float(LHS(i)) : 0.0f; \
+            b[bq * GEMM_BLOCK + bc + i] = q + bq < k && col + bc + i < n ? float(RHS(i)) : 0.0f; \
         } \
+        END \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint d = 0; d < GEMM_DEPTH; d += 8) { \
             simdgroup_float8x8 left[2], right[2]; \
@@ -300,10 +297,90 @@ kernel void gemm_##NAME( \
     if (row + r < m) for (uint i = 0; i < 8; ++i) { \
         uint at = sc + lane % 2 * 8 + i; \
         if (col + at < n) out[base + at] = FROM_ACC(c[r * GEMM_BLOCK + at]); \
-    } \
+    }
+
+#define MATMUL_SETUP \
+    ulong li = p[3], ri = p[4]; uint rest = group.z; \
+    for (uint x = br; x > 0; --x) { ulong at = take_coord(rest, bd[x - 1]); li += at * lbs[x - 1]; ri += at * rbs[x - 1]; } \
+    auto lrow = lhs + li + (row + ar) * p[5]; \
+    auto rcol = rhs + ri + (col + bc) * p[8];
+#define MATMUL_LHS(i) lrow[(q + ac + (i)) * p[6]]
+#define MATMUL_RHS(i) rcol[(q + bq) * p[7] + (i) * p[8]]
+#define GEMM_KERNEL(TYPE, NAME, FROM_ACC) \
+kernel void gemm_##NAME( \
+    device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device TYPE* out [[buffer(2)]], \
+    constant ulong* bd [[buffer(3)]], constant ulong* lbs [[buffer(4)]], constant ulong* rbs [[buffer(5)]], \
+    constant uint& br [[buffer(6)]], constant ulong* p [[buffer(7)]], \
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+    uint m = uint(p[0]), k = uint(p[1]), n = uint(p[2]); \
+    GEMM_BODY(FROM_ACC, MATMUL_SETUP, , MATMUL_LHS, MATMUL_RHS, ) \
 }
 GEMM_KERNEL(half, f16, FROM_F16)
 GEMM_KERNEL(float, f32, FROM_F32)
+
+// Convolution and both of its gradients as the same product, with `rhs` unfolded
+// while it is packed rather than into a buffer of its own. See `ConvProduct` in
+// mod.rs for the three products.
+//
+// A row of the unfolded matrix is `(outer, y, x)` on `depth_grid`, a column
+// `(outer, y, x)` on `col_grid`, and together they read
+// `(origin + y * depth_step + y' * col_step) / divisor` of the image, or zero if
+// that is outside or not whole.
+//
+// This is the hot path, so everything past the first few pointers is 32-bit, and
+// the coordinates of `q` are carried from one depth to the next, not divided out.
+struct ConvProduct {
+    ulong lhs_offset, rhs_offset, rhs_batch;
+    uint lhs_row, lhs_outer, rhs_depth, rhs_col, rhs_y, rhs_x;
+    uint m, k, n, split;
+    uint depth_grid[2], col_grid[2];
+    int depth_step[2], col_step[2], origin[2], size[2], divisor[2];
+};
+#define CONV_SETUP \
+    uint high = p.depth_grid[0], wide = p.depth_grid[1], area = high * wide; \
+    auto lrow = lhs + p.lhs_offset + (row + ar) * p.lhs_row; \
+    auto image = rhs + p.rhs_offset + group.z * p.rhs_batch; \
+    bool strided = p.divisor[0] != 1 || p.divisor[1] != 1; \
+    int4 col_y, col_x; uint4 col_at; \
+    for (uint i = 0; i < 4; ++i) { \
+        uint at = col + bc + i, outer = at / (p.col_grid[0] * p.col_grid[1]), rest = at - outer * (p.col_grid[0] * p.col_grid[1]); \
+        col_y[i] = p.origin[0] + int(rest / p.col_grid[1]) * p.col_step[0]; \
+        col_x[i] = p.origin[1] + int(rest % p.col_grid[1]) * p.col_step[1]; \
+        col_at[i] = outer * p.rhs_col; \
+    } \
+    uint4 lhs_tap = first + ac + uint4(0, 1, 2, 3), lhs_outer = lhs_tap / area; lhs_tap -= lhs_outer * area; \
+    uint rhs_at = first + bq, rhs_outer = rhs_at / area, rhs_h = rhs_at % area / wide, rhs_w = rhs_at % area % wide; \
+    uint more_outer = GEMM_DEPTH / area, more_tap = GEMM_DEPTH % area, more_h = more_tap / wide, more_w = more_tap % wide;
+#define CONV_BEGIN \
+    int4 y = col_y + int(rhs_h) * p.depth_step[0], x = col_x + int(rhs_w) * p.depth_step[1]; \
+    bool4 inside = true; \
+    if (strided) { \
+        inside = y >= 0 && x >= 0 && y % p.divisor[0] == 0 && x % p.divisor[1] == 0; \
+        y /= p.divisor[0]; x /= p.divisor[1]; \
+    } \
+    inside = inside && uint4(y) < uint(p.size[0]) && uint4(x) < uint(p.size[1]); \
+    uint4 from = select(uint4(0), rhs_outer * p.rhs_depth + col_at + uint4(y) * p.rhs_y + uint4(x) * p.rhs_x, inside);
+#define CONV_LHS(i) lrow[lhs_outer[i] * p.lhs_outer + lhs_tap[i]]
+#define CONV_RHS(i) (inside[i] ? image[from[i]] : 0)
+#define CONV_END \
+    lhs_tap += more_tap; bool4 lhs_wraps = lhs_tap >= area; \
+    lhs_tap -= select(uint4(0), uint4(area), lhs_wraps); lhs_outer += more_outer + uint4(lhs_wraps); \
+    rhs_w += more_w; bool w_wraps = rhs_w >= wide; rhs_w -= w_wraps ? wide : 0; \
+    rhs_h += more_h + uint(w_wraps); bool h_wraps = rhs_h >= high; rhs_h -= h_wraps ? high : 0; \
+    rhs_outer += more_outer + uint(h_wraps);
+#define CONV_GEMM_KERNEL(TYPE, OUT, NAME, FROM_ACC) \
+kernel void conv_gemm_##NAME( \
+    device const TYPE* lhs [[buffer(0)]], device const TYPE* rhs [[buffer(1)]], device OUT* out [[buffer(2)]], \
+    constant ConvProduct& p [[buffer(3)]], \
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+    uint m = p.m, n = p.n, first = group.z * p.split, k = p.split ? min(p.split, p.k - first) : p.k; \
+    GEMM_BODY(FROM_ACC, CONV_SETUP, CONV_BEGIN, CONV_LHS, CONV_RHS, CONV_END) \
+}
+CONV_GEMM_KERNEL(half, half, f16, FROM_F16)
+CONV_GEMM_KERNEL(float, float, f32, FROM_F32)
+CONV_GEMM_KERNEL(half, float, f16_to_f32, FROM_F32)
 
 kernel void compare_bool(
     device const uchar* lhs [[buffer(0)]], device const uchar* rhs [[buffer(1)]],
@@ -570,11 +647,12 @@ static bool window_pos(ulong pos,ulong window,ulong stride,ulong dilation,ulong 
 // `extent`, not `kernel`: `kernel` is a reserved function qualifier in MSL.
 static bool window_range(ulong pos,ulong stride,ulong pad,ulong extent,ulong out_size,thread ulong& lo,thread ulong& hi){ulong shifted=pos+pad;hi=shifted/stride;if(hi>=out_size)hi=out_size-1;lo=0;if(shifted>=extent)lo=(shifted-extent+stride)/stride;return lo<=hi;}
 
+// With `repair`, the convolution kernels only recompute the elements that are NaN.
 #define CONV_KERNELS(TYPE, ACC, NAME, TO_ACC, FROM_ACC) \
-kernel void conv2d_##NAME(device const TYPE* x [[buffer(0)]],device const TYPE* w [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong* xs [[buffer(3)]],constant ulong& xo [[buffer(4)]],constant ulong* ws [[buffer(5)]],constant ulong& wo [[buffer(6)]],constant ConvParams& p [[buffer(7)]],constant ulong& len [[buffer(8)]],uint gid [[thread_position_in_grid]]){if(gid>=len)return;ulong ow=gid%p.ow,t=gid/p.ow,oh=t%p.oh;t/=p.oh;ulong oc=t%p.co,b=t/p.co;ACC acc=ACC(0);for(ulong ic=0;ic<p.ci;ic++)for(ulong kh=0;kh<p.kh;kh++){ulong ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,ih))continue;for(ulong kw=0;kw<p.kw;kw++){ulong iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,iw))acc+=TO_ACC(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]])*TO_ACC(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]]);}}out[gid]=FROM_ACC(acc);} \
+kernel void conv2d_##NAME(device const TYPE* x [[buffer(0)]],device const TYPE* w [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong* xs [[buffer(3)]],constant ulong& xo [[buffer(4)]],constant ulong* ws [[buffer(5)]],constant ulong& wo [[buffer(6)]],constant ConvParams& p [[buffer(7)]],constant ulong& len [[buffer(8)]],constant uint& repair [[buffer(9)]],uint gid [[thread_position_in_grid]]){if(gid>=len||(repair&&!value_nan(out[gid])))return;ulong ow=gid%p.ow,t=gid/p.ow,oh=t%p.oh;t/=p.oh;ulong oc=t%p.co,b=t/p.co;ACC acc=ACC(0);for(ulong ic=0;ic<p.ci;ic++)for(ulong kh=0;kh<p.kh;kh++){ulong ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,ih))continue;for(ulong kw=0;kw<p.kw;kw++){ulong iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,iw))acc+=TO_ACC(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]])*TO_ACC(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]]);}}out[gid]=FROM_ACC(acc);} \
 kernel void pool_##NAME(device const TYPE* x [[buffer(0)]],device TYPE* out [[buffer(1)]],constant ulong* xs [[buffer(2)]],constant ulong& xo [[buffer(3)]],constant ConvParams& p [[buffer(4)]],constant ulong& len [[buffer(5)]],constant uint& op [[buffer(6)]],uint gid [[thread_position_in_grid]]){if(gid>=len)return;ulong ow=gid%p.ow,t=gid/p.ow,oh=t%p.oh;t/=p.oh;ulong c=t%p.ci,b=t/p.ci;ACC acc=ACC(0);bool first=true;for(ulong kh=0;kh<p.kh;kh++){ulong ih;if(!source_pos(oh,kh,p.sh,1,p.ph,p.h,ih))continue;for(ulong kw=0;kw<p.kw;kw++){ulong iw;if(!source_pos(ow,kw,p.sw,1,p.pw,p.w,iw))continue;ACC v=TO_ACC(x[xo+b*xs[0]+c*xs[1]+ih*xs[2]+iw*xs[3]]);if(op==0){if(first||(!value_nan(acc)&&(value_nan(v)||v>acc)))acc=v;}else acc+=v;first=false;}}if(op==1)acc/=ACC(p.kh*p.kw);out[gid]=FROM_ACC(acc);} \
-kernel void conv_input_grad_##NAME(device const TYPE* g [[buffer(0)]],device const TYPE* w [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong* gs [[buffer(3)]],constant ulong& go [[buffer(4)]],constant ulong* ws [[buffer(5)]],constant ulong& wo [[buffer(6)]],constant ConvParams& p [[buffer(7)]],constant ulong& len [[buffer(8)]],uint gid [[thread_position_in_grid]]){if(gid>=len)return;ulong iw=gid%p.w,t=gid/p.w,ih=t%p.h;t/=p.h;ulong ic=t%p.ci,b=t/p.ci;ACC acc=ACC(0);for(ulong kh=0;kh<p.kh;kh++){ulong oh;if(!window_pos(ih,kh,p.sh,p.dh,p.ph,p.oh,oh))continue;for(ulong kw=0;kw<p.kw;kw++){ulong ow;if(!window_pos(iw,kw,p.sw,p.dw,p.pw,p.ow,ow))continue;for(ulong oc=0;oc<p.co;oc++)acc+=TO_ACC(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]])*TO_ACC(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]]);}}out[gid]=FROM_ACC(acc);} \
-kernel void conv_weight_grad_##NAME(device const TYPE* g [[buffer(0)]],device const TYPE* x [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong* gs [[buffer(3)]],constant ulong& go [[buffer(4)]],constant ulong* xs [[buffer(5)]],constant ulong& xo [[buffer(6)]],constant ConvParams& p [[buffer(7)]],constant ulong& len [[buffer(8)]],uint gid [[thread_position_in_grid]]){if(gid>=len)return;ulong kw=gid%p.kw,t=gid/p.kw,kh=t%p.kh;t/=p.kh;ulong ic=t%p.ci,oc=t/p.ci;ACC acc=ACC(0);for(ulong b=0;b<p.n;b++)for(ulong oh=0;oh<p.oh;oh++){ulong ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,ih))continue;for(ulong ow=0;ow<p.ow;ow++){ulong iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,iw))acc+=TO_ACC(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]])*TO_ACC(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]]);}}out[gid]=FROM_ACC(acc);} \
+kernel void conv_input_grad_##NAME(device const TYPE* g [[buffer(0)]],device const TYPE* w [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong* gs [[buffer(3)]],constant ulong& go [[buffer(4)]],constant ulong* ws [[buffer(5)]],constant ulong& wo [[buffer(6)]],constant ConvParams& p [[buffer(7)]],constant ulong& len [[buffer(8)]],constant uint& repair [[buffer(9)]],uint gid [[thread_position_in_grid]]){if(gid>=len||(repair&&!value_nan(out[gid])))return;ulong iw=gid%p.w,t=gid/p.w,ih=t%p.h;t/=p.h;ulong ic=t%p.ci,b=t/p.ci;ACC acc=ACC(0);for(ulong kh=0;kh<p.kh;kh++){ulong oh;if(!window_pos(ih,kh,p.sh,p.dh,p.ph,p.oh,oh))continue;for(ulong kw=0;kw<p.kw;kw++){ulong ow;if(!window_pos(iw,kw,p.sw,p.dw,p.pw,p.ow,ow))continue;for(ulong oc=0;oc<p.co;oc++)acc+=TO_ACC(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]])*TO_ACC(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]]);}}out[gid]=FROM_ACC(acc);} \
+kernel void conv_weight_grad_##NAME(device const TYPE* g [[buffer(0)]],device const TYPE* x [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong* gs [[buffer(3)]],constant ulong& go [[buffer(4)]],constant ulong* xs [[buffer(5)]],constant ulong& xo [[buffer(6)]],constant ConvParams& p [[buffer(7)]],constant ulong& len [[buffer(8)]],constant uint& repair [[buffer(9)]],uint gid [[thread_position_in_grid]]){if(gid>=len||(repair&&!value_nan(out[gid])))return;ulong kw=gid%p.kw,t=gid/p.kw,kh=t%p.kh;t/=p.kh;ulong ic=t%p.ci,oc=t/p.ci;ACC acc=ACC(0);for(ulong b=0;b<p.n;b++)for(ulong oh=0;oh<p.oh;oh++){ulong ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,ih))continue;for(ulong ow=0;ow<p.ow;ow++){ulong iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,iw))acc+=TO_ACC(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]])*TO_ACC(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]]);}}out[gid]=FROM_ACC(acc);} \
 kernel void pool_backward_##NAME(device const TYPE* g [[buffer(0)]],device const TYPE* x [[buffer(1)]],device TYPE* out [[buffer(2)]],constant ulong* gs [[buffer(3)]],constant ulong& go [[buffer(4)]],constant ulong* xs [[buffer(5)]],constant ulong& xo [[buffer(6)]],constant ConvParams& p [[buffer(7)]],constant ulong& len [[buffer(8)]],constant uint& op [[buffer(9)]],uint gid [[thread_position_in_grid]]){if(gid>=len)return;ulong iw=gid%p.w,t=gid/p.w,ih=t%p.h;t/=p.h;ulong c=t%p.ci,b=t/p.ci;ACC acc=ACC(0);ulong ohlo,ohhi,owlo,owhi;if(!window_range(ih,p.sh,p.ph,p.kh,p.oh,ohlo,ohhi)||!window_range(iw,p.sw,p.pw,p.kw,p.ow,owlo,owhi)){out[gid]=FROM_ACC(acc);return;}for(ulong oh=ohlo;oh<=ohhi;oh++)for(ulong ow=owlo;ow<=owhi;ow++){bool owns=op==1;ACC peak=ACC(0);ulong besth=0,bestw=0;bool first=true;for(ulong kh=0;kh<p.kh;kh++){ulong sh;if(!source_pos(oh,kh,p.sh,1,p.ph,p.h,sh))continue;for(ulong kw=0;kw<p.kw;kw++){ulong sw;if(!source_pos(ow,kw,p.sw,1,p.pw,p.w,sw))continue;ACC v=TO_ACC(x[xo+b*xs[0]+c*xs[1]+sh*xs[2]+sw*xs[3]]);if(first||(!value_nan(peak)&&(value_nan(v)||v>peak))){peak=v;besth=sh;bestw=sw;}first=false;}}if(op==0)owns=besth==ih&&bestw==iw;else owns=owns&&ih+p.ph>=oh*p.sh&&ih+p.ph<oh*p.sh+p.kh&&iw+p.pw>=ow*p.sw&&iw+p.pw<ow*p.sw+p.kw;if(owns){ACC v=TO_ACC(g[go+b*gs[0]+c*gs[1]+oh*gs[2]+ow*gs[3]]);acc+=op==1?v/ACC(p.kh*p.kw):v;}}out[gid]=FROM_ACC(acc);}
 CONV_KERNELS(half,float,f16,IDENTITY_F32,FROM_F16)
 CONV_KERNELS(float,float,f32,IDENTITY_F32,FROM_F32)

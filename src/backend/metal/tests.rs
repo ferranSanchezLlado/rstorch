@@ -172,11 +172,25 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
         ]
     };
     generated::check(METAL, &declared_kernels(), excused, |seeds| {
-        let matmuls = seeds.filter(|&seed| matches!(generated::generate(seed).call, Call::Matmul));
-        generated::run(METAL, matmuls, |_, views| {
+        let matmuls = seeds
+            .clone()
+            .filter(|&seed| matches!(generated::generate(seed).call, Call::Matmul));
+        let mut failures = generated::run(METAL, matmuls, |_, views| {
             let product = metal.matmul_with(views[0], views[1], false)?;
             Ok(vec![product])
-        })
+        });
+        for product in [false, true] {
+            let convs = seeds
+                .clone()
+                .filter(|&seed| matches!(generated::generate(seed).call, Call::Conv(..)));
+            failures.extend(generated::run(METAL, convs, |call, views| {
+                let Call::Conv(op, params) = call else {
+                    unreachable!()
+                };
+                Ok(vec![metal.conv_with(*op, views, params, Some(product))?])
+            }));
+        }
+        failures
     });
 }
 

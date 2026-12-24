@@ -81,7 +81,7 @@ const RECIPES: [(Recipe, usize); 26] = [
     (scatter_add, 3),
     (arg_sort, 1),
     (conv, 1),
-    (conv_backward, 1),
+    (conv_backward, 2),
     (pool, 1),
     (softmax, 1),
     (layer_norm, 1),
@@ -738,6 +738,9 @@ fn arg_sort(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
     (Call::ArgSort { axis, descending }, vec![x])
 }
 
+/// Channel counts: few, and either side of a 32-wide tile.
+const CHANNELS: [usize; 6] = [1, 2, 3, 5, 32, 33];
+
 /// A window, and an NCHW shape it fits in. Pooling caps the padding at half
 /// the window and ignores the dilation.
 fn window(g: &mut Gen, pool: bool) -> (Conv2dParams, [usize; 4]) {
@@ -758,36 +761,43 @@ fn window(g: &mut Gen, pool: bool) -> (Conv2dParams, [usize; 4]) {
             .saturating_sub(2 * padding)
             .max(1)
     };
+    // A third of the images are large enough that a weight gradient is split.
+    let [batch, height, width]: [&[usize]; 3] = if g.one_in(3) {
+        [&[2, 3, 5], &[15, 16, 17], &[33, 40, 65]]
+    } else {
+        [&[1, 2, 3], &[1, 2, 4, 5, 7], &[1, 3, 6, 9, 17, 33]]
+    };
     let dims = [
-        g.dim(&[1, 2, 3]),
-        g.dim(&[1, 2, 3]),
-        g.dim(&[1, 2, 4, 5, 7])
-            .max(reach(kernel.0, dilation.0, padding.0)),
-        g.dim(&[1, 3, 6, 9, 17, 33])
-            .max(reach(kernel.1, dilation.1, padding.1)),
+        g.dim(batch),
+        g.dim(&CHANNELS),
+        g.dim(height).max(reach(kernel.0, dilation.0, padding.0)),
+        g.dim(width).max(reach(kernel.1, dilation.1, padding.1)),
     ];
     (params, dims)
 }
 
 fn conv(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
-    let ((params, dims), channels) = (window(g, false), g.dim(&[1, 2, 3]));
+    let ((params, dims), channels) = (window(g, false), g.dim(&CHANNELS));
     let weight = [channels, dims[1], params.kernel.0, params.kernel.1];
     let values = g.pick(&[Values::Grid, Values::Large, Values::NonFinite]);
     let x = g.view(dtype, &dims, values);
-    let w = g.view(dtype, &weight, Values::Small);
+    // The padding must not meet an infinite weight.
+    let weights = g.pick(&[Values::Small, Values::Small, Values::NonFinite]);
+    let w = g.view(dtype, &weight, weights);
     (Call::Conv(ConvOp::Conv2d, params), vec![x, w])
 }
 
 fn conv_backward(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
     let op = g.op(&[ConvOp::Conv2dInputGrad, ConvOp::Conv2dWeightGrad]);
-    let ((params, dims), channels) = (window(g, false), g.dim(&[1, 2, 3]));
+    let ((params, dims), channels) = (window(g, false), g.dim(&CHANNELS));
     let weight = [channels, dims[1], params.kernel.0, params.kernel.1];
     let geometry = Conv2dGeometry::conv2d("conv2d", &dims, &weight, &params)
         .expect("a generated window fits its input");
-    let values = g.pick(&[Values::Grid, Values::Large]);
+    let values = g.pick(&[Values::Grid, Values::Large, Values::NonFinite]);
     let grad = g.view(dtype, &geometry.output_dims(), values);
     let x = g.view(dtype, &dims, Values::Small);
-    let w = g.view(dtype, &weight, Values::Small);
+    let weights = g.pick(&[Values::Small, Values::Small, Values::NonFinite]);
+    let w = g.view(dtype, &weight, weights);
     let operands = match op {
         ConvOp::Conv2dInputGrad => vec![grad, w, x],
         _ => vec![grad, x, w],

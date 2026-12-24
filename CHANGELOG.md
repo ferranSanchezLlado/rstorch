@@ -166,6 +166,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product. With the
   other changes here, a small transformer's training step is 8-11x faster on an
   M4 Pro. Other GPUs keep the previous 16x16 tiled kernel.
+- `conv2d` and its gradients on F16 and F32 run as `simdgroup` matrix products
+  on Apple silicon: 5-60x faster from a few channels up, without a buffer for the
+  unfolded image. The training step of a three-layer convolutional network is 10x
+  faster on an M4 Pro. Results differ from 1.0.0 in the last bits. Other GPUs
+  keep the previous kernels.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 - WGPU records operations into batches and submits them together, instead of
   one submission per operation. A chain of 600 small operations runs about
