@@ -170,6 +170,7 @@ pub(crate) mod param;
 mod pool;
 mod recurrent;
 mod sequential;
+pub(crate) mod slots;
 pub(crate) mod util;
 pub(crate) mod visit;
 
@@ -233,11 +234,13 @@ use crate::tensor::Tensor;
 /// once to update it. A `visit_mut` that changes between those two calls is
 /// reported as an error, but parameters it had already reached stay updated.
 ///
-/// Best of all, let nothing that a walk emits (a tensor's values, the state of
-/// a stream, whether a parameter is frozen) decide what it emits or under which
-/// name. Loading a checkpoint changes those while it walks, and a walk that
-/// follows them is refused, or panics if it cannot cope with a mix of old and
-/// new ones.
+/// `visit_mut` must also be *complete while it runs*. A visitor changes what it
+/// is handed (values, stream states, frozen flags), and the rest of that walk
+/// has to reach every other field regardless, each at its place in memory. So
+/// let nothing that a walk emits decide what it emits or under which name.
+/// Restoring a [`TrainState`](crate::persist::TrainState) is all or nothing only
+/// for such a module. One that breaks this is refused where that shows, or
+/// panics if its walk cannot cope with a mix of old and new values.
 ///
 /// Object-safe: `&dyn Module` drives the model-level utilities and, via
 /// stable dyn upcasting (Rust 1.86), the crate-private `Sequential` layer.

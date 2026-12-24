@@ -13,7 +13,7 @@
 //! which validate the whole walk before swapping anything, the walks that
 //! hand each parameter to the caller ([`for_each_param`],
 //! [`for_each_param_mut`], [`set_frozen`]), and the ones over random streams
-//! ([`rng_states`], [`set_rng_states`]).
+//! ([`rng_states`], [`check_rng_states`]).
 //!
 //! `state_dict` uses an opaque [`StateDict`] with validated paths and
 //! controlled mutation. Values are `Arc`-cheap clones. The representation is
@@ -39,6 +39,7 @@ use crate::autograd::GradKey;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::nn::slots::Slots;
 use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut, visit_rngs, visit_rngs_mut};
 use crate::nn::{Module, Param};
 use crate::persist::{LoadOptions, MissingPolicy, UnexpectedPolicy};
@@ -244,7 +245,7 @@ pub(crate) fn rng_states<M: Module + ?Sized>(module: &M) -> Result<BTreeMap<Stri
     Ok(states.collect())
 }
 
-/// Whether `states` can be given to [`set_rng_states`]. Takes the module
+/// Whether `states` can be given to the streams of `module`. Takes the module
 /// mutably only to compare its two walks; nothing is changed.
 pub(crate) fn check_rng_states<M: Module + ?Sized>(
     module: &mut M,
@@ -284,15 +285,6 @@ pub(crate) fn check_rng_states<M: Module + ?Sized>(
         MissingPolicy::Allow => {}
     }
     Ok(())
-}
-
-/// Continue every random stream of `module` that `states` names from there.
-pub(crate) fn set_rng_states<M: Module + ?Sized>(module: &mut M, states: &BTreeMap<String, u64>) {
-    visit_rngs_mut(module, &mut |path, rng| {
-        if let Some(&state) = states.get(path) {
-            *rng = Rng::from_state(state);
-        }
-    });
 }
 
 /// Collect the module's parameters **and buffers** into a validated,
@@ -804,15 +796,19 @@ pub trait ModuleExt: Module {
     /// # Errors
     ///
     /// [`Error::InvalidArg`](crate::Error::InvalidArg), naming the path, on a
-    /// missing or unexpected stream, or for a malformed walk.
+    /// missing or unexpected stream, or for a malformed walk, including one
+    /// whose paths depend on the streams and would change.
     fn load_rng_states(
         &mut self,
         states: &BTreeMap<String, u64>,
         options: &LoadOptions,
     ) -> Result<()> {
         check_rng_states(self, states, options)?;
-        set_rng_states(self, states);
-        Ok(())
+        Slots::of(self, &StateDict::new(), states, &BTreeSet::new()).commit(
+            "load_rng_states",
+            self,
+            |_| Ok(()),
+        )
     }
 
     /// Move every parameter and buffer to `device`, all-or-nothing: a
@@ -1916,5 +1912,53 @@ mod tests {
             let current = lopsided.rng_states().unwrap();
             assert!(lopsided.load_rng_states(&current, &lax).is_err());
         }
+    }
+
+    /// Two of its streams are named by whether the other two agree, which they
+    /// do except in the middle of loading them.
+    struct Agreeing([Rng; 4]);
+
+    impl Agreeing {
+        fn names(&self) -> [&'static str; 2] {
+            if self.0[0].state() == self.0[3].state() {
+                ["a", "b"]
+            } else {
+                ["b", "a"]
+            }
+        }
+    }
+
+    impl Module for Agreeing {
+        fn visit(&self, v: &mut Visitor) {
+            v.rng("start", &self.0[0]);
+            let names = self.names();
+            v.rng(names[0], &self.0[1]);
+            v.rng(names[1], &self.0[2]);
+            v.rng("end", &self.0[3]);
+        }
+
+        fn visit_mut(&mut self, v: &mut VisitorMut) {
+            v.rng("start", &mut self.0[0]);
+            let names = self.names();
+            v.rng(names[0], &mut self.0[1]);
+            v.rng(names[1], &mut self.0[2]);
+            v.rng("end", &mut self.0[3]);
+        }
+    }
+
+    #[test]
+    fn random_streams_go_where_their_paths_were_before_the_first_write() {
+        let build = |ends: [u64; 2], a, b| Agreeing([ends[0], a, b, ends[1]].map(Rng::from_state));
+        let strict = LoadOptions::strict();
+        let states = build([10, 10], 11, 12).rng_states().unwrap();
+        let mut target = build([20, 20], 21, 22);
+        target.load_rng_states(&states, &strict).unwrap();
+        assert_eq!(target.rng_states().unwrap(), states);
+
+        // These would rename the streams for good, so nothing is loaded.
+        let mut renaming = states.clone();
+        renaming.insert("end".to_owned(), 13);
+        assert!(target.load_rng_states(&renaming, &strict).is_err());
+        assert_eq!(target.rng_states().unwrap(), states);
     }
 }

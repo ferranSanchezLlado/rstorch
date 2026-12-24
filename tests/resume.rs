@@ -406,6 +406,53 @@ fn a_model_with_a_transposed_buffer_resumes_exactly() -> Result<()> {
     check_every_stop::<MixtureRun>("mixture", 4)
 }
 
+// ---- a traced buffer, which comes back without its history -----------------
+
+#[derive(Module)]
+struct Adversarial {
+    w: Param,
+    x: Tensor,
+}
+
+fn clipped_step(model: &mut Adversarial, optimizer: &mut Sgd) -> Result<(f64, f64)> {
+    let grads = model.w.get(Mode::TRAIN).mul(&model.x)?.into_backward()?;
+    let norm = grads.norm()?;
+    optimizer.step(model, grads.clip_norm(1.0)?)?;
+    Ok((norm, model.w.value().item()?))
+}
+
+/// The documented exception: tensors are saved without their autograd history,
+/// so what the loop differentiates through has to be traced again.
+#[test]
+fn a_traced_buffer_has_to_be_traced_again() -> Result<()> {
+    let build = |w: f64| -> Result<Adversarial> {
+        let full = |value| Tensor::full([1], value, DType::F32, &Device::Cpu);
+        Ok(Adversarial {
+            w: Param::new(full(w)?),
+            x: full(4.0)?.traced()?,
+        })
+    };
+    let (mut model, mut optimizer) = (build(3.0)?, Sgd::new(1.0));
+    clipped_step(&mut model, &mut optimizer)?;
+    let state = TrainState::new(&model, &optimizer)?;
+    let expected = clipped_step(&mut model, &mut optimizer)?;
+
+    for traced_again in [false, true] {
+        let (mut model, mut optimizer) = (build(7.0)?, Sgd::new(1.0));
+        state.restore(&mut model, &mut optimizer)?;
+        if traced_again {
+            model.x = model.x.traced()?;
+        }
+        let resumed = clipped_step(&mut model, &mut optimizer)?;
+        assert_eq!(
+            resumed == expected,
+            traced_again,
+            "{resumed:?} vs {expected:?}"
+        );
+    }
+    Ok(())
+}
+
 /// These names are in saved files, so they must not change.
 #[test]
 fn every_layer_that_drops_has_a_named_stream() -> Result<()> {

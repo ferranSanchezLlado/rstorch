@@ -22,16 +22,15 @@
 //! no parameter was frozen. What an envelope of another origin does not say is
 //! recorded as `frozen_unknown=1`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::nn::param::ParamSnapshot;
+use crate::nn::slots::Slots;
 use crate::nn::util::check_rng_states;
-use crate::nn::visit::{Leaf, LeafMut, visit_all, visit_all_mut, visit_rngs, visit_rngs_mut};
-use crate::nn::{Module, ModuleExt, Param, StateDict, load_partial_state_dict};
+use crate::nn::{Module, ModuleExt, StateDict, load_partial_state_dict};
 use crate::optim::{Adam, Sgd};
 use crate::persist::{
     Envelope, HostTensor, Limits, LoadOptions, model_tensors, reject_reserved_model_paths,
@@ -89,6 +88,11 @@ fn reserved_path(path: &str, op: &'static str) -> Error {
 
 /// An optimizer whose state a [`TrainState`] can save and restore.
 ///
+/// The two methods are for saving a whole run, and stricter than the
+/// `save_state` and `load_state` that `Sgd` and `Adam` have besides them. Those
+/// can move part of an optimizer's state between models. These refuse whatever
+/// the saved run, or the resumed one, could not have continued with.
+///
 /// [`Sgd`] and [`Adam`], which [`AdamW::new`](crate::optim::AdamW::new) returns
 /// too, are. Implement it for an optimizer of your own (as
 /// `examples/custom_optimizer.rs` does), or for an enum that chooses between
@@ -119,14 +123,13 @@ fn reserved_path(path: &str, op: &'static str) -> Error {
 /// }
 ///
 /// impl OptimizerState for Averaged {
-///     fn save_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
-///         // Spelled like this it also refuses a model that `adam` did not train.
-///         OptimizerState::save_state(&self.adam, model, envelope)?;
+///     fn save_run_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+///         self.adam.save_run_state(model, envelope)?;
 ///         envelope.insert_tensor("@optim.average", HostTensor::from_tensor(&self.average)?);
 ///         Ok(())
 ///     }
 ///
-///     fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
+///     fn load_run_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
 ///         let average = envelope
 ///             .tensor("@optim.average")
 ///             .ok_or_else(|| Error::persistence("no `@optim.average`"))?
@@ -135,7 +138,7 @@ fn reserved_path(path: &str, op: &'static str) -> Error {
 ///             return Err(Error::persistence("`@optim.average` has another shape"));
 ///         }
 ///         // Last, because it changes `adam` if it succeeds.
-///         self.adam.load_state(model, envelope)?;
+///         self.adam.load_run_state(model, envelope)?;
 ///         self.average = average;
 ///         Ok(())
 ///     }
@@ -170,12 +173,11 @@ pub trait OptimizerState {
     /// # Errors
     ///
     /// Implementation-defined. `Sgd` and `Adam` refuse a `model` that lacks a
-    /// parameter they have state for, which their own `save_state` methods leave
-    /// out.
-    fn save_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()>;
+    /// parameter they have state for, or that was converted after a step.
+    fn save_run_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()>;
 
     /// Replace this optimizer's state by what
-    /// [`save_state`](Self::save_state) wrote.
+    /// [`save_run_state`](Self::save_run_state) wrote.
     ///
     /// All or nothing: check everything first, and on an error leave the state
     /// as it was. Nobody else can: [`TrainState::restore`] puts the model back
@@ -193,19 +195,19 @@ pub trait OptimizerState {
     ///
     /// Implementation-defined. State that does not fit `model` or this
     /// optimizer has to be one.
-    fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()>;
+    fn load_run_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()>;
 }
 
 macro_rules! impl_optimizer_state {
     ($($optimizer:ty),*) => {$(
         impl OptimizerState for $optimizer {
-            fn save_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+            fn save_run_state(&self, model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
                 self.engine.check_trained(model)?;
-                <$optimizer>::save_state(self, model, envelope)
+                self.save_state(model, envelope)
             }
 
-            fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
-                <$optimizer>::load_state(self, model, envelope)
+            fn load_run_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
+                self.engine.load_run(model, envelope)
             }
         }
     )*};
@@ -250,6 +252,8 @@ impl_optimizer_state!(Sgd, Adam);
 ///
 /// - Other optimizer groups, another positive dropout probability, another
 ///   activation, other data or other seeds for it.
+/// - Groups whose closures remember something, such as how often they were
+///   called. That is neither saved nor, after a refused restore, taken back.
 /// - A parameter that became a buffer of the same path and shape, or the
 ///   reverse.
 /// - Parameters and [traced](Tensor::traced) inputs created in another order, if
@@ -257,6 +261,12 @@ impl_optimizer_state!(Sgd, Adam);
 ///   taken in that order. Replacing a `Param` in the middle of the saved run, instead of its
 ///   value with [`Param::set`](crate::nn::Param::set), and building layers on
 ///   several threads at once change the order as well.
+///
+/// About autograd: tensors are saved without their history, as
+/// [`Tensor::detach`] returns them. If a buffer of the model, or a tensor you
+/// carry between steps, was [traced](Tensor::traced), so that gradients reach
+/// it, trace it again after restoring. Otherwise its gradient is missing, also
+/// from the norm that [`Grads::clip_norm`](crate::Grads::clip_norm) clips.
 ///
 /// About memory layout: a restored tensor is always dense. If the model held a
 /// transposed or narrowed view, that makes no difference to the CPU kernels
@@ -330,7 +340,10 @@ impl_optimizer_state!(Sgd, Adam);
 /// rstorch 1.0.0 loads the model and the optimizer from such a file and ignores
 /// the section. Tensors with an `@` are the exception: it takes them for tensors
 /// of another model and refuses to load the model, unless told to
-/// [allow unexpected ones](LoadOptions::allow_unexpected).
+/// [allow unexpected ones](LoadOptions::allow_unexpected). It also refuses the
+/// state of an `Sgd` saved after its momentum was turned on and before the next
+/// step, which has a line it does not know. It could not read its own file of
+/// that state either.
 ///
 /// Models of the `typed` API have separate checkpoint functions, which do not
 /// use this type.
@@ -350,13 +363,13 @@ impl TrainState {
     /// [`Error::InvalidArg`] for a malformed module walk, a path that cannot be
     /// stored, such as one that starts with `@`, or an optimizer with state for
     /// parameters that `model` does not have or has converted since. Any error of the optimizer's
-    /// `save_state`, or a failed transfer from the device.
+    /// `save_run_state`, or a failed transfer from the device.
     pub fn new(model: &dyn Module, optimizer: &dyn OptimizerState) -> Result<TrainState> {
         const OP: &str = "TrainState::new";
         let state = model.state_dict()?;
         reject_reserved_paths(state.paths(), OP)?;
         let mut envelope = Envelope::new();
-        optimizer.save_state(model, &mut envelope)?;
+        optimizer.save_run_state(model, &mut envelope)?;
         let mut tensors = envelope.tensors().keys();
         if let Some(path) = tensors.find(|path| !is_optimizer_tensor(path)) {
             return Err(Error::invalid_arg(
@@ -486,6 +499,12 @@ impl TrainState {
                  `{APP_TENSOR}<name>` and `{OPTIM_TENSOR}<name>` next to a `{SECTION}` section"
             )));
         }
+        // Neither the model nor the optimizer would claim this one.
+        if envelope.tensor("optim").is_some() {
+            return Err(Error::persistence(
+                "unexpected tensor `optim` in file: an optimizer's tensors are `optim.<name>`",
+            ));
+        }
         match section {
             Some(text) => {
                 let entries = parse(text)?;
@@ -507,11 +526,15 @@ impl TrainState {
     /// On an error, `model` and `optimizer` are as they were before the call,
     /// down to the tensors that [`Param::get`](crate::nn::Param::get) returns.
     /// Almost everything is checked before the first change. What can fail later
-    /// is the optimizer's `load_state`, after which the model is put back. Two
-    /// things are not covered. An [`OptimizerState`] of your own that fails
-    /// halfway through changing itself stays that way. And a panic, in its code
-    /// or in the walk of a hand-written [`Module`], leaves the model with some
-    /// or all of the saved values.
+    /// is the optimizer's `load_run_state`, after which the model is put back.
+    ///
+    /// That guarantee needs a model whose `visit_mut` reaches every field, each
+    /// at the same place in memory, also while the visitor changes values,
+    /// streams and frozen flags, as [`Module`] asks. Every derived module and
+    /// every layer of this crate does. If a hand-written one leaves a field out
+    /// and it cannot be put back, the error says so and names it. Two more
+    /// things are not covered: an [`OptimizerState`] of your own that fails
+    /// halfway through changing itself, and a panic in its code or in a walk.
     ///
     /// # Errors
     ///
@@ -519,7 +542,7 @@ impl TrainState {
     /// tensor, random stream or frozen parameter is missing on either side, or a
     /// shape or dtype differs. The same if one of `model`'s parameters is frozen
     /// and the file does not say which ones were, because a `TrainState` did not
-    /// write it. Also any error of the optimizer's `load_state`, or a failed
+    /// write it. Also any error of the optimizer's `load_run_state`, or a failed
     /// transfer to the device.
     pub fn restore(
         &self,
@@ -547,14 +570,9 @@ impl TrainState {
         // refuses its state. It comes last, because only it cannot be put back.
         // That also lets it check its state against the parameters as they were
         // saved, frozen or not.
-        let slots = Slots::of(model, &values, &rngs, &frozen);
-        let restored = slots
-            .load(model)
-            .and_then(|()| optimizer.load_state(model, &self.envelope));
-        if restored.is_err() {
-            slots.put_back(model);
-        }
-        restored
+        Slots::of(model, &values, &rngs, &frozen).commit(OP, model, |model| {
+            optimizer.load_run_state(model, &self.envelope)
+        })
     }
 
     /// The paths that were frozen, all of which `model` has.
@@ -628,149 +646,6 @@ impl TrainState {
 
 fn missing(what: &str, name: &str) -> Error {
     Error::persistence(format!("the checkpoint has no {what} `{name}`"))
-}
-
-/// Every place in a model that [`TrainState::restore`] writes to, with what goes
-/// there and what was there before.
-///
-/// They are found by path once, before the first write, and by the address of
-/// the field from then on. A hand-written module may name its leaves by a value,
-/// stream state or frozen flag it holds, so its paths can mean something else
-/// halfway through.
-struct Slots<'a> {
-    params: HashMap<usize, (&'a Tensor, bool, ParamSnapshot)>,
-    buffers: HashMap<usize, (&'a Tensor, Tensor)>,
-    rngs: HashMap<usize, (Rng, Rng)>,
-    /// The path and address of every leaf and stream, in walk order.
-    walk: Vec<(String, usize)>,
-}
-
-fn address<T>(field: &T) -> usize {
-    std::ptr::from_ref(field) as usize
-}
-
-impl<'a> Slots<'a> {
-    /// `values` and `rngs` must have every path of `model`.
-    fn of(
-        model: &dyn Module,
-        values: &'a StateDict,
-        rngs: &BTreeMap<String, u64>,
-        frozen: &BTreeSet<&str>,
-    ) -> Slots<'a> {
-        let mut slots = Slots {
-            params: HashMap::new(),
-            buffers: HashMap::new(),
-            rngs: HashMap::new(),
-            walk: walk(model),
-        };
-        visit_all(model, &mut |path, leaf| match leaf {
-            Leaf::Param(p) => {
-                let slot = (&values[path], frozen.contains(path), p.snapshot());
-                slots.params.insert(address(p), slot);
-            }
-            Leaf::Buffer(t) => {
-                slots.buffers.insert(address(t), (&values[path], t.clone()));
-            }
-        });
-        visit_rngs(model, &mut |path, rng| {
-            let slot = (Rng::from_state(rngs[path]), rng.clone());
-            slots.rngs.insert(address(rng), slot);
-        });
-        slots
-    }
-
-    /// Write the new contents. On an error some of them stay.
-    fn load(&self, model: &mut dyn Module) -> Result<()> {
-        let mut failure = None;
-        let reached_all = self.write(model, &mut |slot| match slot {
-            Slot::Param(param, (value, frozen, _)) => {
-                failure = failure.take().or(param.set((*value).clone()).err());
-                if *frozen {
-                    param.freeze();
-                } else {
-                    param.unfreeze();
-                }
-            }
-            Slot::Buffer(buffer, (value, _)) => *buffer = (*value).clone(),
-            Slot::Rng(rng, (state, _)) => *rng = state.clone(),
-        });
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        if reached_all && walk(model) == self.walk {
-            return Ok(());
-        }
-        Err(Error::invalid_arg(
-            "TrainState::restore",
-            "the leaves of the module or their paths depend on what it holds; build it with \
-             the values, streams and frozen parameters that decide them as in the saved run",
-        ))
-    }
-
-    /// Write the old contents, whatever `model` holds now.
-    fn put_back(&self, model: &mut dyn Module) {
-        self.write(model, &mut |slot| match slot {
-            Slot::Param(param, (_, _, before)) => param.put_back(before),
-            Slot::Buffer(buffer, (_, before)) => *buffer = before.clone(),
-            Slot::Rng(rng, (_, before)) => *rng = before.clone(),
-        });
-    }
-
-    /// Give every slot to `f`, and return whether all of them were found.
-    fn write(&self, model: &mut dyn Module, f: &mut dyn FnMut(Slot<'_>)) -> bool {
-        let count = self.params.len() + self.buffers.len() + self.rngs.len();
-        let mut reached = HashSet::new();
-        // A walk that depends on what the module holds may miss a slot in the
-        // first pass, which has settled it for the second.
-        for _ in 0..2 {
-            visit_all_mut(model, &mut |_, leaf| match leaf {
-                LeafMut::Param(param) => {
-                    if let Some(slot) = self.params.get(&address(param)) {
-                        reached.insert(address(param));
-                        f(Slot::Param(param, slot));
-                    }
-                }
-                LeafMut::Buffer(buffer) => {
-                    if let Some(slot) = self.buffers.get(&address(buffer)) {
-                        reached.insert(address(buffer));
-                        f(Slot::Buffer(buffer, slot));
-                    }
-                }
-            });
-            visit_rngs_mut(model, &mut |_, rng| {
-                if let Some(slot) = self.rngs.get(&address(rng)) {
-                    reached.insert(address(rng));
-                    f(Slot::Rng(rng, slot));
-                }
-            });
-            if reached.len() == count {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// One place of [`Slots`], and what is known about it.
-enum Slot<'a> {
-    Param(&'a mut Param, &'a (&'a Tensor, bool, ParamSnapshot)),
-    Buffer(&'a mut Tensor, &'a (&'a Tensor, Tensor)),
-    Rng(&'a mut Rng, &'a (Rng, Rng)),
-}
-
-fn walk(model: &dyn Module) -> Vec<(String, usize)> {
-    let mut walk = Vec::new();
-    visit_all(model, &mut |path, leaf| {
-        let address = match leaf {
-            Leaf::Param(p) => address(p),
-            Leaf::Buffer(t) => address(t),
-        };
-        walk.push((path.to_owned(), address));
-    });
-    visit_rngs(model, &mut |path, rng| {
-        walk.push((path.to_owned(), address(rng)));
-    });
-    walk
 }
 
 /// Names become part of a `key=value` line, and nobody can ask for an empty one.

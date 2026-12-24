@@ -98,7 +98,7 @@ impl Rmsprop {
 
 /// What [`TrainState`] needs to save and restore the optimizer with the model.
 impl OptimizerState for Rmsprop {
-    fn save_state(&self, _model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+    fn save_run_state(&self, _model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
         // `{:?}` writes a float so that it parses back to the same bits.
         let Rmsprop { lr, alpha, eps, .. } = self;
         envelope.set_section("optimizer", format!("{HEADER}\n{lr:?}\n{alpha:?}\n{eps:?}"))?;
@@ -110,7 +110,7 @@ impl OptimizerState for Rmsprop {
 
     /// Checks everything before it changes anything, so that a file of another
     /// model or optimizer is refused as a whole.
-    fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
+    fn load_run_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
         let refuse = |what: &str| Err(Error::persistence(format!("not Rmsprop state: {what}")));
         let Some(text) = envelope.section("optimizer") else {
             return refuse("no `optimizer` section");

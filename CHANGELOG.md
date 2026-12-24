@@ -139,7 +139,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   fails leaves model and optimizer as they were. The file is a normal
   checkpoint, which `load_checkpoint` can load the model from. 1.0.0 can too,
   unless it contains tensors of the application (`@app.*`) or extra ones of an
-  optimizer (`@optim.*`), which it refuses in a strict load. See
+  optimizer (`@optim.*`), which it refuses in a strict load. It reads the
+  optimizer's state as well, with the exception below under Fixed. See
   `examples/resume.rs`.
 - `ModuleExt::rng_states` and `load_rng_states` read and set the random streams
   of a model by path: those of `Dropout`, the recurrent layers and
@@ -224,12 +225,16 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 ### Fixed
 
 - `Grads::norm` and `Grads::clip_norm` give the same bits in every run that
-  creates its parameters in the same order. They added them up in a random
+  creates its parameters and traced inputs in the same order. They added them up in a random
   order, so two identical runs that clip drifted apart.
 - F32 `softmax` over the last axis on the CPU gives a transposed or narrowed
   tensor the same bits as a dense copy of it. They could differ in the last one.
 - The state of an `Sgd` whose momentum was turned on after steps without it can
-  be saved and loaded before the next step. Loading it used to fail.
+  be saved and loaded before the next step. Loading it used to fail, and still
+  does in 1.0.0, which does not know the new `unstarted.*` line of such a file.
+  In every other state the file is written as before.
+- `load_state` of `Sgd` and `Adam` refuses a learning rate or another
+  hyperparameter that is out of range also when every parameter is frozen.
 - `index_select` on the CPU no longer panics when an empty index is a view that
   starts past the end of its storage.
 - With the `rayon` feature, a first CPU kernel call inside a one-thread pool no

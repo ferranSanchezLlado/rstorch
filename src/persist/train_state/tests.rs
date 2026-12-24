@@ -445,12 +445,12 @@ struct Custom {
 }
 
 impl OptimizerState for Custom {
-    fn save_state(&self, _: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+    fn save_run_state(&self, _: &dyn Module, envelope: &mut Envelope) -> Result<()> {
         envelope.insert_tensor(self.key, HostTensor::from_tensor(&self.average)?);
         Ok(())
     }
 
-    fn load_state(&mut self, _: &dyn Module, envelope: &Envelope) -> Result<()> {
+    fn load_run_state(&mut self, _: &dyn Module, envelope: &Envelope) -> Result<()> {
         let saved = envelope.tensor(self.key);
         self.average = saved
             .ok_or_else(|| Error::persistence("no average"))?
@@ -480,11 +480,11 @@ fn a_custom_optimizer_is_restored_and_kept_to_its_namespace() {
 
     struct Greedy;
     impl OptimizerState for Greedy {
-        fn save_state(&self, _: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+        fn save_run_state(&self, _: &dyn Module, envelope: &mut Envelope) -> Result<()> {
             envelope.set_section(SECTION, "mine")
         }
 
-        fn load_state(&mut self, _: &dyn Module, _: &Envelope) -> Result<()> {
+        fn load_run_state(&mut self, _: &dyn Module, _: &Envelope) -> Result<()> {
             Ok(())
         }
     }
@@ -793,4 +793,218 @@ fn who_may_use_which_tensor_names() {
         envelope.insert_tensor("@app.x", HostTensor::from_tensor(&full(1.0)).unwrap());
         access(&mut odd("w", 1.0), &mut envelope).unwrap();
     }
+}
+
+/// Visits its parameters in an order that depends on which are frozen. For a
+/// module nobody is writing to, every order is complete.
+struct Ordered {
+    a: Param,
+    b: Param,
+    c: Param,
+}
+
+macro_rules! visit_ordered {
+    ($module:ident, $visitor:ident $(, $mut:tt)?) => {{
+        if !$module.a.is_frozen() {
+            $visitor.param("c", &$($mut)? $module.c);
+            $visitor.param("b", &$($mut)? $module.b);
+            $visitor.param("a", &$($mut)? $module.a);
+            return;
+        }
+        if !$module.b.is_frozen() {
+            $visitor.param("a", &$($mut)? $module.a);
+        }
+        if !$module.c.is_frozen() {
+            $visitor.param("b", &$($mut)? $module.b);
+        }
+        if $module.b.is_frozen() && !$module.c.is_frozen() {
+            $visitor.param("a", &$($mut)? $module.a);
+        }
+        $visitor.param("c", &$($mut)? $module.c);
+        if $module.c.is_frozen() {
+            $visitor.param("b", &$($mut)? $module.b);
+        }
+        if $module.b.is_frozen() && $module.c.is_frozen() {
+            $visitor.param("a", &$($mut)? $module.a);
+        }
+    }};
+}
+
+impl Module for Ordered {
+    fn visit(&self, v: &mut Visitor) {
+        visit_ordered!(self, v);
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        visit_ordered!(self, v, mut);
+    }
+}
+
+/// Its walk shows `b` only until `a` changes for the first time.
+struct Vanishing {
+    a: Param,
+    b: Param,
+    gone: bool,
+}
+
+impl Module for Vanishing {
+    fn visit(&self, v: &mut Visitor) {
+        v.param("a", &self.a);
+        v.param("b", &self.b);
+    }
+
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        let before = self.a.value().item().unwrap();
+        if !self.gone {
+            v.param("b", &mut self.b);
+        }
+        v.param("a", &mut self.a);
+        self.gone |= self.a.value().item().unwrap() != before;
+    }
+}
+
+#[test]
+fn a_refused_restore_reaches_every_field_or_says_which_it_did_not() {
+    let param = |value| Param::new(full(value));
+    let ordered = |value| Ordered {
+        a: param(value),
+        b: param(value),
+        c: param(value),
+    };
+    let mut saved = ordered(9.0);
+    saved.freeze(&mut |_| true);
+    let saved = TrainState::new(&saved, &Sgd::new(0.1)).unwrap();
+    let (mut model, mut optimizer) = (ordered(1.0), Adam::new(0.7));
+    let before = snapshot(&model, &optimizer);
+    let error = saved.restore(&mut model, &mut optimizer).unwrap_err();
+    assert!(error.to_string().contains("saved by `sgd`"), "{error}");
+    assert_eq!(snapshot(&model, &optimizer), before);
+    saved.restore(&mut model, &mut Sgd::new(0.1)).unwrap();
+    assert_eq!(snapshot(&model, &Sgd::new(0.1)), saved.envelope);
+
+    let vanishing = |value| Vanishing {
+        a: param(value),
+        b: param(value),
+        gone: false,
+    };
+    let saved = TrainState::new(&vanishing(9.0), &Sgd::new(0.1)).unwrap();
+    let mut model = vanishing(1.0);
+    let error = saved.restore(&mut model, &mut optimizer).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("`b` still hold what was loaded"), "{text}");
+    assert!(text.contains("saved by `sgd`"), "{text}");
+    assert!(std::error::Error::source(&error).is_some());
+    assert_eq!(model.a.value().item().unwrap(), 1.0);
+    assert_eq!(model.b.value().item().unwrap(), 9.0);
+}
+
+/// Neither saving nor a restore that is refused for a damaged tensor asks the
+/// closures of an `Adam`, which may count how often they are asked.
+#[test]
+fn closures_of_groups_are_only_asked_where_they_decide() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mut optimizer = Adam::new(0.1).group(
+        move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        },
+        |group| group,
+    );
+    let mut model = net(0, 0.5);
+    step(&mut model, &mut optimizer);
+    let asked = calls.load(Ordering::Relaxed);
+    optimizer.save_state(&model, &mut Envelope::new()).unwrap();
+    let mut damaged = TrainState::new(&model, &optimizer).unwrap();
+    let moment = HostTensor::from_tensor(&full(0.0)).unwrap();
+    damaged.envelope.insert_tensor("optim.head.bias.v", moment);
+    assert!(damaged.restore(&mut model, &mut optimizer).is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), asked);
+
+    // Plain SGD keeps no velocity, and nothing has changed about that.
+    let counter = Arc::clone(&calls);
+    let mut sgd = Sgd::new(0.1).group(
+        move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        },
+        |group| group,
+    );
+    let grads = model.head.bias().unwrap().get(Mode::TRAIN);
+    model.freeze(&mut |path| path != "head.bias");
+    let grads = grads.sum_all().unwrap().backward().unwrap();
+    sgd.step(&mut model, grads).unwrap();
+    let asked = calls.load(Ordering::Relaxed);
+    TrainState::new(&model, &sgd).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), asked);
+    // Now each save has to find out who starts one.
+    TrainState::new(&model, &sgd.momentum(0.9)).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), asked + 1);
+}
+
+#[test]
+fn clocks_and_scalars_that_no_run_can_have_are_refused() {
+    let (mut model, mut adam) = trained(0);
+    let state = TrainState::new(&model, &adam).unwrap();
+    for (from, to) in [
+        ("clock.head.bias=1", "clock.head.bias=0"),
+        ("clock.head.bias=1", "clock.head.bias=2"),
+        ("steps=1", "steps=0"),
+    ] {
+        let bad = edited(&state, "optimizer", |text| text.replace(from, to)).unwrap();
+        assert!(bad.restore(&mut model, &mut adam).is_err(), "{to}");
+        // The optimizer alone still loads, as it did.
+        adam.load_state(&model, &bad.envelope).unwrap();
+        state.restore(&mut model, &mut adam).unwrap();
+    }
+
+    let mut sgd = Sgd::new(0.1);
+    let x = model.head.bias().unwrap().get(Mode::TRAIN);
+    model.freeze(&mut |path| path != "head.bias");
+    let grads = x.sum_all().unwrap().backward().unwrap();
+    sgd.step(&mut model, grads).unwrap();
+    let sgd = sgd.momentum(0.9);
+    let state = TrainState::new(&model, &sgd).unwrap();
+    for (from, to) in [("steps=1", "steps=0"), ("bias=1", "bias=5")] {
+        let bad = edited(&state, "optimizer", |text| text.replace(from, to)).unwrap();
+        assert!(bad.restore(&mut model, &mut Sgd::new(0.1)).is_err(), "{to}");
+    }
+
+    model.freeze(&mut |_| true);
+    let states: [(TrainState, Box<dyn OptimizerState>); 2] = [
+        (
+            TrainState::new(&model, &Sgd::new(0.1)).unwrap(),
+            Box::new(Sgd::new(0.1)),
+        ),
+        (
+            TrainState::new(&model, &Adam::new(0.1)).unwrap(),
+            Box::new(Adam::new(0.1)),
+        ),
+    ];
+    for (state, mut optimizer) in states {
+        for lr in ["-1", "inf", "NaN"] {
+            let line = format!("hyper.lr={lr}\n");
+            let bad = edited(&state, "optimizer", |text| {
+                text.replace("hyper.lr=0.1\n", &line)
+            })
+            .unwrap();
+            assert_ne!(bad, state);
+            assert!(bad.restore(&mut model, &mut *optimizer).is_err(), "{lr}");
+        }
+        state.restore(&mut model, &mut *optimizer).unwrap();
+    }
+    // Nor is one written.
+    assert!(TrainState::new(&model, &Adam::new(-1.0)).is_err());
+}
+
+#[test]
+fn a_tensor_that_nobody_would_claim_is_refused() {
+    let state = TrainState::new(&net(0, 0.5), &Sgd::new(0.1)).unwrap();
+    let mut envelope = state.envelope;
+    envelope.insert_tensor("optim", HostTensor::from_tensor(&full(1.0)).unwrap());
+    let error = file(&envelope).unwrap_err();
+    assert!(error.to_string().contains("`optim`"), "{error}");
+    // The model alone has always been loaded next to one.
+    let mut model = net(1, 0.5);
+    crate::persist::load_model_state(&mut model, &envelope, &LoadOptions::strict()).unwrap();
 }
