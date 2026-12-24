@@ -7,8 +7,9 @@
 //! - [`Grads::wrt`], which reads one parameter's gradient,
 //! - [`Param::is_frozen`] and [`Param::set`].
 //!
-//! Its state is saved in the same checkpoint file as the model, and a resumed
-//! run continues exactly where the first one stopped.
+//! It implements [`OptimizerState`], so a [`TrainState`] saves it in the same
+//! file as the model, and a resumed run continues exactly where the first one
+//! stopped.
 //!
 //! What `Sgd` and `Adam` do beyond this: they use the gradient of an `F16` or
 //! `BF16` parameter before it is rounded to that dtype, which `Grads::wrt`
@@ -19,11 +20,11 @@
 
 use std::collections::BTreeMap;
 
-use rstorch::persist::{Envelope, HostTensor, Limits};
+use rstorch::persist::{Envelope, HostTensor, Limits, OptimizerState, TrainState};
 use rstorch::prelude::*;
 
-/// The prefix that keeps the optimizer's tensors apart from the model's.
-const PREFIX: &str = "rmsprop.";
+/// Optimizer tensors go under `optim.`, apart from the model's.
+const PREFIX: &str = "optim.rmsprop.";
 
 /// The dtype to compute an update of a `dtype` parameter in. In 16 bits a small
 /// `g²` and the `ε` that guards the division both round to zero.
@@ -93,39 +94,41 @@ impl Rmsprop {
     }
 }
 
-fn save(model: &dyn Module, optimizer: &Rmsprop) -> Result<Envelope> {
-    let mut envelope = Envelope::new();
-    for (path, value) in model.state_dict()?.iter() {
-        envelope.insert_tensor(path, HostTensor::from_tensor(value)?);
-    }
-    for (path, square) in &optimizer.squares {
-        envelope.insert_tensor(format!("{PREFIX}{path}"), HostTensor::from_tensor(square)?);
-    }
-    Ok(envelope)
-}
-
-fn load(
-    envelope: &Envelope,
-    model: &mut dyn Module,
-    optimizer: &mut Rmsprop,
-    device: &Device,
-) -> Result<()> {
-    let mut state = StateDict::new();
-    let mut squares = BTreeMap::new();
-    for (path, tensor) in envelope.tensors() {
-        let tensor = tensor.to_tensor(device)?;
-        match path.strip_prefix(PREFIX) {
-            Some(path) => {
-                squares.insert(path.to_owned(), tensor);
-            }
-            None => {
-                state.insert(path, tensor)?;
-            }
+/// What [`TrainState`] needs to save and restore the optimizer with the model.
+impl OptimizerState for Rmsprop {
+    fn save_state(&self, _model: &dyn Module, envelope: &mut Envelope) -> Result<()> {
+        for (path, square) in &self.squares {
+            envelope.insert_tensor(format!("{PREFIX}{path}"), HostTensor::from_tensor(square)?);
         }
+        Ok(())
     }
-    model.load_state_dict(&state)?;
-    optimizer.squares = squares;
-    Ok(())
+
+    /// Checks everything before it changes anything, so that a file of another
+    /// model or optimizer is refused as a whole.
+    fn load_state(&mut self, model: &dyn Module, envelope: &Envelope) -> Result<()> {
+        let mut squares = BTreeMap::new();
+        model.for_each_param(&mut |path, param| {
+            // Absent for a parameter that was never updated.
+            if let Some(saved) = envelope.tensor(&format!("{PREFIX}{path}")) {
+                let value = param.value();
+                if saved.dims() != value.dims() || saved.dtype() != wide(value.dtype()) {
+                    return Err(Error::persistence(format!(
+                        "`{PREFIX}{path}` does not fit its parameter"
+                    )));
+                }
+                squares.insert(path.to_owned(), saved.to_tensor(&value.device())?);
+            }
+            Ok(())
+        })?;
+        let saved = envelope.tensors().keys();
+        if saved.filter(|key| key.starts_with("optim.")).count() != squares.len() {
+            return Err(Error::persistence(
+                "the file has optimizer state that is not of this model's Rmsprop",
+            ));
+        }
+        self.squares = squares;
+        Ok(())
+    }
 }
 
 fn train(
@@ -168,13 +171,13 @@ fn main() -> Result<()> {
         "rstorch-custom-optimizer-{}.rstorch",
         std::process::id()
     ));
-    save(&model, &optimizer)?.save(&path, &Limits::default())?;
-    let envelope = Envelope::load(&path, &Limits::default());
+    TrainState::new(&model, &optimizer)?.save(&path, &Limits::default())?;
+    let state = TrainState::load(&path, &Limits::default());
     std::fs::remove_file(&path).ok();
 
     let mut resumed = Linear::new(1, 1, &device, &mut rng)?;
     let mut resumed_optimizer = Rmsprop::new(0.02);
-    load(&envelope?, &mut resumed, &mut resumed_optimizer, &device)?;
+    state?.restore(&mut resumed, &mut resumed_optimizer)?;
     let expected = train(&mut model, &mut optimizer, (&x, &y), 10)?;
     let got = train(&mut resumed, &mut resumed_optimizer, (&x, &y), 10)?;
     assert_eq!(expected, got, "the resumed run diverged");
