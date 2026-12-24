@@ -568,6 +568,9 @@ fn has_no_accelerator_kernel(call: &Call) -> bool {
                     | UnaryOp::Erf
                     | UnaryOp::Softplus
                     | UnaryOp::Expm1
+                    | UnaryOp::Log1p
+                    | UnaryOp::Sin
+                    | UnaryOp::Cos
             )
             | Call::Reduce(ReduceOp::Prod, _)
             | Call::ArgSort { .. }
@@ -617,6 +620,9 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
                     | UnaryOp::Erf
                     | UnaryOp::Softplus
                     | UnaryOp::Expm1
+                    | UnaryOp::Log1p
+                    | UnaryOp::Sin
+                    | UnaryOp::Cos
             ),
             Some(DType::I64)
         )
@@ -650,11 +656,11 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     if matches!(device, Device::Wgpu(_)) {
         return !wgpu_supports(device, case);
     }
-    // Metal has a kernel for all of tier two but the pair the op layer composes
-    // on accelerators; beyond that only its dtype rule applies.
+    // Metal has a kernel for all of tier two but the one the op layer composes on
+    // accelerators; beyond that only its dtype rule applies.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if matches!(device, Device::Metal(_)) {
-        return matches!(case.call, Call::Unary(UnaryOp::Softplus | UnaryOp::Expm1))
+        return matches!(case.call, Call::Unary(UnaryOp::Softplus))
             || case
                 .operands
                 .iter()
@@ -691,7 +697,7 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
 }
 
 /// WGPU's capability declaration. It answers for the ops in
-/// [`has_no_accelerator_kernel`] too: it lacks only the sort and the two unaries
+/// [`has_no_accelerator_kernel`] too: it lacks only the sort and the unary
 /// the op layer composes.
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 fn wgpu_supports(device: Device, case: &Case) -> bool {
@@ -700,7 +706,7 @@ fn wgpu_supports(device: Device, case: &Case) -> bool {
     let float_supported = |dtype| dtype == DType::F32 || (dtype == DType::F16 && f16);
     let stored = |dtype| float_supported(dtype) || matches!(dtype, DType::I64 | DType::Bool);
     match (&case.call, input_dtype) {
-        (Call::ArgSort { .. } | Call::Unary(UnaryOp::Softplus | UnaryOp::Expm1), _) => false,
+        (Call::ArgSort { .. } | Call::Unary(UnaryOp::Softplus), _) => false,
         (Call::Full { dtype, .. }, _) => stored(*dtype),
         (
             Call::CopyStrided
@@ -1417,7 +1423,7 @@ macro_rules! every_variant {
 every_variant!(BINARY_OPS: BinaryOp { Add, Sub, Mul, Div, Maximum, Minimum, Pow });
 every_variant!(UNARY_OPS: UnaryOp {
     Relu, Gelu, Exp, Ln, Sqrt, Tanh, Sigmoid, Neg, Abs, Sign, Recip, Floor, Ceil, Round, Erf,
-    Softplus, Expm1,
+    Softplus, Expm1, Log1p, Sin, Cos,
 });
 every_variant!(CMP_OPS: CmpOp { Eq, Ne, Lt, Le, Gt, Ge });
 every_variant!(REDUCE_OPS: ReduceOp { Sum, Mean, Max, Min, Prod });
@@ -3441,7 +3447,7 @@ mod tests {
             .chain(
                 [
                     "Relu", "Gelu", "Exp", "Ln", "Sqrt", "Tanh", "Sigmoid", "Sign", "Recip",
-                    "Floor", "Ceil", "Round", "Erf", "Softplus", "Expm1",
+                    "Floor", "Ceil", "Round", "Erf", "Softplus", "Expm1", "Log1p", "Sin", "Cos",
                 ]
                 .iter()
                 .map(|op| format!("unary.{op}.i64")),

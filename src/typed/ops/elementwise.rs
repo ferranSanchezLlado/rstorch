@@ -158,6 +158,10 @@ macro_rules! impl_elementwise {
                 unary!(sqrt);
                 unary!(tanh);
                 unary!(sigmoid);
+                unary!(sin);
+                unary!(cos);
+                unary!(expm1);
+                unary!(log1p);
             }
 
             impl<$(const $dim: usize,)* E: Element, P: Placement>

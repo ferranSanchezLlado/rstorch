@@ -129,6 +129,9 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   See `examples/gpt2.rs`.
 - `DecoderTransformer::reseed_dropout` starts new dropout masks, which a loaded
   model needs for them to differ between runs.
+- `Tensor::sin`, `cos`, `expm1` and `log1p`, on every device but CUDA, and
+  `Tensor::logsumexp` and `logsumexp_keepdim`, on all of them. The typed tensors
+  have the first four too.
 
 ### Changed
 

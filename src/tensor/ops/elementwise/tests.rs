@@ -950,3 +950,65 @@ fn integer_clamp_rounds_its_bounds_inwards() {
         ));
     }
 }
+
+/// Results of the elementary functions in `F32` are within four units in the
+/// last place, at any size of `x`, on every device. This is what the docs of
+/// [`Tensor::sin`] promise.
+fn elementary_functions_are_accurate(device: Device) {
+    type Function = (
+        &'static str,
+        fn(&Tensor) -> Result<Tensor>,
+        fn(f64) -> f64,
+        f64,
+        f64,
+    );
+    let functions: [Function; 4] = [
+        ("sin", Tensor::sin, f64::sin, f64::MIN, f64::MAX),
+        ("cos", Tensor::cos, f64::cos, f64::MIN, f64::MAX),
+        // Beyond this the error is that of the devices' `exp`, which grows with
+        // its argument.
+        ("expm1", Tensor::expm1, f64::exp_m1, f64::MIN, 3.0),
+        ("log1p", Tensor::log1p, f64::ln_1p, -1.0, f64::MAX),
+    ];
+    let ulp = |v: f64| 2f64.powi((v.abs().log2().floor() as i32).max(-126) - 23);
+    let mut rng = crate::Rng::seed(5);
+    for (lo, hi) in [
+        (1e-30, 1e-3),
+        (1e-3, 0.5),
+        (0.5, 100.0),
+        (100.0, 1e6),
+        (1e6, 1e38),
+    ] {
+        let mut size = || rng.uniform(f64::ln(lo), f64::ln(hi)).exp() as f32;
+        let data: Vec<f32> = (0..4000).flat_map(|_| [size(), -size()]).collect();
+        for (name, function, exact, from, to) in functions {
+            let inside = |x: &f32| (from..to).contains(&f64::from(*x));
+            let data: Vec<f32> = data.iter().copied().filter(inside).collect();
+            let x = t(&data, [data.len()]).to_device(&device).unwrap();
+            for (x, got) in data.iter().zip(v(&function(&x).unwrap())) {
+                let want = exact(f64::from(*x));
+                let error = (f64::from(got) - want).abs() / ulp(want);
+                assert!(
+                    error <= 4.0,
+                    "{name}({x:e}) on {device}: {error} ULP, {got:e}"
+                );
+            }
+        }
+    }
+
+    let ends = t(&[f32::NEG_INFINITY, -1.0, f32::INFINITY, f32::NAN], [4]);
+    let ends = ends.to_device(&device).unwrap();
+    for circular in [ends.sin().unwrap(), ends.cos().unwrap()] {
+        let nan: Vec<bool> = v(&circular).iter().map(|y| y.is_nan()).collect();
+        assert_eq!(nan, [true, false, true, true], "{device}");
+    }
+    let (expm1, log1p) = (v(&ends.expm1().unwrap()), v(&ends.log1p().unwrap()));
+    assert_eq!((expm1[0], expm1[2]), (-1.0, f32::INFINITY), "{device}");
+    assert_eq!(log1p[1..3], [f32::NEG_INFINITY, f32::INFINITY], "{device}");
+    assert!(expm1[3].is_nan() && log1p[0].is_nan() && log1p[3].is_nan());
+}
+
+#[test]
+fn elementary_functions_are_accurate_everywhere() {
+    for_each_test_device(elementary_functions_are_accurate);
+}

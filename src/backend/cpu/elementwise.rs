@@ -323,7 +323,7 @@ macro_rules! dispatch_unary_op {
     ($op:expr, $konst:ident => $body:block) => {
         dispatch_op_const!(UnaryOp, $op, $konst => $body,
             [Relu, Gelu, Exp, Ln, Sqrt, Tanh, Sigmoid, Neg, Abs, Sign, Recip, Floor, Ceil, Round, Erf,
-             Softplus, Expm1])
+             Softplus, Expm1, Log1p, Sin, Cos])
     };
 }
 
@@ -697,6 +697,9 @@ fn unary_op_name(op: UnaryOp) -> &'static str {
         UnaryOp::Erf => "erf",
         UnaryOp::Softplus => "softplus",
         UnaryOp::Expm1 => "expm1",
+        UnaryOp::Log1p => "log1p",
+        UnaryOp::Sin => "sin",
+        UnaryOp::Cos => "cos",
     }
 }
 
@@ -757,6 +760,9 @@ fn unary_f64(op: UnaryOp, x: f64) -> f64 {
         UnaryOp::Erf => erf::erf(x),
         UnaryOp::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
         UnaryOp::Expm1 => x.exp_m1(),
+        UnaryOp::Log1p => x.ln_1p(),
+        UnaryOp::Sin => x.sin(),
+        UnaryOp::Cos => x.cos(),
     }
 }
 

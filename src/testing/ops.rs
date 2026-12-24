@@ -208,6 +208,10 @@ fn table() -> Vec<Entry> {
         unary("ceil", |x| x[0].ceil()),
         unary("round", |x| x[0].round()),
         unary("erf", |x| x[0].erf()),
+        unary("sin", |x| x[0].sin()),
+        unary("cos", |x| x[0].cos()),
+        unary("expm1", |x| x[0].expm1()),
+        unary("log1p", |x| x[0].log1p()).positive(),
         unary("ln", |x| x[0].ln()).positive(),
         unary("sqrt", |x| x[0].sqrt()).positive(),
         unary("pow 3", |x| x[0].pow(3.0)),
@@ -264,6 +268,10 @@ fn table() -> Vec<Entry> {
         unary("softmax, outer axis", |x| x[0].softmax(0)),
         unary("log_softmax", |x| x[0].log_softmax(-1)),
         unary("log_softmax, outer axis", |x| x[0].log_softmax(0)),
+        unary("logsumexp", |x| x[0].logsumexp(-1)),
+        unary("logsumexp_keepdim, outer axis", |x| {
+            x[0].logsumexp_keepdim(0)
+        }),
         // ---- shape ----
         unary("reshape", |x| x[0].reshape([3, 2])),
         unary("reshape, copying", |x| x[0].transpose(0, 1)?.reshape([6])),

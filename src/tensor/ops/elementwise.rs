@@ -1,7 +1,7 @@
 //! Element-wise ops: arithmetic (`add`/`sub`/`mul`/`div`/`pow` and their
 //! scalar spellings), `maximum`/`minimum`/`clamp`, the unary math family
-//! (activations, `exp`/`ln`/`sqrt`, and the rounding/sign/reciprocal/`erf`
-//! set), comparisons to [`Bool`](crate::DType::Bool), `masked_fill` and
+//! (activations, `exp`/`ln`/`sqrt`, `expm1`/`log1p`, `sin`/`cos`, and the
+//! rounding/sign/reciprocal/`erf` set), comparisons to [`Bool`](crate::DType::Bool), `masked_fill` and
 //! `where_cond`.
 //!
 //! Every op here follows the same three-step shape:
@@ -162,6 +162,9 @@ fn unary_name(kind: UnaryOp) -> &'static str {
         UnaryOp::Erf => "erf",
         UnaryOp::Softplus => "softplus",
         UnaryOp::Expm1 => "expm1",
+        UnaryOp::Log1p => "log1p",
+        UnaryOp::Sin => "sin",
+        UnaryOp::Cos => "cos",
     }
 }
 
@@ -288,8 +291,8 @@ fn ln_1p(x: &Tensor) -> Result<Tensor> {
     kept.eq(&kept.zeros_like()?)?.where_cond(x, &corrected)
 }
 
-/// Untraced `exp(x) - 1` for `x <= 0`, accurate for a tiny `x`, for the devices
-/// without a [`UnaryOp::Expm1`] kernel: the mirror of [`ln_1p`]'s correction.
+/// Untraced `exp(x) - 1` for `x <= 0`, accurate for a tiny `x`, which is all
+/// that [`Tensor::elu`] needs, for every device but the CPU: the mirror of [`ln_1p`]'s correction.
 /// Below `-1` nothing cancels, and the plain difference also covers an
 /// exponential that underflowed to zero.
 fn exp_m1(x: &Tensor) -> Result<Tensor> {
@@ -830,6 +833,98 @@ impl Tensor {
                 }
             },
         ))
+    }
+
+    /// Element-wise sine of an angle in radians: `torch.sin`. An infinity has
+    /// the sine NaN.
+    ///
+    /// The CPU rounds correctly, or nearly so, and Metal and WGPU stay within
+    /// four units in the last place of `F32`, for angles of any size. Mind that
+    /// the angle itself is rounded: next to `1e6` an `F32` is a multiple of
+    /// `1/16`.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
+    ///
+    /// ```
+    /// # use rstorch::{Device, Tensor};
+    /// // A sinusoidal positional encoding of the dimensions with one frequency.
+    /// let angles = Tensor::from_vec(vec![0.0f32, 0.5, 1.0], [3, 1], &Device::Cpu)?;
+    /// let encoding = Tensor::cat(&[&angles.sin()?, &angles.cos()?], 1)?;
+    /// assert_eq!(encoding.dims(), [3, 2]);
+    /// assert_eq!(encoding.narrow(0, 0, 1)?.to_vec::<f32>()?, vec![0.0, 1.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn sin(&self) -> Result<Tensor> {
+        let out = unary_forward(UnaryOp::Sin, self)?;
+        Ok(autograd::record("sin", out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| elementwise_rule(ctx, g, &x, |g, x| x.cos()?.mul(g))
+        }))
+    }
+
+    /// Element-wise cosine of an angle in radians: `torch.cos`. The accuracy is
+    /// that of [`sin`](Tensor::sin).
+    ///
+    /// # Errors
+    /// As [`sin`](Tensor::sin).
+    ///
+    /// ```
+    /// # use rstorch::{Device, Tensor};
+    /// let x = Tensor::from_vec(vec![0.0f64, std::f64::consts::PI], [2], &Device::Cpu)?;
+    /// assert_eq!(x.cos()?.to_vec::<f64>()?, vec![1.0, -1.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn cos(&self) -> Result<Tensor> {
+        let out = unary_forward(UnaryOp::Cos, self)?;
+        Ok(autograd::record("cos", out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| elementwise_rule(ctx, g, &x, |g, x| x.sin()?.neg()?.mul(g))
+        }))
+    }
+
+    /// Element-wise `exp(x) - 1`: `torch.expm1`. It keeps the digits that the
+    /// subtraction loses for a small `x`: `expm1(1e-10)` is `1e-10`, not `0`.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
+    /// dtype, or on CUDA, which has no kernel for it.
+    ///
+    /// ```
+    /// # use rstorch::{Device, Tensor};
+    /// let x = Tensor::from_vec(vec![1e-10f32], [1], &Device::Cpu)?;
+    /// assert_eq!(x.expm1()?.to_vec::<f32>()?, vec![1e-10]);
+    /// assert_eq!(x.exp()?.sub_scalar(1.0)?.to_vec::<f32>()?, vec![0.0]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn expm1(&self) -> Result<Tensor> {
+        let out = unary_forward(UnaryOp::Expm1, self)?;
+        Ok(autograd::record("expm1", out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| elementwise_rule(ctx, g, &x, |g, x| x.exp()?.mul(g))
+        }))
+    }
+
+    /// Element-wise `ln(1 + x)`: `torch.log1p`, the inverse of
+    /// [`expm1`](Tensor::expm1). It keeps the digits of a small `x` that
+    /// adding one loses. `log1p(-1)` is `-inf`, and below that it is NaN.
+    ///
+    /// # Errors
+    /// As [`expm1`](Tensor::expm1).
+    ///
+    /// ```
+    /// # use rstorch::{Device, Tensor};
+    /// let x = Tensor::from_vec(vec![1e-10f32], [1], &Device::Cpu)?;
+    /// assert_eq!(x.log1p()?.to_vec::<f32>()?, vec![1e-10]);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn log1p(&self) -> Result<Tensor> {
+        let out = unary_forward(UnaryOp::Log1p, self)?;
+        Ok(autograd::record("log1p", out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| elementwise_rule(ctx, g, &x, |g, x| g.div(&x.add_scalar(1.0)?))
+        }))
     }
 
     /// Raise every element to the fixed scalar power `exponent`
