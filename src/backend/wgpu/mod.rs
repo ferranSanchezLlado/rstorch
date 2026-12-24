@@ -37,7 +37,7 @@ const BATCH_DISPATCHES: usize = 64;
 const BATCH_WORK: u64 = 1 << 31;
 /// How many ordinary iterations one step of an in-order loop counts for. Its
 /// steps wait for each other, so a single line takes as long as this many side
-/// by side: about 0.2 microseconds an element on an Apple M4 Pro.
+/// by side: about 0.1 microseconds an element on an Apple M4 Pro.
 const SERIAL_STEP: u64 = 4096;
 /// Unread bounds verdicts a storage may depend on before they are read early.
 const MAX_PENDING_VALIDATIONS: usize = 256;

@@ -309,7 +309,7 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   A product along one very long axis is slower for it: 65,536 elements take
   10 ms instead of 2 ms on an Apple M4 Pro.
 - `prod` along a very long axis on WGPU and Metal is split over several
-  submissions of about a tenth of a second each. A line of 16.7 million elements
+  submissions of a tenth of a second or less. A line of 16.7 million elements
   was one dispatch of 2-3 seconds, which a driver may kill (Windows does after
   two). The factors are still multiplied in order, so results are unchanged.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
