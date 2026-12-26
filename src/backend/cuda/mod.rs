@@ -565,18 +565,68 @@ fn device_layout(context: &Context, layout: &Layout) -> Result<DeviceLayout> {
     })
 }
 
-fn is_row_major(layout: &Layout) -> bool {
-    let mut expected = 1usize;
-    for (&dim, &stride) in layout.dims().iter().zip(layout.strides()).rev() {
-        if stride != expected {
-            return false;
+/// Most axes the elementwise kernels take, once those are merged that can be.
+const MAX_AXES: usize = 6;
+
+/// The shape of an elementwise operation, as the kernels declare it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Axes {
+    rank: u32,
+    dims: [u32; MAX_AXES],
+}
+
+/// Where an operand of it lies.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Operand {
+    offset: u64,
+    strides: [u64; MAX_AXES],
+}
+
+// SAFETY: they are plain numbers in the order the kernels declare them.
+unsafe impl DeviceRepr for Axes {}
+unsafe impl DeviceRepr for Operand {}
+
+/// How to walk through operands of the same shape together: with as few axes as
+/// possible, or `None` if that is still more than the kernels take.
+fn axes<const N: usize>(layouts: [&Layout; N]) -> Option<(Axes, [Operand; N])> {
+    let mut dims: Vec<usize> = Vec::new();
+    let mut strides: Vec<[usize; N]> = Vec::new();
+    for (axis, &dim) in layouts[0].dims().iter().enumerate() {
+        let step = layouts.map(|layout| layout.strides()[axis]);
+        if dim == 1 {
+            continue;
         }
-        let Some(next) = expected.checked_mul(dim) else {
-            return false;
-        };
-        expected = next;
+        match (dims.last_mut(), strides.last_mut()) {
+            // The axis before this one steps over all of it, in every operand.
+            (Some(outer), Some(before))
+                if before.iter().zip(&step).all(|(&b, &s)| b == s * dim) =>
+            {
+                *outer *= dim;
+                *before = step;
+            }
+            _ => {
+                dims.push(dim);
+                strides.push(step);
+            }
+        }
     }
-    true
+    // Several axes are taken apart in 32 bits, and a single one not at all.
+    let rank = dims.len().max(1);
+    let len = dims.iter().product::<usize>();
+    if rank > MAX_AXES || (rank > 1 && len > u32::MAX as usize) {
+        return None;
+    }
+    let axes = Axes {
+        rank: rank as u32,
+        dims: std::array::from_fn(|axis| dims.get(axis).map_or(1, |&dim| dim as u32)),
+    };
+    let operands = std::array::from_fn(|operand| Operand {
+        offset: layouts[operand].offset() as u64,
+        strides: std::array::from_fn(|axis| strides.get(axis).map_or(0, |s| s[operand] as u64)),
+    });
+    Some((axes, operands))
 }
 
 fn direct_contiguous(layout: &Layout) -> bool {
@@ -674,8 +724,29 @@ fn op_code_cmp(op: CmpOp) -> u32 {
     }
 }
 
-fn copy_name(dtype: DType, into: bool) -> String {
-    typed_name(if into { "copy_into" } else { "copy" }, dtype)
+/// Copy one view onto another of the same shape. The kernel writes through a shared
+/// reference, like the launch itself: the stream keeps the order.
+fn copy(
+    context: &Context,
+    dtype: DType,
+    (src, from): (&CudaSlice<u8>, &Layout),
+    (dst, to): (&CudaSlice<u8>, &Layout),
+) -> Result<()> {
+    let len = from.num_elements();
+    let Some((axes, [from, to])) = axes([from, to]) else {
+        // More axes than the kernels take: one after another along the first.
+        for index in 0..from.dims()[0] {
+            let part = |layout: &Layout| {
+                let part = layout.narrow(0, index, 1)?;
+                let (dims, strides) = (part.dims()[1..].to_vec(), part.strides()[1..].into());
+                Layout::from_parts(dims.into(), strides, part.offset())
+            };
+            copy(context, dtype, (src, &part(from)?), (dst, &part(to)?))?;
+        }
+        return Ok(());
+    };
+    let len64 = len as u64;
+    launch!(context, typed_name("copy", dtype), len; src, dst, &len64, &axes, &from, &to)
 }
 
 /// Launch the bounds check of `indices` against an axis of `bound` elements. Its
@@ -931,6 +1002,31 @@ impl CudaBackend {
         context(self.ordinal)
     }
 
+    /// The storages of operands of the same shape, and how to walk through them. Those
+    /// with too many axes for the kernels are copied first.
+    fn elementwise<const N: usize, T>(
+        &self,
+        op: &'static str,
+        views: [View<'_>; N],
+        launch: impl FnOnce([&CudaSlice<u8>; N], &Axes, &[Operand; N], usize) -> Result<T>,
+    ) -> Result<T> {
+        check_context(op, &self.context()?, &views)?;
+        let mut parts = views.map(Part::of);
+        if axes(views.map(|view| view.layout())).is_none() {
+            for part in &mut parts {
+                part.storage = self.copy_strided(part.view())?;
+                part.layout = Layout::contiguous(part.layout.dims())?;
+            }
+        }
+        let (axes, operands) =
+            axes(parts.each_ref().map(|part| &part.layout)).expect("dense operands have one axis");
+        let buffers = parts.each_ref().map(|part| match &part.storage {
+            Storage::Cuda(storage) => storage.buffer.as_ref(),
+            _ => unreachable!("the context was checked"),
+        });
+        launch(buffers, &axes, &operands, views[0].layout().num_elements())
+    }
+
     fn binary_kernel(
         &self,
         base: &'static str,
@@ -941,29 +1037,15 @@ impl CudaBackend {
     ) -> Result<Storage> {
         let dtype = same_dtype(base, &[lhs, rhs])?;
         let context = self.context()?;
-        check_context(base, &context, &[lhs, rhs])?;
-        let a = storage(base, self.ordinal, lhs)?;
-        let b = storage(base, self.ordinal, rhs)?;
-        let ll = device_layout(&context, lhs.layout())?;
-        let rl = device_layout(&context, rhs.layout())?;
-        let len = lhs.layout().num_elements();
-        let mut output = allocate_raw(&context, output_dtype, len)?;
-        let len64 = len as u64;
-        let contiguous =
-            u32::from(direct_contiguous(lhs.layout()) && direct_contiguous(rhs.layout()));
-        launch!(&context, typed_name(base, dtype), len;
-            a.buffer.as_ref(), b.buffer.as_ref(), &mut output,
-            &ll.dims, &ll.strides, &ll.rank, &ll.offset,
-            &rl.dims, &rl.strides, &rl.rank, &rl.offset,
-            &len64, &code, &contiguous
-        )?;
-        Ok(Storage::Cuda(finish(
-            &context,
-            &[lhs, rhs],
-            output_dtype,
-            len,
-            output,
-        )?))
+        self.elementwise(base, [lhs, rhs], |[a, b], axes, [av, bv], len| {
+            let mut output = allocate_raw(&context, output_dtype, len)?;
+            let len64 = len as u64;
+            launch!(&context, typed_name(base, dtype), len;
+                a, b, &mut output, &len64, &code, axes, av, bv
+            )?;
+            let output = finish(&context, &[lhs, rhs], output_dtype, len, output)?;
+            Ok(Storage::Cuda(output))
+        })
     }
 
     /// One launch of a reduction into `output`, or, if `resume` is set, going on from
@@ -1985,22 +2067,17 @@ impl BackendOps for CudaBackend {
         let context = self.context()?;
         check_context("copy_strided", &context, &[x])?;
         let input = storage("copy_strided", self.ordinal, x)?;
-        let layout = device_layout(&context, x.layout())?;
         let len = x.layout().num_elements();
-        let mut output = allocate_raw(&context, x.dtype(), len)?;
-        let len64 = len as u64;
-        let contiguous = u32::from(is_row_major(x.layout()));
-        launch!(&context, copy_name(x.dtype(), false), len;
-            input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
-            &layout.rank, &layout.offset, &len64, &contiguous
-        )?;
-        Ok(Storage::Cuda(finish(
+        let output = allocate_raw(&context, x.dtype(), len)?;
+        let dense = Layout::contiguous(x.layout().dims())?;
+        copy(
             &context,
-            &[x],
             x.dtype(),
-            len,
-            output,
-        )?))
+            (&input.buffer, x.layout()),
+            (&output, &dense),
+        )?;
+        let output = finish(&context, &[x], x.dtype(), len, output)?;
+        Ok(Storage::Cuda(output))
     }
 
     fn copy_into(&self, src: View<'_>, dst: &mut Storage, dst_layout: &Layout) -> Result<()> {
@@ -2041,16 +2118,11 @@ impl BackendOps for CudaBackend {
             op: "copy_into",
             msg: "destination storage is already shared".to_owned(),
         })?;
-        let source_layout = device_layout(&input.context, src.layout())?;
-        let target_layout = device_layout(&input.context, dst_layout)?;
-        let len = src.layout().num_elements();
-        let len64 = len as u64;
-        let contiguous = u32::from(is_row_major(src.layout()) && is_row_major(dst_layout));
-        launch!(&input.context, copy_name(input.dtype, true), len;
-            input.buffer.as_ref(), target,
-            &source_layout.dims, &source_layout.strides, &source_layout.rank, &source_layout.offset,
-            &target_layout.dims, &target_layout.strides, &target_layout.rank, &target_layout.offset,
-            &len64, &contiguous
+        copy(
+            &input.context,
+            input.dtype,
+            (&input.buffer, src.layout()),
+            (target, dst_layout),
         )?;
         // The rest of the destination still depends on what was written before.
         output.validations = merge_validations(&[&output.validations, &input.validations]);
@@ -2091,19 +2163,13 @@ impl BackendOps for CudaBackend {
             return self.copy_strided(x);
         }
         let context = self.context()?;
-        check_context("to_dtype", &context, &[x])?;
-        let input = storage("to_dtype", self.ordinal, x)?;
-        let layout = device_layout(&context, x.layout())?;
-        let len = x.layout().num_elements();
-        let mut output = allocate_raw(&context, to, len)?;
-        let len64 = len as u64;
-        let contiguous = u32::from(direct_contiguous(x.layout()));
-        let name = format!("cast_{}_to_{}", suffix(x.dtype()), suffix(to));
-        launch!(&context, name, len;
-            input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
-            &layout.rank, &layout.offset, &len64, &contiguous
-        )?;
-        Ok(Storage::Cuda(finish(&context, &[x], to, len, output)?))
+        self.elementwise("to_dtype", [x], |[input], axes, [view], len| {
+            let mut output = allocate_raw(&context, to, len)?;
+            let len64 = len as u64;
+            let name = format!("cast_{}_to_{}", suffix(x.dtype()), suffix(to));
+            launch!(&context, name, len; input, &mut output, &len64, axes, view)?;
+            Ok(Storage::Cuda(finish(&context, &[x], to, len, output)?))
+        })
     }
 
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
@@ -2119,34 +2185,25 @@ impl BackendOps for CudaBackend {
             return Err(unsupported("binary_scalar", x));
         }
         let context = self.context()?;
-        check_context("binary_scalar", &context, &[x])?;
-        let input = storage("binary_scalar", self.ordinal, x)?;
-        let layout = device_layout(&context, x.layout())?;
-        let len = x.layout().num_elements();
-        let mut output = allocate_raw(&context, x.dtype(), len)?;
-        let len64 = len as u64;
-        let code = op_code_binary(op);
-        let contiguous = u32::from(direct_contiguous(x.layout()));
-        if x.dtype() == DType::I64 {
-            let scalar = scalar as i64;
-            launch!(&context, typed_name("scalar", x.dtype()), len;
-                input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
-                &layout.rank, &layout.offset, &len64, &scalar, &code, &contiguous
-            )?;
-        } else {
-            let scalar = scalar as f32;
-            launch!(&context, typed_name("scalar", x.dtype()), len;
-                input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
-                &layout.rank, &layout.offset, &len64, &scalar, &code, &contiguous
-            )?;
-        }
-        Ok(Storage::Cuda(finish(
-            &context,
-            &[x],
-            x.dtype(),
-            len,
-            output,
-        )?))
+        self.elementwise("binary_scalar", [x], |[input], axes, [view], len| {
+            let mut output = allocate_raw(&context, x.dtype(), len)?;
+            let len64 = len as u64;
+            let code = op_code_binary(op);
+            let name = typed_name("scalar", x.dtype());
+            if x.dtype() == DType::I64 {
+                let scalar = scalar as i64;
+                launch!(&context, name, len;
+                    input, &mut output, &len64, &scalar, &code, axes, view
+                )?;
+            } else {
+                let scalar = scalar as f32;
+                launch!(&context, name, len;
+                    input, &mut output, &len64, &scalar, &code, axes, view
+                )?;
+            }
+            let output = finish(&context, &[x], x.dtype(), len, output)?;
+            Ok(Storage::Cuda(output))
+        })
     }
 
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
@@ -2159,25 +2216,16 @@ impl BackendOps for CudaBackend {
             return Err(unsupported("unary", x));
         }
         let context = self.context()?;
-        check_context("unary", &context, &[x])?;
-        let input = storage("unary", self.ordinal, x)?;
-        let layout = device_layout(&context, x.layout())?;
-        let len = x.layout().num_elements();
-        let mut output = allocate_raw(&context, x.dtype(), len)?;
-        let len64 = len as u64;
-        let code = op_code_unary(op);
-        let contiguous = u32::from(direct_contiguous(x.layout()));
-        launch!(&context, typed_name("unary", x.dtype()), len;
-            input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
-            &layout.rank, &layout.offset, &len64, &code, &contiguous
-        )?;
-        Ok(Storage::Cuda(finish(
-            &context,
-            &[x],
-            x.dtype(),
-            len,
-            output,
-        )?))
+        self.elementwise("unary", [x], |[input], axes, [view], len| {
+            let mut output = allocate_raw(&context, x.dtype(), len)?;
+            let len64 = len as u64;
+            let code = op_code_unary(op);
+            launch!(&context, typed_name("unary", x.dtype()), len;
+                input, &mut output, &len64, &code, axes, view
+            )?;
+            let output = finish(&context, &[x], x.dtype(), len, output)?;
+            Ok(Storage::Cuda(output))
+        })
     }
 
     fn compare(&self, op: CmpOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
@@ -2194,34 +2242,16 @@ impl BackendOps for CudaBackend {
         }
         let dtype = same_dtype("where", &[on_true, on_false])?;
         let context = self.context()?;
-        check_context("where", &context, &[cond, on_true, on_false])?;
-        let c = storage("where", self.ordinal, cond)?;
-        let t = storage("where", self.ordinal, on_true)?;
-        let f = storage("where", self.ordinal, on_false)?;
-        let cl = device_layout(&context, cond.layout())?;
-        let tl = device_layout(&context, on_true.layout())?;
-        let fl = device_layout(&context, on_false.layout())?;
-        let len = cond.layout().num_elements();
-        let mut output = allocate_raw(&context, dtype, len)?;
-        let len64 = len as u64;
-        let contiguous = u32::from(
-            direct_contiguous(cond.layout())
-                && direct_contiguous(on_true.layout())
-                && direct_contiguous(on_false.layout()),
-        );
-        launch!(&context, typed_name("where", dtype), len;
-            c.buffer.as_ref(), t.buffer.as_ref(), f.buffer.as_ref(), &mut output,
-            &cl.dims, &cl.strides, &cl.rank, &cl.offset,
-            &tl.dims, &tl.strides, &tl.rank, &tl.offset,
-            &fl.dims, &fl.strides, &fl.rank, &fl.offset, &len64, &contiguous
-        )?;
-        Ok(Storage::Cuda(finish(
-            &context,
-            &[cond, on_true, on_false],
-            dtype,
-            len,
-            output,
-        )?))
+        let inputs = [cond, on_true, on_false];
+        self.elementwise("where", inputs, |[c, t, f], axes, [cv, tv, fv], len| {
+            let mut output = allocate_raw(&context, dtype, len)?;
+            let len64 = len as u64;
+            launch!(&context, typed_name("where", dtype), len;
+                c, t, f, &mut output, &len64, axes, cv, tv, fv
+            )?;
+            let output = finish(&context, &inputs, dtype, len, output)?;
+            Ok(Storage::Cuda(output))
+        })
     }
 
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f64) -> Result<Storage> {
@@ -2234,42 +2264,32 @@ impl BackendOps for CudaBackend {
             });
         }
         let context = self.context()?;
-        check_context("masked_fill", &context, &[x, mask])?;
-        let input = storage("masked_fill", self.ordinal, x)?;
-        let mask_storage = storage("masked_fill", self.ordinal, mask)?;
-        let xl = device_layout(&context, x.layout())?;
-        let ml = device_layout(&context, mask.layout())?;
-        let len = x.layout().num_elements();
-        let mut output = allocate_raw(&context, x.dtype(), len)?;
-        let len64 = len as u64;
-        let contiguous =
-            u32::from(direct_contiguous(x.layout()) && direct_contiguous(mask.layout()));
-        if x.dtype() == DType::I64 {
-            let fill = value as i64;
-            launch!(&context, typed_name("masked", x.dtype()), len;
-                input.buffer.as_ref(), mask_storage.buffer.as_ref(), &mut output,
-                &xl.dims, &xl.strides, &xl.rank, &xl.offset,
-                &ml.dims, &ml.strides, &ml.rank, &ml.offset, &len64, &fill, &contiguous
-            )?;
-        } else {
-            let fill = if x.dtype() == DType::Bool {
-                f32::from(value != 0.0)
-            } else {
-                value as f32
-            };
-            launch!(&context, typed_name("masked", x.dtype()), len;
-                input.buffer.as_ref(), mask_storage.buffer.as_ref(), &mut output,
-                &xl.dims, &xl.strides, &xl.rank, &xl.offset,
-                &ml.dims, &ml.strides, &ml.rank, &ml.offset, &len64, &fill, &contiguous
-            )?;
-        }
-        Ok(Storage::Cuda(finish(
-            &context,
-            &[x, mask],
-            x.dtype(),
-            len,
-            output,
-        )?))
+        self.elementwise(
+            "masked_fill",
+            [x, mask],
+            |[input, m], axes, [xv, mv], len| {
+                let mut output = allocate_raw(&context, x.dtype(), len)?;
+                let len64 = len as u64;
+                let name = typed_name("masked", x.dtype());
+                if x.dtype() == DType::I64 {
+                    let fill = value as i64;
+                    launch!(&context, name, len;
+                        input, m, &mut output, &len64, &fill, axes, xv, mv
+                    )?;
+                } else {
+                    let fill = if x.dtype() == DType::Bool {
+                        f32::from(value != 0.0)
+                    } else {
+                        value as f32
+                    };
+                    launch!(&context, name, len;
+                        input, m, &mut output, &len64, &fill, axes, xv, mv
+                    )?;
+                }
+                let output = finish(&context, &[x, mask], x.dtype(), len, output)?;
+                Ok(Storage::Cuda(output))
+            },
+        )
     }
 
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {

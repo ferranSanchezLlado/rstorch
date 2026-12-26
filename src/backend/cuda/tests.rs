@@ -583,3 +583,23 @@ fn subnormals_count_as_numbers() {
     let zero = conformance::treats_subnormals_as_zero(CUDA).unwrap();
     assert_eq!(zero, [false, false, false]);
 }
+
+/// More axes than the elementwise kernels take, none of which can be merged with the
+/// next, and one operand that is broadcast along every other axis.
+#[test]
+fn operands_of_many_axes_match_the_cpu() {
+    const RANK: usize = MAX_AXES + 2;
+    let Some(_lane) = hardware_lane() else { return };
+    let run = |device: &Device| {
+        let x = small_integers(DType::F32, &[2; RANK], device);
+        let backwards: Vec<isize> = (0..RANK as isize).rev().collect();
+        let x = x.permute(&backwards).unwrap();
+        let thin: Vec<usize> = (0..RANK).map(|axis| 1 + axis % 2).collect();
+        let y = small_integers(DType::F32, &thin, device);
+        let y = y.broadcast_to([2; RANK]).unwrap();
+        let sum = x.add(&y).unwrap();
+        let picked = x.gt(&y).unwrap().where_cond(&x, &y).unwrap();
+        [x.contiguous().unwrap(), sum, picked].map(|x| x.to_vec::<f32>().unwrap())
+    };
+    assert_eq!(run(&Device::Cpu), run(&CUDA));
+}

@@ -77,12 +77,42 @@ static __device__ __forceinline__ i64 safe_div(i64 a, i64 b) {
     return b == 0 ? 0 : (a == low && b == -1 ? low : a / b);
 }
 
+// The shape that all operands of an elementwise kernel have, outermost axis first,
+// and where each of them lies. The host has merged the axes that are contiguous in
+// every operand, so dense ones have a single axis and need no division. As launch
+// parameters they are constants to the kernel, while arrays on the device would be
+// read again for every element.
+#define MAX_AXES 6
+struct Axes { u32 rank; u32 dims[MAX_AXES]; };
+struct Operand { u64 offset; u64 strides[MAX_AXES]; };
+struct Place {
+    u64 at[MAX_AXES];
+    __device__ __forceinline__ Place(u64 logical, const Axes& axes) {
+        at[0] = logical;
+        if (axes.rank == 1) return;
+        u32 rest = (u32)logical;
+#pragma unroll
+        for (u32 axis = MAX_AXES - 1; axis > 0; --axis)
+            if (axis < axes.rank) {
+                const u32 quotient = rest / axes.dims[axis];
+                at[axis] = rest - quotient * axes.dims[axis];
+                rest = quotient;
+            }
+        at[0] = rest;
+    }
+    __device__ __forceinline__ u64 in(const Operand& operand, const Axes& axes) const {
+        if (axes.rank == 1 && operand.strides[0] == 1) return operand.offset + at[0];
+        u64 offset = operand.offset + at[0] * operand.strides[0];
+#pragma unroll
+        for (u32 axis = 1; axis < MAX_AXES; ++axis)
+            if (axis < axes.rank) offset += at[axis] * operand.strides[axis];
+        return offset;
+    }
+};
+
 #define COPY_KERNEL(TYPE, NAME) \
-extern "C" __global__ void copy_##NAME(const TYPE* src, TYPE* dst, const u64* dims, const u64* strides, u32 rank, u64 offset, u64 len, u32 contiguous) { \
-    u64 gid=global_id(); if(gid<len) dst[gid]=src[contiguous?offset+gid:view_offset(gid,dims,strides,rank,offset)]; \
-} \
-extern "C" __global__ void copy_into_##NAME(const TYPE* src, TYPE* dst, const u64* sd, const u64* ss, u32 sr, u64 so, const u64* dd, const u64* ds, u32 dr, u64 dso, u64 len, u32 contiguous) { \
-    u64 gid=global_id(); if(gid<len){u64 from=contiguous?so+gid:view_offset(gid,sd,ss,sr,so);u64 to=contiguous?dso+gid:view_offset(gid,dd,ds,dr,dso);dst[to]=src[from];} \
+extern "C" __global__ void copy_##NAME(const TYPE* src, TYPE* dst, u64 len, Axes axes, Operand from, Operand to) { \
+    u64 gid=global_id(); if(gid<len){Place at(gid,axes);dst[at.in(to,axes)]=src[at.in(from,axes)];} \
 }
 COPY_KERNEL(__half, f16)
 COPY_KERNEL(float, f32)
@@ -137,15 +167,15 @@ static __device__ __forceinline__ i64 raise(i64 base, i64) { return base; }
 // a time limit does not kill them: `resume` goes on from what `out` holds, and
 // `arg_reduce` looks at positions `start` to `end`, from the best one before them.
 #define NUMERIC_KERNELS(TYPE, ACC, NAME, TO, FROM, ADD, SUB, MUL, DIV) \
-extern "C" __global__ void binary_##NAME(const TYPE* lhs,const TYPE* rhs,TYPE* out,const u64* ld,const u64* ls,u32 lr,u64 lo,const u64* rd,const u64* rs,u32 rr,u64 ro,u64 len,u32 op,u32 contiguous){ \
- u64 gid=global_id();if(gid>=len)return;ACC a=TO(lhs[contiguous?gid:view_offset(gid,ld,ls,lr,lo)]),b=TO(rhs[contiguous?gid:view_offset(gid,rd,rs,rr,ro)]),v; \
+extern "C" __global__ void binary_##NAME(const TYPE* lhs,const TYPE* rhs,TYPE* out,u64 len,u32 op,Axes axes,Operand lv,Operand rv){ \
+ u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);ACC a=TO(lhs[at.in(lv,axes)]),b=TO(rhs[at.in(rv,axes)]),v; \
  switch(op){case 0:v=ADD(a,b);break;case 1:v=SUB(a,b);break;case 2:v=MUL(a,b);break;case 3:v=DIV(a,b);break;case 4:v=value_nan(a)?a:(value_nan(b)?b:(a>=b?a:b));break;case 5:v=value_nan(a)?a:(value_nan(b)?b:(a<=b?a:b));break;default:v=raise(a,b);}out[gid]=FROM(v); \
 } \
-extern "C" __global__ void scalar_##NAME(const TYPE* x,TYPE* out,const u64* d,const u64* s,u32 r,u64 off,u64 len,ACC scalar,u32 op,u32 contiguous){ \
- u64 gid=global_id();if(gid>=len)return;ACC a=TO(x[contiguous?gid:view_offset(gid,d,s,r,off)]),b=scalar,v;switch(op){case 0:v=ADD(a,b);break;case 1:v=SUB(a,b);break;case 2:v=MUL(a,b);break;case 3:v=DIV(a,b);break;case 4:v=value_nan(a)?a:(value_nan(b)?b:(a>=b?a:b));break;case 5:v=value_nan(a)?a:(value_nan(b)?b:(a<=b?a:b));break;default:v=raise(a,b);}out[gid]=FROM(v); \
+extern "C" __global__ void scalar_##NAME(const TYPE* x,TYPE* out,u64 len,ACC scalar,u32 op,Axes axes,Operand xv){ \
+ u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);ACC a=TO(x[at.in(xv,axes)]),b=scalar,v;switch(op){case 0:v=ADD(a,b);break;case 1:v=SUB(a,b);break;case 2:v=MUL(a,b);break;case 3:v=DIV(a,b);break;case 4:v=value_nan(a)?a:(value_nan(b)?b:(a>=b?a:b));break;case 5:v=value_nan(a)?a:(value_nan(b)?b:(a<=b?a:b));break;default:v=raise(a,b);}out[gid]=FROM(v); \
 } \
-extern "C" __global__ void compare_##NAME(const TYPE* lhs,const TYPE* rhs,u8* out,const u64* ld,const u64* ls,u32 lr,u64 lo,const u64* rd,const u64* rs,u32 rr,u64 ro,u64 len,u32 op,u32 contiguous){ \
- u64 gid=global_id();if(gid>=len)return;ACC a=TO(lhs[contiguous?gid:view_offset(gid,ld,ls,lr,lo)]),b=TO(rhs[contiguous?gid:view_offset(gid,rd,rs,rr,ro)]);bool v;switch(op){case 0:v=a==b;break;case 1:v=a!=b;break;case 2:v=a<b;break;case 3:v=a<=b;break;case 4:v=a>b;break;default:v=a>=b;}out[gid]=(u8)v; \
+extern "C" __global__ void compare_##NAME(const TYPE* lhs,const TYPE* rhs,u8* out,u64 len,u32 op,Axes axes,Operand lv,Operand rv){ \
+ u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);ACC a=TO(lhs[at.in(lv,axes)]),b=TO(rhs[at.in(rv,axes)]);bool v;switch(op){case 0:v=a==b;break;case 1:v=a!=b;break;case 2:v=a<b;break;case 3:v=a<=b;break;case 4:v=a>b;break;default:v=a>=b;}out[gid]=(u8)v; \
 } \
 extern "C" __global__ void reduce_##NAME(const TYPE* x,TYPE* out,const u64* d,const u64* s,u32 r,u64 off,u64 out_len,u32 axis,u32 op,u32 resume){ \
  u64 gid=global_id();if(gid>=out_len)return;u64 base=reduced_offset(gid,d,s,r,axis,off),n=d[axis];ACC acc=resume?TO(out[gid]):(ACC)(op==4);for(u64 i=0;i<n;i++){ACC v=TO(x[base+i*s[axis]]);if(op<2)acc=ADD(acc,v);else if(op==4)acc=MUL(acc,v);else if(i==0&&!resume)acc=v;else if(value_nan(acc)||value_nan(v))acc=ADD(acc,v);else if(op==2)acc=acc>=v?acc:v;else acc=acc<=v?acc:v;}if(op==1)acc=DIV(acc,(ACC)n);out[gid]=FROM(acc); \
@@ -291,8 +321,8 @@ extern "C" __global__ void gemm_##NAME(const TYPE* lhs,const TYPE* rhs,TYPE* out
 GEMM_KERNEL(__half,f16)
 GEMM_KERNEL(float,f32)
 
-extern "C" __global__ void compare_bool(const u8* lhs,const u8* rhs,u8* out,const u64* ld,const u64* ls,u32 lr,u64 lo,const u64* rd,const u64* rs,u32 rr,u64 ro,u64 len,u32 op,u32 contiguous){
- u64 gid=global_id();if(gid>=len)return;u8 a=lhs[contiguous?gid:view_offset(gid,ld,ls,lr,lo)],b=rhs[contiguous?gid:view_offset(gid,rd,rs,rr,ro)];bool v;switch(op){case 0:v=a==b;break;case 1:v=a!=b;break;case 2:v=a<b;break;case 3:v=a<=b;break;case 4:v=a>b;break;default:v=a>=b;}out[gid]=(u8)v;
+extern "C" __global__ void compare_bool(const u8* lhs,const u8* rhs,u8* out,u64 len,u32 op,Axes axes,Operand lv,Operand rv){
+ u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);u8 a=lhs[at.in(lv,axes)],b=rhs[at.in(rv,axes)];bool v;switch(op){case 0:v=a==b;break;case 1:v=a!=b;break;case 2:v=a<b;break;case 3:v=a<=b;break;case 4:v=a>b;break;default:v=a>=b;}out[gid]=(u8)v;
 }
 
 static __device__ __forceinline__ float erf_accurate(float x) {
@@ -304,19 +334,19 @@ static __device__ __forceinline__ float erf_accurate(float x) {
 }
 
 #define FLOAT_UNARY(TYPE,NAME,TO,FROM) \
-extern "C" __global__ void unary_##NAME(const TYPE* x,TYPE* out,const u64* d,const u64* s,u32 r,u64 off,u64 len,u32 op,u32 contiguous){u64 gid=global_id();if(gid>=len)return;float v=TO(x[contiguous?gid:view_offset(gid,d,s,r,off)]),z;switch(op){case 0:z=isnan(v)?v:fmaxf(v,0.0f);break;case 1:z=0.5f*v*(1.0f+erf_accurate(v*0.7071067811865475f));break;case 2:z=expf(v);break;case 3:z=logf(v);break;case 4:z=sqrtf(v);break;case 5:{float a=fabsf(v);z=copysignf(a>=10.0f?1.0f:tanhf(a),v);}break;case 6:z=1.0f/(1.0f+expf(-v));break;case 7:z=-v;break;case 8:z=fabsf(v);break; \
+extern "C" __global__ void unary_##NAME(const TYPE* x,TYPE* out,u64 len,u32 op,Axes axes,Operand xv){u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);float v=TO(x[at.in(xv,axes)]),z;switch(op){case 0:z=isnan(v)?v:fmaxf(v,0.0f);break;case 1:z=0.5f*v*(1.0f+erf_accurate(v*0.7071067811865475f));break;case 2:z=expf(v);break;case 3:z=logf(v);break;case 4:z=sqrtf(v);break;case 5:{float a=fabsf(v);z=copysignf(a>=10.0f?1.0f:tanhf(a),v);}break;case 6:z=1.0f/(1.0f+expf(-v));break;case 7:z=-v;break;case 8:z=fabsf(v);break; \
  case 9:z=isnan(v)?v:(float)(v>0.0f)-(float)(v<0.0f);break;case 10:z=1.0f/v;break;case 11:z=floorf(v);break;case 12:z=ceilf(v);break;case 13:z=rintf(v);break;case 14:z=isnan(v)?v:erf_accurate(v);break; \
  case 15:z=expm1f(v);break;case 16:z=log1pf(v);break;case 17:z=sinf(v);break;default:z=cosf(v);}out[gid]=FROM(z);}
 FLOAT_UNARY(__half,f16,to_f32,from_f16)
 FLOAT_UNARY(float,f32,to_f32,from_f32)
 
-extern "C" __global__ void unary_i64(const i64* x,i64* out,const u64* d,const u64* s,u32 r,u64 off,u64 len,u32 op,u32 contiguous){
- u64 gid=global_id();if(gid>=len)return;i64 v=x[contiguous?gid:view_offset(gid,d,s,r,off)],neg=(i64)(u64(0)-(u64)v);out[gid]=op==7?neg:(v<0?neg:v);
+extern "C" __global__ void unary_i64(const i64* x,i64* out,u64 len,u32 op,Axes axes,Operand xv){
+ u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);i64 v=x[at.in(xv,axes)],neg=(i64)(u64(0)-(u64)v);out[gid]=op==7?neg:(v<0?neg:v);
 }
 
 #define SELECT_KERNELS(TYPE,NAME,FROM,FILL) \
-extern "C" __global__ void where_##NAME(const u8* c,const TYPE* t,const TYPE* f,TYPE* out,const u64* cd,const u64* cs,u32 cr,u64 co,const u64* td,const u64* ts,u32 tr,u64 to,const u64* fd,const u64* fs,u32 fr,u64 fo,u64 len,u32 contiguous){u64 gid=global_id();if(gid<len)out[gid]=c[contiguous?gid:view_offset(gid,cd,cs,cr,co)]?t[contiguous?gid:view_offset(gid,td,ts,tr,to)]:f[contiguous?gid:view_offset(gid,fd,fs,fr,fo)];} \
-extern "C" __global__ void masked_##NAME(const TYPE* x,const u8* m,TYPE* out,const u64* xd,const u64* xs,u32 xr,u64 xo,const u64* md,const u64* ms,u32 mr,u64 mo,u64 len,FILL fill,u32 contiguous){u64 gid=global_id();if(gid<len)out[gid]=m[contiguous?gid:view_offset(gid,md,ms,mr,mo)]?FROM(fill):x[contiguous?gid:view_offset(gid,xd,xs,xr,xo)];}
+extern "C" __global__ void where_##NAME(const u8* c,const TYPE* t,const TYPE* f,TYPE* out,u64 len,Axes axes,Operand cv,Operand tv,Operand fv){u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);out[gid]=c[at.in(cv,axes)]?t[at.in(tv,axes)]:f[at.in(fv,axes)];} \
+extern "C" __global__ void masked_##NAME(const TYPE* x,const u8* m,TYPE* out,u64 len,FILL fill,Axes axes,Operand xv,Operand mv){u64 gid=global_id();if(gid>=len)return;Place at(gid,axes);out[gid]=m[at.in(mv,axes)]?FROM(fill):x[at.in(xv,axes)];}
 SELECT_KERNELS(__half,f16,from_f16,float)
 SELECT_KERNELS(float,f32,from_f32,float)
 SELECT_KERNELS(i64,i64,from_i64,i64)
@@ -327,7 +357,7 @@ static __device__ __forceinline__ i64 float_to_i64(float v){
  if(isnan(v))return 0;if(v>=0x1p63f)return INT64_MAX;if(v<=-0x1p63f)return INT64_MIN;return (i64)v;
 }
 #define CAST_KERNEL(FROM,TO,FN,TN,EXPR) \
-extern "C" __global__ void cast_##FN##_to_##TN(const FROM* x,TO* out,const u64* d,const u64* s,u32 r,u64 off,u64 len,u32 contiguous){u64 gid=global_id();if(gid<len){FROM v=x[contiguous?gid:view_offset(gid,d,s,r,off)];out[gid]=(EXPR);}}
+extern "C" __global__ void cast_##FN##_to_##TN(const FROM* x,TO* out,u64 len,Axes axes,Operand xv){u64 gid=global_id();if(gid<len){Place at(gid,axes);FROM v=x[at.in(xv,axes)];out[gid]=(EXPR);}}
 CAST_KERNEL(__half,float,f16,f32,to_f32(v))
 CAST_KERNEL(float,__half,f32,f16,from_f16(v))
 CAST_KERNEL(__half,i64,f16,i64,float_to_i64(to_f32(v)))
