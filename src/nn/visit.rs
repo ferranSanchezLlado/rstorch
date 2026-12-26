@@ -17,8 +17,14 @@
 //! and both land in `state_dict` (so a checkpoint reconstructs a model, as
 //! `PyTorch` does); only `Param`s count toward `num_params` and receive
 //! gradients.
+//!
+//! **Random streams**: a layer that draws random numbers emits its [`Rng`] with
+//! [`rng`](Visitor::rng). A walk collects either tensors or streams, never both,
+//! so a stream does not appear in a `state_dict`; `ModuleExt::rng_states` reads
+//! them.
 
 use crate::nn::{Module, Param};
+use crate::rng::Rng;
 use crate::tensor::Tensor;
 
 #[cfg(feature = "typed")]
@@ -60,39 +66,70 @@ pub(crate) enum LeafMut<'a> {
     Buffer(&'a mut Tensor),
 }
 
+/// What a read-only walk collects: the tensors of a module or its random
+/// streams. Leaves of the other sort are passed over.
+enum Sink<'a> {
+    Leaves(&'a mut dyn FnMut(&str, Leaf<'_>)),
+    Rngs(&'a mut dyn FnMut(&str, &Rng)),
+}
+
+/// The mutable counterpart of [`Sink`].
+enum SinkMut<'a> {
+    Leaves(&'a mut dyn FnMut(&str, LeafMut<'_>)),
+    Rngs(&'a mut dyn FnMut(&str, &mut Rng)),
+}
+
 /// The read-only leaf visitor threaded through
 /// [`Module::visit`](crate::nn::Module::visit).
 ///
 /// `#[derive(Module)]` emits, per field: [`param`](Visitor::param) for a
 /// [`Param`], [`buffer`](Visitor::buffer) for a whitelisted `Tensor` buffer,
+/// [`rng`](Visitor::rng) for a `#[module(rng)]` field,
 /// [`module`](Visitor::module) for a child module, an indexed call per `Vec<M>`
 /// element (child name `"blocks.3"`, producing `blocks.3.weight`), and a
 /// field-named call when an `Option<M>` is `Some`.
 pub struct Visitor<'a> {
     path: String,
-    sink: &'a mut dyn FnMut(&str, Leaf<'_>),
+    sink: Sink<'a>,
 }
 
 impl<'a> Visitor<'a> {
     pub(crate) fn new(sink: &'a mut dyn FnMut(&str, Leaf<'_>)) -> Visitor<'a> {
         Visitor {
             path: String::new(),
-            sink,
+            sink: Sink::Leaves(sink),
+        }
+    }
+
+    fn leaf(&mut self, name: &str, leaf: Leaf<'_>) {
+        if let Sink::Leaves(sink) = &mut self.sink {
+            let saved = push_segment(&mut self.path, name);
+            sink(&self.path, leaf);
+            self.path.truncate(saved);
         }
     }
 
     /// Emit a trainable parameter leaf named `name` at the current prefix.
     pub fn param(&mut self, name: &str, p: &Param) {
-        let saved = push_segment(&mut self.path, name);
-        (self.sink)(&self.path, Leaf::Param(p));
-        self.path.truncate(saved);
+        self.leaf(name, Leaf::Param(p));
     }
 
     /// Emit a non-trainable `Tensor` buffer named `name` at the current prefix.
     pub fn buffer(&mut self, name: &str, t: &Tensor) {
-        let saved = push_segment(&mut self.path, name);
-        (self.sink)(&self.path, Leaf::Buffer(t));
-        self.path.truncate(saved);
+        self.leaf(name, Leaf::Buffer(t));
+    }
+
+    /// Emit a random stream named `name` at the current prefix, for a layer
+    /// that draws random numbers in `forward`. This is what lets
+    /// [`ModuleExt::rng_states`](crate::nn::ModuleExt::rng_states) and
+    /// [`TrainState`](crate::persist::TrainState) save it. A stream is not part
+    /// of the state dictionary.
+    pub fn rng(&mut self, name: &str, rng: &Rng) {
+        if let Sink::Rngs(sink) = &mut self.sink {
+            let saved = push_segment(&mut self.path, name);
+            sink(&self.path, rng);
+            self.path.truncate(saved);
+        }
     }
 
     /// Descend into child module `child` under segment `name`, prefixing all
@@ -110,29 +147,43 @@ impl<'a> Visitor<'a> {
 /// `to_device`/`to_dtype`).
 pub struct VisitorMut<'a> {
     path: String,
-    sink: &'a mut dyn FnMut(&str, LeafMut<'_>),
+    sink: SinkMut<'a>,
 }
 
 impl<'a> VisitorMut<'a> {
     pub(crate) fn new(sink: &'a mut dyn FnMut(&str, LeafMut<'_>)) -> VisitorMut<'a> {
         VisitorMut {
             path: String::new(),
-            sink,
+            sink: SinkMut::Leaves(sink),
+        }
+    }
+
+    fn leaf(&mut self, name: &str, leaf: LeafMut<'_>) {
+        if let SinkMut::Leaves(sink) = &mut self.sink {
+            let saved = push_segment(&mut self.path, name);
+            sink(&self.path, leaf);
+            self.path.truncate(saved);
         }
     }
 
     /// Emit a mutable parameter leaf named `name` at the current prefix.
     pub fn param(&mut self, name: &str, p: &mut Param) {
-        let saved = push_segment(&mut self.path, name);
-        (self.sink)(&self.path, LeafMut::Param(p));
-        self.path.truncate(saved);
+        self.leaf(name, LeafMut::Param(p));
     }
 
     /// Emit a mutable `Tensor` buffer named `name` at the current prefix.
     pub fn buffer(&mut self, name: &str, t: &mut Tensor) {
-        let saved = push_segment(&mut self.path, name);
-        (self.sink)(&self.path, LeafMut::Buffer(t));
-        self.path.truncate(saved);
+        self.leaf(name, LeafMut::Buffer(t));
+    }
+
+    /// Emit a mutable random stream named `name` at the current prefix. See
+    /// [`Visitor::rng`].
+    pub fn rng(&mut self, name: &str, rng: &mut Rng) {
+        if let SinkMut::Rngs(sink) = &mut self.sink {
+            let saved = push_segment(&mut self.path, name);
+            sink(&self.path, rng);
+            self.path.truncate(saved);
+        }
     }
 
     /// Descend into mutable child module `child` under segment `name`.
@@ -158,6 +209,25 @@ pub(crate) fn visit_all_mut<M: Module + ?Sized>(
 ) {
     let mut v = VisitorMut::new(sink);
     module.visit_mut(&mut v);
+}
+
+/// Run `sink` over every `(dotted_path, random stream)` in `module`.
+pub(crate) fn visit_rngs<M: Module + ?Sized>(module: &M, sink: &mut dyn FnMut(&str, &Rng)) {
+    module.visit(&mut Visitor {
+        path: String::new(),
+        sink: Sink::Rngs(sink),
+    });
+}
+
+/// The mutable counterpart of [`visit_rngs`].
+pub(crate) fn visit_rngs_mut<M: Module + ?Sized>(
+    module: &mut M,
+    sink: &mut dyn FnMut(&str, &mut Rng),
+) {
+    module.visit_mut(&mut VisitorMut {
+        path: String::new(),
+        sink: SinkMut::Rngs(sink),
+    });
 }
 
 #[cfg(test)]

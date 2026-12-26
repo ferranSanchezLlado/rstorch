@@ -107,8 +107,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   its path, for weight averaging, per-layer gradient logging, or an optimizer of
   your own. See `examples/custom_optimizer.rs`.
   Compatibility: a module type with an inherent `&mut self` method named
-  `freeze`, `unfreeze`, `for_each_param`, `for_each_param_mut` or
-  `num_trainable_params`, or an extension trait with such a method in scope next
+  `freeze`, `unfreeze`, `for_each_param`, `for_each_param_mut`,
+  `num_trainable_params`, `rng_states` or `load_rng_states`, or an extension trait with such a method in scope next
   to the prelude, may need a qualified call such as `MyModel::freeze(&mut model)`.
 - `Error::missing_grad` builds `Error::MissingGrad`, for optimizers written
   outside the crate.
@@ -143,6 +143,30 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   `Tensor::logsumexp` and `logsumexp_keepdim`, on all of them. The typed tensors
   have the first four too.
 - `nn::init::trunc_normal` and `nn::init::orthogonal`.
+- `persist::TrainState` saves a training run and continues it exactly: model,
+  optimizer (`Sgd`, `Adam`, or your own through `persist::OptimizerState`),
+  random streams, frozen parameters, and named generators, tensors and counters
+  of the application. On the CPU a resumed run computes the same losses and
+  weights as an uninterrupted one, bit for bit, with the exceptions its
+  documentation lists. The configuration of the program is not in the file and
+  is not checked: optimizer groups, dropout probabilities, data. A restore that
+  fails leaves model and optimizer as they were. The file is a normal
+  checkpoint, which `load_checkpoint` can load the model from. 1.0.0 can too,
+  unless it contains tensors of the application (`@app.*`) or extra ones of an
+  optimizer (`@optim.*`), which it refuses in a strict load. It reads the
+  optimizer's state as well, with the exception below under Fixed. See
+  `examples/resume.rs`.
+- `ModuleExt::rng_states` and `load_rng_states` read and set the random streams
+  of a model by path: those of `Dropout`, the recurrent layers and
+  `DecoderTransformer`, and of any `Rng` field marked `#[module(rng)]` or passed
+  to `Visitor::rng`. State dicts and existing checkpoint files are unchanged.
+  If a layer of yours has an `Rng` under `#[module(skip)]`, the only way in
+  1.0.0, change that to `#[module(rng)]`, or save the stream yourself with
+  `TrainState::with_rng`. Otherwise a resumed run silently differs.
+- `DataLoader::batches_from` and `PrefetchLoader::batches_from` start in the
+  middle of an epoch without building the batches before it. `nth` on their
+  iterators does not build the batches it passes over either, except the few that
+  a prefetching loader had started already.
 
 ### Changed
 
@@ -214,6 +238,17 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `Grads::norm` and `Grads::clip_norm` give the same bits in every run that
+  creates its parameters and traced inputs in the same order. They added them up in a random
+  order, so two identical runs that clip drifted apart.
+- F32 `softmax` over the last axis on the CPU gives a transposed or narrowed
+  tensor the same bits as a dense copy of it. They could differ in the last one.
+- The state of an `Sgd` whose momentum was turned on after steps without it can
+  be saved and loaded before the next step. Loading it used to fail, and still
+  does in 1.0.0, which does not know the new `unstarted.*` line of such a file.
+  In every other state the file is written as before.
+- `load_state` of `Sgd` and `Adam` refuses a learning rate or another
+  hyperparameter that is out of range also when every parameter is frozen.
 - `index_select` on the CPU no longer panics when an empty index is a view that
   starts past the end of its storage.
 - With the `rayon` feature, a first CPU kernel call inside a one-thread pool no

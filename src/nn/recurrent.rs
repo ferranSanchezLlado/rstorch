@@ -276,10 +276,11 @@ impl RecurrentConfig {
     /// (default: 0). The last layer's output is never dropped, so this has no
     /// effect on a single layer.
     ///
-    /// The random stream behind the masks is internal to the layer and, as with
-    /// [`Dropout`], not part of its state dictionary or a tensor checkpoint.
-    /// Training resumed from a checkpoint with `p > 0` therefore draws
-    /// different masks than the uninterrupted run would have.
+    /// As with [`Dropout`], the random stream behind the masks is not part of
+    /// the layer's state dictionary. Resuming a run exactly takes a
+    /// [`TrainState`](crate::persist::TrainState), or
+    /// [`ModuleExt::rng_states`](crate::nn::ModuleExt::rng_states), where the
+    /// stream is named `dropout.rng` under the path of the layer.
     #[must_use]
     pub fn with_dropout(mut self, p: f64) -> RecurrentConfig {
         self.dropout = p;
@@ -730,12 +731,15 @@ impl Stack {
         for (i, weights) in self.weights.iter().enumerate() {
             weights.visit(&Stack::suffix(self.config.directions(), i), visitor);
         }
+        // The name is part of the file format of `persist::TrainState`.
+        visitor.module("dropout", &self.dropout);
     }
 
     fn visit_mut(&mut self, visitor: &mut VisitorMut) {
         for (i, weights) in self.weights.iter_mut().enumerate() {
             weights.visit_mut(&Stack::suffix(self.config.directions(), i), visitor);
         }
+        visitor.module("dropout", &mut self.dropout);
     }
 
     fn forward<S: State>(
@@ -1118,9 +1122,9 @@ cell!(GruCell, Kind::Gru, Tensor);
 ///
 /// Parameter paths are `PyTorch`'s `nn.RNN` — `weight_ih_l0`, `weight_hh_l0`,
 /// `bias_ih_l0`, `bias_hh_l0`, then `_l1`…, with `_reverse` appended for the
-/// backward direction — so its `state_dict` loads unchanged. A checkpoint holds
-/// these parameters and nothing else; see [`RecurrentConfig::with_dropout`] for
-/// what that means when training is resumed.
+/// backward direction — so its `state_dict` loads unchanged. It holds these
+/// parameters and nothing else; see [`RecurrentConfig::with_dropout`] for
+/// what else a resumed run needs.
 ///
 /// To keep some of them fixed while the rest of a model trains, put them in an
 /// optimizer group with a zero learning rate, matched by path:

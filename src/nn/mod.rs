@@ -15,7 +15,9 @@
 //! model — only `Param`s count toward [`ModuleExt::num_params`] and receive
 //! gradients. [`ModuleExt::for_each_param`] and
 //! [`ModuleExt::for_each_param_mut`] hand every `Param` of a model to a closure
-//! together with its path. Every leaf is named by the dotted path its walk emits (for
+//! together with its path. A layer's random stream is neither: it is reached with
+//! [`ModuleExt::rng_states`] and saved by
+//! [`TrainState`](crate::persist::TrainState). Every leaf is named by the dotted path its walk emits (for
 //! example, `fc1.weight` or `blocks.3.attention.q_proj.weight`); those names
 //! are the `state_dict` keys.
 //!
@@ -164,11 +166,12 @@ pub mod init;
 mod linear;
 mod mode;
 mod norm;
-mod param;
+pub(crate) mod param;
 mod pool;
 mod recurrent;
 mod sequential;
-mod util;
+pub(crate) mod slots;
+pub(crate) mod util;
 pub(crate) mod visit;
 
 pub use activation::{Gelu, GeluTanh, Relu};
@@ -222,13 +225,22 @@ use crate::tensor::Tensor;
 /// both walks, under the same dotted path and leaf kind. The model utilities
 /// validate this contract before mutating state, but the trait itself remains
 /// safe so custom implementations can report malformed walks as ordinary
-/// errors rather than creating undefined behavior.
+/// errors rather than creating undefined behavior. The same holds for a random
+/// stream emitted with [`Visitor::rng`].
 ///
 /// Both walks must also be *stable*: called again with nothing changed in
 /// between, they emit the same leaves under the same paths. An optimizer step
 /// walks a module mutably twice, once to check it against the validated plan and
 /// once to update it. A `visit_mut` that changes between those two calls is
 /// reported as an error, but parameters it had already reached stay updated.
+///
+/// `visit_mut` must also be *complete while it runs*. A visitor changes what it
+/// is handed (values, stream states, frozen flags), and the rest of that walk
+/// has to reach every other field regardless, each at its place in memory. So
+/// let nothing that a walk emits decide what it emits or under which name.
+/// Restoring a [`TrainState`](crate::persist::TrainState) is all or nothing only
+/// for such a module. One that breaks this is refused where that shows, or
+/// panics if its walk cannot cope with a mix of old and new values.
 ///
 /// Object-safe: `&dyn Module` drives the model-level utilities and, via
 /// stable dyn upcasting (Rust 1.86), the crate-private `Sequential` layer.

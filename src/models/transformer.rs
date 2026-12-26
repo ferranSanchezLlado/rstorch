@@ -14,7 +14,7 @@ use crate::models::generate::{GenerateOptions, generate_tokens};
 use crate::nn::{
     Dropout, Embedding, Forward, LayerNorm, Linear, Mode, MultiHeadAttention, attention_with, init,
 };
-use crate::persist::{Envelope, Limits, reserved_optimizer_path};
+use crate::persist::{Envelope, Limits, model_tensors};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -521,14 +521,13 @@ impl TransformerConfig {
     /// Check that `envelope` holds exactly the tensors this architecture owns, in
     /// the shapes the config implies and in one shared float dtype.
     fn check_tensors(&self, envelope: &Envelope) -> Result<()> {
-        let tensors = envelope.tensors().iter();
-        // Optimizer tensors share the envelope without belonging to the model.
-        let tensors = tensors.filter(|(path, _)| !reserved_optimizer_path(path));
-        let shapes = tensors.clone().map(|(path, t)| (path.as_str(), t.dims()));
+        // Other tensors share the envelope without belonging to the model.
+        let tensors = model_tensors(envelope);
+        let shapes = tensors.iter().map(|(path, t)| (path.as_str(), t.dims()));
         self.check_shapes(&shapes.collect())?;
 
         let mut shared = None;
-        for (path, tensor) in tensors {
+        for (path, tensor) in &tensors {
             let dtype = tensor.dtype();
             let first = *shared.get_or_insert(dtype);
             if !dtype.is_float() || dtype != first {
@@ -621,6 +620,11 @@ where
 
 /// The dropout layers of a model. All blocks share them, so that each kind
 /// draws from one random stream whatever the number of blocks.
+///
+/// The names of these fields, and of the one that holds this struct, are the
+/// paths of the streams in a saved [`TrainState`](crate::persist::TrainState).
+/// Renaming one breaks existing files.
+#[derive(rstorch::Module)]
 struct Dropouts {
     embedding: Dropout,
     attention: Dropout,
@@ -803,7 +807,6 @@ pub struct DecoderTransformer {
     /// second copy of that parameter instead would make optimizers see one
     /// parameter under two paths.
     output: Option<Linear>,
-    #[module(skip)]
     dropouts: Dropouts,
     #[module(skip)]
     config: TransformerConfig,
@@ -873,8 +876,9 @@ impl DecoderTransformer {
     /// [`new`](Self::new) does. Nothing happens in a model without dropout.
     ///
     /// A loaded model needs this for its masks to differ between runs: neither
-    /// a checkpoint nor a GPT-2 file says where the streams were, so the
-    /// loaders always start the same ones.
+    /// a model checkpoint nor a GPT-2 file says where the streams were, so the
+    /// loaders always start the same ones. A run saved as a
+    /// [`TrainState`](crate::persist::TrainState) continues its own.
     ///
     /// ```
     /// use rstorch::models::{DecoderTransformer, TransformerConfig};
@@ -1248,9 +1252,11 @@ impl DecoderTransformer {
     /// tensors in the file before anything is built, so a corrupt or hostile one
     /// cannot make construction allocate more elements than the file holds.
     ///
-    /// Dropout masks are not part of a checkpoint: a loaded model with dropout
-    /// always starts the same sequence of them, unless
-    /// [`reseed_dropout`](Self::reseed_dropout) starts another.
+    /// This file holds the model only: a loaded model with dropout always
+    /// starts the same sequence of masks, unless
+    /// [`reseed_dropout`](Self::reseed_dropout) starts another. To continue a
+    /// training run where it stopped, masks included, save it as a
+    /// [`TrainState`](crate::persist::TrainState) instead.
     ///
     /// # Errors
     ///
