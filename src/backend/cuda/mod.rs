@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cudarc::driver::{
@@ -10,6 +12,8 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
+#[cfg(test)]
+use crate::backend::faults::Fault;
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
@@ -35,13 +39,14 @@ const PARALLEL_WIDTH: usize = 32;
 const LINE_SEGMENT: usize = 1 << 20;
 /// Most steps of such loops one launch runs for all output elements together, unless
 /// each takes only a few. They take a few hundredths of a second on a GTX 1080, and
-/// up to 0.15 where every step misses the cache.
-const LOOP_WORK: usize = 1 << 28;
+/// up to 0.13 where every step misses the cache.
+const LOOP_WORK: usize = 1 << 27;
 /// The same for the `gemm` kernel, which shares what it reads: at most 0.06 seconds.
 const GEMM_WORK: usize = 1 << 33;
-/// Most steps over the output images for one element of a convolution's weight
-/// gradient. These take ten times as long as those of the other loops.
-const WEIGHT_GRAD_SEGMENT: usize = 1 << 17;
+/// Most steps over an image for one element of a convolution's weight gradient or of a
+/// pooling. These take up to ten times as long as those of the other loops: at most 0.1
+/// seconds together.
+const WINDOW_SEGMENT: usize = 1 << 17;
 /// Blocks a weight gradient is spread over. The weight alone may be a single block,
 /// whose sum over every output position would then run on one GPU core, so the depth is
 /// cut into partial products until there are about this many. It also bounds the
@@ -64,6 +69,12 @@ struct Context {
     idle: Arc<Mutex<Idle>>,
     /// Shapes and strides that are on the device already.
     metadata: Mutex<HashMap<Vec<u64>, Metadata>>,
+    /// Allocating memory.
+    #[cfg(test)]
+    allocation_fault: Fault,
+    /// Kernels launched so far.
+    #[cfg(test)]
+    launches: AtomicUsize,
 }
 
 /// Memory of a tensor. Dropped, it goes to the [`Idle`] ones.
@@ -204,7 +215,10 @@ fn lock_cache<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Context {
     fn function(&self, name: &str) -> Result<CudaFunction> {
         #[cfg(test)]
-        crate::backend::conformance::coverage::note(|| name.to_owned());
+        {
+            self.launches.fetch_add(1, Ordering::Relaxed);
+            crate::backend::conformance::coverage::note(|| name.to_owned());
+        }
         let mut functions = lock_cache(&self.functions);
         if let Some(function) = functions.get(name) {
             return Ok(function.clone());
@@ -215,6 +229,31 @@ impl Context {
             .map_err(|error| backend_error("cuda_kernel", error))?;
         functions.insert(name.to_owned(), function.clone());
         Ok(function)
+    }
+
+    /// Run `allocate`, which all memory of the device comes from. If it fails, it is run
+    /// once more after giving back everything that is only kept to be used again.
+    fn allocating<T>(
+        &self,
+        allocate: impl Fn() -> std::result::Result<T, DriverError>,
+    ) -> std::result::Result<T, DriverError> {
+        let attempt = || {
+            #[cfg(test)]
+            if self.allocation_fault.strikes() {
+                return Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY));
+            }
+            allocate()
+        };
+        attempt().or_else(|_| {
+            // What was freed may be in pieces that are too small, or still in use.
+            lock_cache(&self.idle).clear();
+            self.stream.synchronize()?;
+            if let Some(pool) = memory_pool(&self.raw) {
+                // SAFETY: the pool belongs to the device for as long as the process runs.
+                unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()?;
+            }
+            attempt()
+        })
     }
 
     /// Wait for the stream to drain and settle every bounds check.
@@ -286,9 +325,8 @@ impl Context {
         let (block, slot) = match statuses.take() {
             Some((block, slot)) if slot < MAX_PENDING_VALIDATIONS => (block, slot),
             _ => {
-                let block = self
-                    .stream
-                    .clone_htod(&[ALL_GOOD; MAX_PENDING_VALIDATIONS])?;
+                let good = [ALL_GOOD; MAX_PENDING_VALIDATIONS];
+                let block = self.allocating(|| self.stream.clone_htod(&good))?;
                 (Arc::new(block), 0)
             }
         };
@@ -404,7 +442,6 @@ fn create_context(ordinal: usize) -> ContextResult {
     let idle = Arc::new(Mutex::new(Idle {
         by_size: HashMap::new(),
         bytes: 0,
-        // Together with what the driver keeps, a quarter at most.
         limit: total / KEPT_MEMORY,
     }));
     let stream = raw.default_stream();
@@ -421,6 +458,10 @@ fn create_context(ordinal: usize) -> ContextResult {
         statuses: Mutex::default(),
         idle,
         metadata: Mutex::default(),
+        #[cfg(test)]
+        allocation_fault: Fault::default(),
+        #[cfg(test)]
+        launches: AtomicUsize::new(0),
     }))
 }
 
@@ -468,29 +509,23 @@ fn byte_len(op: &'static str, dtype: DType, len: usize) -> Result<usize> {
 fn allocate_raw(context: &Context, dtype: DType, len: usize) -> Result<Buffer> {
     let class = Idle::class(byte_len("cuda_allocate", dtype, len)?);
     let known = lock_cache(&context.idle).take(class);
-    // SAFETY: every byte is initialized by a host copy or a kernel before it is read.
-    let allocate = || unsafe { context.stream.alloc(class) };
-    let slice = known
-        .map_or_else(allocate, Ok)
-        .or_else(|_| {
-            // What was freed may be in pieces that are too small, or still in use.
-            lock_cache(&context.idle).clear();
-            context.stream.synchronize()?;
-            if let Some(pool) = memory_pool(&context.raw) {
-                // SAFETY: the pool belongs to the device for as long as the process runs.
-                unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()?;
-            }
-            allocate()
-        })
-        .map_err(|error| backend_error("cuda_allocate", error))?;
+    let slice = match known {
+        Some(slice) => slice,
+        // SAFETY: every byte is initialized by a host copy or a kernel before it is read.
+        None => context
+            .allocating(|| unsafe { context.stream.alloc(class) })
+            .map_err(|error| backend_error("cuda_allocate", error))?,
+    };
     Ok(Buffer {
         slice: Some(slice),
         idle: Arc::clone(&context.idle),
     })
 }
 
-/// Part of the memory of a device that stays with this process once it was used, as a
-/// divisor.
+/// The part of a device's memory that stays with this process once it has used that
+/// much, as a divisor. It limits both what the driver's pool holds on to and the
+/// [`Idle`] buffers, and because the pool counts those as in use, about an eighth is
+/// what stays in all.
 ///
 /// The driver would otherwise give all of it back to the system whenever the host
 /// waits for the device, and a training step that reads its loss got the same memory
@@ -689,8 +724,7 @@ fn upload_u64(context: &Context, values: impl IntoIterator<Item = u64>) -> Resul
         return Ok(metadata.clone());
     }
     let slice = context
-        .stream
-        .clone_htod(&values)
+        .allocating(|| context.stream.clone_htod(&values))
         .map_err(|error| backend_error("cuda_metadata", error))?;
     if known.len() == MAX_METADATA {
         // What launches still use is freed behind them, in stream order.
@@ -952,6 +986,46 @@ fn into_cuda(storage: Storage) -> CudaStorage {
     storage
 }
 
+/// How a loop of `rows` by `columns` steps for each of `len` elements is spread over
+/// launches.
+struct Steps {
+    len: usize,
+    rows: usize,
+    /// Elements in a launch.
+    part: usize,
+    /// Rows of steps in a launch.
+    segment: usize,
+}
+
+impl Steps {
+    fn new(len: usize, rows: usize, columns: usize, work: usize, steps: usize) -> Steps {
+        let segment = (steps / columns.max(1)).clamp(1, rows.max(1));
+        let part = (work / (segment * columns).max(1)).max(1);
+        Steps {
+            len,
+            rows,
+            part,
+            segment,
+        }
+    }
+
+    /// Calls `launch` with how many elements, the first of them, the range of rows, and
+    /// whether to go on from the rows before.
+    fn launches(
+        &self,
+        mut launch: impl FnMut(u64, u64, [u64; 2], u32) -> Result<()>,
+    ) -> Result<()> {
+        for start in (0..self.len).step_by(self.part) {
+            let count = self.part.min(self.len - start) as u64;
+            for first in (0..self.rows.max(1)).step_by(self.segment) {
+                let rows = [first, self.rows.min(first + self.segment)].map(|row| row as u64);
+                launch(count, start as u64, rows, u32::from(first != 0))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How many steps of a loop one launch runs for each of `outputs` elements, if it may
 /// run `work` in all. A multiple of the 16 that a tile of the matmul is deep.
 fn line_segment(work: usize, outputs: usize) -> usize {
@@ -1124,15 +1198,24 @@ fn gemm_config(m: u64, n: u64, layers: u64) -> Option<LaunchConfig> {
     })
 }
 
-/// How to launch the `gemm` kernel, or `None` if the product has to take the loops,
-/// which never depends on how deep one part of it is.
-fn matmul_config(dtype: DType, plan: &MatmulPlan) -> Option<LaunchConfig> {
+/// How to launch the `gemm` kernel, or `None` if the product takes the loops, which
+/// compute an output element per thread. That never depends on how deep one part of it
+/// is. Both give the same bits. `gemm` forces the kernel, or the loops, where either can
+/// compute the product, instead of picking the faster one.
+fn matmul_config(dtype: DType, plan: &MatmulPlan, gemm: Option<bool>) -> Option<LaunchConfig> {
     let [m, _, n, ..] = plan.params;
     // The kernel finds its way within an operand in 32 bits.
     let k = plan.params[1].min(LINE_SEGMENT as u64);
     let strides = [(m, 5), (k, 6), (k, 7), (n, 8)].map(|(size, at)| size * plan.params[at]);
     let span = (strides[0] + strides[1]).max(strides[2] + strides[3]);
     if dtype == DType::I64 || m.max(n).max(span) > i32::MAX as u64 {
+        return None;
+    }
+    // A block takes as long for one output as for all of its 2048 or more. On a GTX
+    // 1080 the loops were up to 29x faster for products of up to 64 elements, and up to
+    // 3x for up to 2^14 elements in all if their threads read `rhs` along its rows.
+    let small = m * n <= 64 || (plan.params[8] == 1 && plan.len <= 1 << 14);
+    if !gemm.unwrap_or(!small) {
         return None;
     }
     gemm_config(m, n, plan.batches as u64)
@@ -1330,6 +1413,7 @@ impl CudaBackend {
         rhs: View<'_>,
         output: &mut Buffer,
         resume: bool,
+        gemm: Option<bool>,
     ) -> Result<()> {
         let dtype = lhs.dtype();
         let plan = matmul_plan(lhs.layout(), rhs.layout())?;
@@ -1343,7 +1427,7 @@ impl CudaBackend {
         let p = upload_u64(&context, plan.params)?;
         let rank = plan.batch.len() as u32;
         let (len64, resume) = (plan.len as u64, u32::from(resume));
-        if let Some(config) = matmul_config(dtype, &plan) {
+        if let Some(config) = matmul_config(dtype, &plan, gemm) {
             launch_configured!(&context, typed_name("gemm", dtype), config;
                 a.buffer.as_ref(), b.buffer.as_ref(), output,
                 &bd, &lbs, &rbs, &rank, &p, &resume
@@ -1360,7 +1444,13 @@ impl CudaBackend {
     /// rows of `rhs` get their own, which adds on to the sums so far. The segment is a
     /// multiple of 16, so the kernels see the tiles they would in a single launch, and
     /// the result has its bits.
-    fn long_matmul(&self, lhs: View<'_>, rhs: View<'_>, segment: usize) -> Result<Storage> {
+    fn long_matmul(
+        &self,
+        lhs: View<'_>,
+        rhs: View<'_>,
+        segment: usize,
+        gemm: Option<bool>,
+    ) -> Result<Storage> {
         debug_assert_eq!(segment % 16, 0);
         let context = self.context()?;
         let dtype = accumulation(lhs.dtype());
@@ -1374,20 +1464,56 @@ impl CudaBackend {
                 self.widened(View::new(x.storage(), &layout))
             };
             let (a, b) = (part(lhs, left)?, part(rhs, right)?);
-            self.matmul_into(a.view(), b.view(), &mut output, start != 0)?;
+            self.matmul_into(a.view(), b.view(), &mut output, start != 0, gemm)?;
         }
         let result = finish(&context, &[lhs, rhs], dtype, len, output)?;
         Ok(Storage::Cuda(self.narrowed(result, lhs.dtype())?))
     }
 
+    /// `gemm` is that of [`matmul_config`].
+    fn matmul_with(&self, lhs: View<'_>, rhs: View<'_>, gemm: Option<bool>) -> Result<Storage> {
+        let dtype = same_dtype("matmul", &[lhs, rhs])?;
+        if dtype == DType::Bool {
+            return Err(unsupported("matmul", lhs));
+        }
+        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
+        let segment = match matmul_config(dtype, &plan, gemm) {
+            // A block computes all of its outputs, whether or not the product has them.
+            Some(LaunchConfig {
+                grid_dim: (columns, rows, layers),
+                block_dim: (x, y, _),
+                ..
+            }) => {
+                let blocks = [columns, rows, layers, 64 * x * y].map(|size| size as usize);
+                line_segment(GEMM_WORK, blocks.iter().product())
+            }
+            None => line_segment(LOOP_WORK, plan.len),
+        };
+        if plan.params[1] as usize > segment {
+            return self.long_matmul(lhs, rhs, segment, gemm);
+        }
+        let context = self.context()?;
+        let mut output = allocate_raw(&context, dtype, plan.len)?;
+        self.matmul_into(lhs, rhs, &mut output, false, gemm)?;
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[lhs, rhs],
+            dtype,
+            plan.len,
+            output,
+        )?))
+    }
+
     /// `product` forces a convolution onto the `conv_gemm` kernels or off them, where
-    /// either can compute it, instead of picking the faster one.
+    /// either can compute it, instead of picking the faster one. One launch of those
+    /// computes `work` multiply-adds at most.
     fn conv_with(
         &self,
         op: ConvOp,
         inputs: &[View<'_>],
         params: &Conv2dParams,
         product: Option<bool>,
+        work: usize,
     ) -> Result<Storage> {
         let Some(input) = inputs.first() else {
             return Err(Error::InvalidArg {
@@ -1401,10 +1527,16 @@ impl CudaBackend {
         }
         let context = self.context()?;
         check_context("conv", &context, inputs)?;
+        if !matches!(
+            op,
+            ConvOp::Conv2d | ConvOp::Conv2dInputGrad | ConvOp::Conv2dWeightGrad
+        ) {
+            return self.pool_by(op, inputs, params, LOOP_WORK, WINDOW_SEGMENT);
+        }
         let plan = conv_plan(op, inputs, params)?;
-        let [n, ci, _, _] = plan.geometry.input_dims();
+        let [_, ci, _, _] = plan.geometry.input_dims();
         let [co, _, kh, kw] = plan.geometry.weight_dims();
-        let [_, _, oh, ow] = plan.geometry.output_dims();
+        let [_, _, _, ow] = plan.geometry.output_dims();
         let empty = inputs.iter().any(|view| view.layout().num_elements() == 0);
         let wanted = || product.unwrap_or_else(|| product_pays_off(op, &plan.geometry, params));
         let factors = match (op, plan.second) {
@@ -1414,7 +1546,7 @@ impl CudaBackend {
             _ => None,
         };
         let product = match factors {
-            Some((lhs, rhs)) => self.conv_product(op, lhs, rhs, &plan.geometry, params)?,
+            Some((lhs, rhs)) => self.conv_product(op, lhs, rhs, &plan.geometry, params, work)?,
             None => None,
         };
         // The product also multiplies by the zeros around the image, and so turns a
@@ -1429,22 +1561,97 @@ impl CudaBackend {
             product => product,
         };
         if op == ConvOp::Conv2dWeightGrad {
-            let taps = (LOOP_WORK / plan.len.max(1)).min(WEIGHT_GRAD_SEGMENT);
+            let taps = (LOOP_WORK / plan.len.max(1)).min(WINDOW_SEGMENT);
             let segment = (taps / ow.max(1)).max(1);
             return self.conv_weight_grad(inputs, params, segment, product);
         }
         // What one element of the output looks at.
-        let work = match op {
-            ConvOp::Conv2d => ci * kh * kw,
-            ConvOp::Conv2dInputGrad => co * kh * kw,
-            ConvOp::Conv2dWeightGrad => n * oh * ow,
-            ConvOp::MaxPool2d | ConvOp::AvgPool2d => kh * kw,
-            ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward => {
-                kh * kw * kh.div_ceil(params.stride.0) * kw.div_ceil(params.stride.1)
-            }
-        };
-        let part = (LOOP_WORK / work.max(1)).max(1);
+        let channels = if op == ConvOp::Conv2d { ci } else { co };
+        let part = (LOOP_WORK / (channels * kh * kw).max(1)).max(1);
         self.conv_by(op, inputs, params, part, product.take())
+    }
+
+    /// A pooling or its gradient. A launch looks at `work` positions at most, and at
+    /// `segment` for any one element, or a row of the window if that is more.
+    fn pool_by(
+        &self,
+        op: ConvOp,
+        inputs: &[View<'_>],
+        params: &Conv2dParams,
+        work: usize,
+        segment: usize,
+    ) -> Result<Storage> {
+        let context = self.context()?;
+        let plan = conv_plan(op, inputs, params)?;
+        let p = conv_params(&plan.geometry, params);
+        let [_, _, kh, kw] = plan.geometry.weight_dims();
+        let [_, _, oh, ow] = plan.geometry.output_dims();
+        let strides = |view: View<'_>| {
+            upload_u64(&context, view.layout().strides().iter().map(|&v| v as u64))
+        };
+        let average = u32::from(matches!(op, ConvOp::AvgPool2d | ConvOp::AvgPool2dBackward));
+
+        // Which element of the image won each window.
+        let winners = match (op, plan.second) {
+            (ConvOp::MaxPool2dBackward, Some(image)) => {
+                let x = storage("conv", self.ordinal, image)?;
+                let (xs, xo) = (strides(image)?, image.layout().offset() as u64);
+                let len = plan.first.layout().num_elements();
+                let mut winners = allocate_raw(&context, DType::I64, len)?;
+                let name = typed_name("pool_argmax", image.dtype());
+                Steps::new(len, kh, kw, work, segment).launches(|count, start, rows, resume| {
+                    launch!(&context, name, count as usize;
+                        x.buffer.as_ref(), &mut winners, &xs, &xo,
+                        &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
+                        &p[10], &p[11], &p[12], &p[13], &p[14],
+                        &count, &start, &rows[0], &rows[1], &resume
+                    )
+                })?;
+                Some(winners)
+            }
+            _ => None,
+        };
+
+        let steps = if plan.second.is_some() {
+            // The windows over one element.
+            let rows = kh.div_ceil(params.stride.0).min(oh);
+            let columns = kw.div_ceil(params.stride.1).min(ow);
+            Steps::new(plan.len, rows, columns, work, segment)
+        } else {
+            Steps::new(plan.len, kh, kw, work, segment)
+        };
+        // One launch rounds the F16 sum itself.
+        let first = if steps.rows > steps.segment {
+            self.widened(plan.first)?
+        } else {
+            Part::of(plan.first)
+        };
+        let dtype = first.storage.dtype();
+        let a = storage("conv", self.ordinal, first.view())?;
+        let (as_, ao) = (strides(first.view())?, first.layout.offset() as u64);
+        let name = typed_name(plan.kernel, dtype);
+        let mut output = allocate_raw(&context, dtype, plan.len)?;
+        steps.launches(|count, start, rows, resume| {
+            if plan.second.is_some() {
+                // Average pooling does not look at the winners.
+                let winners = winners.as_ref().unwrap_or(a.buffer.as_ref());
+                launch!(&context, name, count as usize;
+                    a.buffer.as_ref(), winners, &mut output, &as_, &ao,
+                    &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
+                    &p[10], &p[11], &p[12], &p[13], &p[14],
+                    &count, &start, &average, &rows[0], &rows[1], &resume
+                )
+            } else {
+                launch!(&context, name, count as usize;
+                    a.buffer.as_ref(), &mut output, &as_, &ao,
+                    &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
+                    &p[10], &p[11], &p[12], &p[13], &p[14],
+                    &count, &start, &average, &rows[0], &rows[1], &resume
+                )
+            }
+        })?;
+        let output = finish(&context, inputs, dtype, plan.len, output)?;
+        Ok(Storage::Cuda(self.narrowed(output, plan.first.dtype())?))
     }
 
     /// A convolution or one of its gradients as a [`ConvProduct`], or `None` if the
@@ -1456,12 +1663,14 @@ impl CudaBackend {
         rhs: View<'_>,
         geometry: &Conv2dGeometry,
         params: &Conv2dParams,
+        work: usize,
     ) -> Result<Option<CudaStorage>> {
         // The kernels step through the last two axes of `lhs` as one.
         let (dims, strides) = (lhs.layout().dims(), lhs.layout().strides());
         if (dims[3] != 1 && strides[3] != 1) || (dims[2] != 1 && strides[2] != dims[3]) {
             let (packed, dense) = (self.copy_strided(lhs)?, Layout::contiguous(dims)?);
-            return self.conv_product(op, View::new(&packed, &dense), rhs, geometry, params);
+            let lhs = View::new(&packed, &dense);
+            return self.conv_product(op, lhs, rhs, geometry, params, work);
         }
         let Some(mut plan) = ConvProduct::new(op, geometry, params, lhs.layout(), rhs.layout())
         else {
@@ -1476,7 +1685,7 @@ impl CudaBackend {
             let tiles = config.grid_dim.0 as usize * config.grid_dim.1 as usize;
             let parts = (PARTIAL_BLOCKS / tiles).min(plan.k as usize / PARTIAL_DEPTH);
             // At most what one launch may compute, however few blocks there are.
-            let most = line_segment(GEMM_WORK, 1).min(i32::MAX as usize) as u32;
+            let most = line_segment(work, 1) as u32;
             plan.split = plan
                 .k
                 .div_ceil(parts.max(1) as u32)
@@ -1507,8 +1716,8 @@ impl CudaBackend {
         let depth = if plan.split == 0 { plan.k } else { plan.split };
         let block = (64 * x * y) as usize * depth as usize;
         let column = block.saturating_mul(rows as usize);
-        let wide = (GEMM_WORK / column).clamp(1, columns as usize);
-        let deep = (GEMM_WORK / column.saturating_mul(columns as usize)).max(1);
+        let wide = (work / column).clamp(1, columns as usize);
+        let deep = (work / column.saturating_mul(columns as usize)).max(1);
         for layer in (0..layers).step_by(deep) {
             for first in (0..columns).step_by(wide) {
                 let part = LaunchConfig {
@@ -1537,8 +1746,8 @@ impl CudaBackend {
         self.narrowed(into_cuda(sum), dtype).map(Some)
     }
 
-    /// A convolution or pooling, or their input gradient, with a launch for every
-    /// `part` elements of the output. Given the `product` for it, only the elements
+    /// A convolution or its input gradient, with a launch for every `part` elements of
+    /// the output. Given the `product` for it, only the elements
     /// that are NaN there are computed.
     fn conv_by(
         &self,
@@ -1556,24 +1765,19 @@ impl CudaBackend {
             len,
             first,
             second,
-            code,
         } = conv_plan(op, inputs, params)?;
         let dtype = first.dtype();
         let name = typed_name(kernel, dtype);
         let a = storage("conv", self.ordinal, first)?;
         let as_ = upload_u64(&context, first.layout().strides().iter().map(|&v| v as u64))?;
         let ao = first.layout().offset() as u64;
-        let b = match second {
-            Some(view) => {
-                let strides = view.layout().strides().iter().map(|&v| v as u64);
-                Some((
-                    storage("conv", self.ordinal, view)?,
-                    upload_u64(&context, strides)?,
-                    view.layout().offset() as u64,
-                ))
-            }
-            None => None,
-        };
+        let second = second.expect("a convolution has two operands");
+        let b = storage("conv", self.ordinal, second)?;
+        let bs = upload_u64(
+            &context,
+            second.layout().strides().iter().map(|&v| v as u64),
+        )?;
+        let bo = second.layout().offset() as u64;
         let p = conv_params(&geometry, params);
         let repair = u32::from(product.is_some());
         let mut output = match product {
@@ -1591,24 +1795,11 @@ impl CudaBackend {
         for start in (0..len).step_by(part) {
             let count = part.min(len - start);
             let (count64, start) = (count as u64, start as u64);
-            match (&b, &code) {
-                (Some((b, bs, bo)), Some(code)) => launch!(&context, name, count;
-                    a.buffer.as_ref(), b.buffer.as_ref(), target, &as_, &ao, bs, bo,
-                    &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
-                    &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start, code
-                )?,
-                (Some((b, bs, bo)), None) => launch!(&context, name, count;
-                    a.buffer.as_ref(), b.buffer.as_ref(), target, &as_, &ao, bs, bo,
-                    &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
-                    &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start, &repair
-                )?,
-                (None, None) => unreachable!("a pooling has an op code"),
-                (None, Some(code)) => launch!(&context, name, count;
-                    a.buffer.as_ref(), target, &as_, &ao,
-                    &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
-                    &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start, code
-                )?,
-            }
+            launch!(&context, name, count;
+                a.buffer.as_ref(), b.buffer.as_ref(), target, &as_, &ao, &bs, &bo,
+                &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
+                &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start, &repair
+            )?;
         }
         Ok(Storage::Cuda(output))
     }
@@ -2494,30 +2685,7 @@ impl BackendOps for CudaBackend {
     }
 
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
-        let dtype = same_dtype("matmul", &[lhs, rhs])?;
-        if dtype == DType::Bool {
-            return Err(unsupported("matmul", lhs));
-        }
-        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
-        let work = if matmul_config(dtype, &plan).is_some() {
-            GEMM_WORK
-        } else {
-            LOOP_WORK
-        };
-        let segment = line_segment(work, plan.len);
-        if plan.params[1] as usize > segment {
-            return self.long_matmul(lhs, rhs, segment);
-        }
-        let context = self.context()?;
-        let mut output = allocate_raw(&context, dtype, plan.len)?;
-        self.matmul_into(lhs, rhs, &mut output, false)?;
-        Ok(Storage::Cuda(finish(
-            &context,
-            &[lhs, rhs],
-            dtype,
-            plan.len,
-            output,
-        )?))
+        self.matmul_with(lhs, rhs, None)
     }
 
     fn index_select(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
@@ -2814,7 +2982,7 @@ impl BackendOps for CudaBackend {
     }
 
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {
-        self.conv_with(op, inputs, params, None)
+        self.conv_with(op, inputs, params, None, GEMM_WORK)
     }
 
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
@@ -2981,7 +3149,6 @@ struct ConvPlan<'a> {
     len: usize,
     first: View<'a>,
     second: Option<View<'a>>,
-    code: Option<u32>,
 }
 
 fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Result<ConvPlan<'a>> {
@@ -3000,7 +3167,6 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
                 len,
                 first: *x,
                 second: Some(*weight),
-                code: None,
             })
         }
         (ConvOp::MaxPool2d | ConvOp::AvgPool2d, [x]) => {
@@ -3012,7 +3178,6 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
                 len,
                 first: *x,
                 second: None,
-                code: Some(u32::from(matches!(op, ConvOp::AvgPool2d))),
             })
         }
         (ConvOp::Conv2dInputGrad, [grad, weight, original]) => {
@@ -3037,7 +3202,6 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
                 len: original.layout().num_elements(),
                 first: *grad,
                 second: Some(*weight),
-                code: None,
             })
         }
         (ConvOp::Conv2dWeightGrad, [grad, original, weight]) => {
@@ -3060,7 +3224,6 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
                 len: weight.layout().num_elements(),
                 first: *grad,
                 second: Some(*original),
-                code: None,
             })
         }
         (ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward, [grad, original]) => {
@@ -3079,7 +3242,6 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
                 len: original.layout().num_elements(),
                 first: *grad,
                 second: Some(*original),
-                code: Some(u32::from(matches!(op, ConvOp::AvgPool2dBackward))),
             })
         }
         _ => Err(Error::InvalidArg {

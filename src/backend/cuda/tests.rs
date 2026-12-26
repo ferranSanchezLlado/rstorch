@@ -59,29 +59,50 @@ fn required_backend_table_matches_cpu() {
 #[test]
 fn generated_cases_match_cpu_and_reach_every_kernel() {
     let Some(_lane) = hardware_lane() else { return };
-    let huge = "only runs past 65535 batches or rows of blocks";
-    let excused = [("matmul_f16", huge), ("matmul_f32", huge)];
     let declared = coverage::declared(PTX, ".entry", " ");
     let cuda = CudaBackend { ordinal: 0 };
-    generated::check(CUDA, &declared, &excused, |seeds| {
-        let long = seeds.clone().filter(|&seed| {
-            matches!(
-                generated::generate(seed).call,
-                Call::Reduce(..) | Call::ArgReduce(..) | Call::Matmul | Call::Conv(..)
-            )
-        });
-        let convs = seeds
-            .clone()
-            .filter(|&seed| matches!(generated::generate(seed).call, Call::Conv(..)));
+    generated::check(CUDA, &declared, &[], |seeds| {
+        let of = |wanted: fn(&Call) -> bool| {
+            seeds
+                .clone()
+                .filter(move |&seed| wanted(&generated::generate(seed).call))
+        };
+        // Either way to compute what has two.
         let mut failures = Vec::new();
-        for product in [false, true] {
-            failures.extend(generated::run(CUDA, convs.clone(), |call, views| {
+        for gemm in [false, true] {
+            let matmuls = of(|call| matches!(call, Call::Matmul));
+            failures.extend(generated::run(CUDA, matmuls, |_, views| {
+                Ok(vec![cuda.matmul_with(views[0], views[1], Some(gemm))?])
+            }));
+        }
+        // With at most one block of outputs in a launch, and with some, but not all.
+        let ways = [
+            (false, GEMM_WORK),
+            (true, GEMM_WORK),
+            (true, 1),
+            (true, 1 << 20),
+        ];
+        for (product, work) in ways {
+            let convs = of(|call| matches!(call, Call::Conv(..)));
+            failures.extend(generated::run(CUDA, convs, |call, views| {
                 let Call::Conv(op, params) = call else {
                     unreachable!()
                 };
-                Ok(vec![cuda.conv_with(*op, views, params, Some(product))?])
+                Ok(vec![cuda.conv_with(
+                    *op,
+                    views,
+                    params,
+                    Some(product),
+                    work,
+                )?])
             }));
         }
+        let long = of(|call| {
+            matches!(
+                call,
+                Call::Reduce(..) | Call::ArgReduce(..) | Call::Matmul | Call::Conv(..)
+            )
+        });
         failures.extend(generated::run(CUDA, long, |call, views| {
             let stored = views.iter().all(|view| {
                 matches!(view.dtype(), DType::F32 | DType::F16 | DType::I64)
@@ -93,11 +114,14 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
                     cuda.long_reduce(op, *x, axis, 3)?
                 }
                 (&Call::ArgReduce(op, axis), [x]) => cuda.arg_reduce_by(op, *x, axis, 3)?,
-                (Call::Matmul, [lhs, rhs]) => cuda.long_matmul(*lhs, *rhs, 16)?,
+                (Call::Matmul, [lhs, rhs]) => cuda.long_matmul(*lhs, *rhs, 16, Some(true))?,
                 (Call::Conv(ConvOp::Conv2dWeightGrad, params), views) => {
                     cuda.conv_weight_grad(views, params, 3, None)?
                 }
-                (Call::Conv(op, params), views) => cuda.conv_by(*op, views, params, 300, None)?,
+                (Call::Conv(op @ (ConvOp::Conv2d | ConvOp::Conv2dInputGrad), params), views) => {
+                    cuda.conv_by(*op, views, params, 300, None)?
+                }
+                (Call::Conv(op, params), views) => cuda.pool_by(*op, views, params, 300, 2)?,
                 _ => return call.apply(&cuda, views),
             };
             Ok(vec![storage])
@@ -183,8 +207,8 @@ fn ulps(a: f32, b: f32) -> u32 {
     ordered(a).abs_diff(ordered(b))
 }
 
-/// Beyond the arguments that the CPU is asked about below: `f64::sin` itself is wrong
-/// there on some targets, Windows with the GNU runtime among them.
+/// Against known values, because the reference of the test below is wrong for these
+/// where Rust uses the GNU runtime of Windows.
 #[test]
 #[allow(clippy::excessive_precision)]
 fn sin_and_cos_are_reduced_exactly() {
@@ -218,6 +242,8 @@ fn sin_and_cos_are_reduced_exactly() {
 #[test]
 fn elementary_functions_match_the_cpu_at_every_magnitude() {
     let Some(_lane) = hardware_lane() else { return };
+    // `f64::sin` of a large angle is wrong there, so it is no reference.
+    let wrong = cfg!(all(windows, target_env = "gnu"));
     let mut values: Vec<f32> = (0x0080_0000..0x7f80_0000)
         .step_by(6143)
         .map(f32::from_bits)
@@ -251,7 +277,7 @@ fn elementary_functions_match_the_cpu_at_every_magnitude() {
             let (cpu, cuda) = (run(&Device::Cpu), run(&CUDA));
             let mut worst = (0, 0.0);
             for ((&x, &want), &got) in values.iter().zip(&cpu).zip(&cuda) {
-                if matches!(name, "sin" | "cos") && x.abs() > 1e5 {
+                if wrong && matches!(name, "sin" | "cos") && x.abs() > 1e5 {
                     continue;
                 }
                 let off = ulps(want, got);
@@ -322,6 +348,19 @@ fn prod_stays_finite_where_the_cpu_product_is() {
     let x = Tensor::from_vec(values, [1024], &CUDA).unwrap();
     let product = x.prod(0).unwrap().item().unwrap();
     assert!((product - 1.0).abs() < 1e-3, "{product}");
+}
+
+/// What a kernel of `device` computed, as F32.
+fn host_f32s(storage: &Storage, device: Device) -> Arc<Vec<f32>> {
+    let backend = crate::backend::dispatch::backend(device);
+    let dense = Layout::contiguous([storage.len()]).unwrap();
+    let wide = backend
+        .cast(View::new(storage, &dense), DType::F32)
+        .unwrap();
+    let CpuStorage::F32(host) = backend.transfer_out(View::new(&wide, &dense)).unwrap() else {
+        unreachable!()
+    };
+    host
 }
 
 /// Small integers, whose sums are exact in every dtype and any order.
@@ -479,8 +518,9 @@ fn long_loops_are_split_without_changing_them() {
             let lhs = random([rows, 6405], dtype, -1.0, 1.0);
             let rhs = random([6405, columns], dtype, -1.0, 1.0);
             let whole = bits(cuda.matmul(lhs.view(), rhs.view()));
-            for segment in [16, 1600, 3200] {
-                let split = bits(cuda.long_matmul(lhs.view(), rhs.view(), segment));
+            for (segment, gemm) in [(16, true), (1600, true), (3200, true), (3200, false)] {
+                let gemm = Some(gemm);
+                let split = bits(cuda.long_matmul(lhs.view(), rhs.view(), segment, gemm));
                 assert_eq!(split, whole, "{dtype} {rows}x{columns} by {segment}");
             }
         }
@@ -576,12 +616,29 @@ fn a_failed_allocation_is_an_error_and_leaves_the_device_usable() {
 }
 
 /// A documented divergence from the other accelerators, here so that a change is
-/// noticed: subnormals are ordinary numbers, as on the CPU.
+/// noticed: subnormals are ordinary numbers, as on the CPU, but for one thing. The
+/// atomic additions behind the gradients of indexing take them for zero.
 #[test]
-fn subnormals_count_as_numbers() {
+fn subnormals_count_as_numbers_but_not_when_gradients_are_scattered() {
     let Some(_lane) = hardware_lane() else { return };
     let zero = conformance::treats_subnormals_as_zero(CUDA).unwrap();
     assert_eq!(zero, [false, false, false]);
+    let run = |device: &Device| {
+        let tiny = vec![1e-40f32, 2e-39, 1e-3, -1e-40];
+        let tiny = Tensor::from_vec(tiny, [4], device).unwrap();
+        let sum = tiny.add(&tiny).unwrap().to_vec::<f32>().unwrap();
+        let x = Tensor::zeros([4], DType::F32, device).unwrap();
+        let x = x.traced().unwrap();
+        let ids = Tensor::from_vec(vec![0i64, 1, 2, 3], [4], device).unwrap();
+        let picked = x.index_select(0, &ids).unwrap();
+        let loss = picked.mul(&tiny).unwrap().sum_all().unwrap();
+        let gradient = loss.backward().unwrap().wrt_input(&x).unwrap();
+        (sum, gradient.to_vec::<f32>().unwrap())
+    };
+    let (cpu, cuda) = (run(&Device::Cpu), run(&CUDA));
+    assert_eq!(cuda.0, cpu.0);
+    assert_eq!(cpu.1, [1e-40, 2e-39, 1e-3, -1e-40]);
+    assert_eq!(cuda.1, [0.0, 0.0, 1e-3, 0.0]);
 }
 
 /// More axes than the elementwise kernels take, none of which can be merged with the
@@ -655,12 +712,14 @@ fn short_blocks_match_the_cpu() {
             let turned = small_integers(dtype, &[n, k], device).transpose(0, 1);
             rhs = turned.unwrap();
         }
-        let product = lhs.unwrap().matmul(&rhs).unwrap();
-        product
-            .to_dtype(DType::F32)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
+        let lhs = lhs.unwrap();
+        let product = match device {
+            Device::Cuda(_) => {
+                CudaBackend { ordinal: 0 }.matmul_with(lhs.view(), rhs.view(), Some(true))
+            }
+            _ => crate::backend::dispatch::backend(*device).matmul(lhs.view(), rhs.view()),
+        };
+        host_f32s(&product.unwrap(), *device)
     };
     for dtype in [DType::F32, DType::F16] {
         for m in [1, 8, 31, 32, 33] {
@@ -737,4 +796,141 @@ fn arg_sort_is_the_same_permutation_as_the_cpu() {
             }
         }
     }
+}
+
+/// Pooling over a whole image, and with a stride of one, where every element is under
+/// many windows: a few launches do, and no element takes the square of the window.
+#[test]
+fn large_windows_take_few_launches() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Cuda(PRIVATE_ORDINAL + 3);
+    let context = context(PRIVATE_ORDINAL + 3).unwrap();
+    let ops = [
+        ConvOp::MaxPool2d,
+        ConvOp::AvgPool2d,
+        ConvOp::MaxPool2dBackward,
+        ConvOp::AvgPool2dBackward,
+    ];
+    for (side, window) in [(28, 28), (56, 56), (40, 32), (64, 7)] {
+        let left = side - window + 1;
+        let params = Conv2dParams {
+            kernel: (window, window),
+            stride: (1, 1),
+            padding: (0, 0),
+            dilation: (1, 1),
+        };
+        for op in ops {
+            let run = |device: &Device| {
+                let x = small_integers(DType::F32, &[2, 4, side, side], device);
+                let grad = small_integers(DType::F32, &[2, 4, left, left], device);
+                let backend = crate::backend::dispatch::backend(*device);
+                let backward = matches!(op, ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward);
+                let inputs = [grad.view(), x.view()];
+                let inputs = if backward { &inputs[..] } else { &inputs[1..] };
+                backend.conv(op, inputs, &params).unwrap()
+            };
+            let before = context.launches.load(Ordering::Relaxed);
+            let cuda = run(&device);
+            // The operands are cast as well.
+            let launches = context.launches.load(Ordering::Relaxed) - before;
+            assert!(
+                launches <= 4,
+                "{op:?} of {window} on {side}: {launches} launches"
+            );
+            let (cpu, cuda) = (
+                host_f32s(&run(&Device::Cpu), Device::Cpu),
+                host_f32s(&cuda, device),
+            );
+            for (want, got) in cpu.iter().zip(cuda.iter()) {
+                assert!(
+                    (want - got).abs() <= 1e-4 * want.abs().max(1.0),
+                    "{op:?} {window}: {want} {got}"
+                );
+            }
+        }
+    }
+}
+
+/// However large the window or small the products, a launch is held to what its GPU
+/// blocks compute, not only to what the result has.
+#[test]
+fn launches_are_bounded_by_what_they_compute() {
+    let steps = |len, rows, columns| Steps::new(len, rows, columns, LOOP_WORK, WINDOW_SEGMENT);
+    for (len, rows, columns) in [
+        (1 << 20, 7, 7),
+        (9216, 32, 32),
+        (1 << 24, 1, 1),
+        (4, 3000, 3000),
+    ] {
+        let plan = steps(len, rows, columns);
+        assert!(plan.segment * columns <= WINDOW_SEGMENT.max(columns));
+        assert!(plan.part * plan.segment * columns <= LOOP_WORK);
+        let mut seen = 0;
+        plan.launches(|count, _, [first, last], _| {
+            seen += count as usize * (last - first) as usize;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, len * rows);
+    }
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Cuda(PRIVATE_ORDINAL + 4);
+    let context = context(PRIVATE_ORDINAL + 4).unwrap();
+    let cuda = CudaBackend {
+        ordinal: PRIVATE_ORDINAL + 4,
+    };
+    // 4096 products with one output each still take 4096 blocks of 2048.
+    let lhs = Tensor::ones([4096, 1, 2048], DType::F32, &device).unwrap();
+    let rhs = Tensor::ones([4096, 2048, 1], DType::F32, &device).unwrap();
+    let before = context.launches.load(Ordering::Relaxed);
+    let sums = cuda
+        .matmul_with(lhs.view(), rhs.view(), Some(true))
+        .unwrap();
+    assert!(context.launches.load(Ordering::Relaxed) - before >= 2);
+    assert!(host_f32s(&sums, device).iter().all(|&sum| sum == 2048.0));
+}
+
+/// Each of the ways to allocate gives up what is kept for later before it fails.
+#[test]
+fn a_failed_allocation_is_tried_again_without_what_was_kept() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Cuda(PRIVATE_ORDINAL + 5);
+    let context = context(PRIVATE_ORDINAL + 5).unwrap();
+    let kept = || lock_cache(&context.idle).bytes;
+    let tensor = |len: usize| allocate_raw(&context, DType::F32, len).map(drop);
+    let shape = |len: u64| upload_u64(&context, [len, 1]).map(drop);
+    let status = |_| {
+        // As if the block in use were full.
+        *lock_cache(&context.statuses) = None;
+        let next = context.next_status().map(drop);
+        next.map_err(|error| backend_error("status", error))
+    };
+    type Allocate<'a> = &'a dyn Fn(u64) -> Result<()>;
+    let ways: [(&str, Allocate<'_>); 3] = [
+        ("cuda_allocate", &|size| tensor(size as usize)),
+        ("cuda_metadata", &shape),
+        ("status", &status),
+    ];
+    for (name, allocate) in ways {
+        tensor(1 << 16).unwrap();
+        assert_eq!(kept(), 1 << 18, "{name}");
+        context.allocation_fault.arm(0, 1);
+        allocate(10_001).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(
+            !context.allocation_fault.disarm(),
+            "{name} went another way"
+        );
+        assert!(kept() < 1 << 18, "{name} kept what it could have used");
+        // What was given up does not help if there is still no memory.
+        context.allocation_fault.arm(0, 2);
+        let error = allocate(20_002).unwrap_err();
+        assert!(!context.allocation_fault.disarm(), "{name}");
+        assert!(
+            matches!(error, Error::Backend { op, .. } if op == name),
+            "{name}: {error}"
+        );
+        lock_cache(&context.idle).clear();
+    }
+    let after = Tensor::ones([2, 3], DType::F32, &device).unwrap();
+    assert_eq!(after.sum_all().unwrap().item().unwrap(), 6.0);
 }
