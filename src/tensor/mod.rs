@@ -728,7 +728,8 @@ impl Tensor {
         Tensor::sampled("randn", shape, dtype, device, rng, |r| r.normal(0.0, 1.0))
     }
 
-    /// Shared body of [`rand`](Tensor::rand)/[`randn`](Tensor::randn): draw
+    /// Shared body of [`rand`](Tensor::rand)/[`randn`](Tensor::randn) and
+    /// [`nn::init::trunc_normal`](crate::nn::init::trunc_normal): draw
     /// `num_elements` host samples as `f64` (each via `draw`), narrow them into
     /// the float `dtype`'s host buffer, and upload. Samples are drawn in
     /// row-major order, so a given `rng` state reproduces a given tensor for a
@@ -737,7 +738,7 @@ impl Tensor {
     /// would freeze host-draw-then-upload as the only legal strategy and
     /// foreclose a counter-based on-device generator, which is what makes
     /// sampling fusible into a surrounding elementwise chain.
-    fn sampled(
+    pub(crate) fn sampled(
         op: &'static str,
         shape: impl Into<Shape>,
         dtype: DType,

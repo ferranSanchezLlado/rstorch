@@ -439,6 +439,23 @@ static float erf_accurate(float x) {
     return copysign(value, x);
 }
 
+// exp(x) - 1 and ln(1 + x), which MSL has not. Where the plain forms cancel,
+// series in Horner form, whose terms fast math has no reason to regroup.
+static float expm1_accurate(float x) {
+    if (!(fabs(x) < 0.4f)) return exp(x) - 1.0f;
+    float tail = 1.0f/2 + x * (1.0f/6 + x * (1.0f/24 + x * (1.0f/120
+        + x * (1.0f/720 + x * (1.0f/5040 + x * (1.0f/40320))))));
+    // The sum loses the sign of a negative zero.
+    return select(x + x * x * tail, x, x == 0.0f);
+}
+static float log1p_accurate(float x) {
+    if (!(fabs(x) < 0.3f)) return log(1.0f + x);
+    // 2·atanh(s), with 2s = x - s·x.
+    float s = x / (2.0f + x), z = s * s;
+    float tail = z * (2.0f/3 + z * (2.0f/5 + z * (2.0f/7 + z * (2.0f/9 + z * (2.0f/11)))));
+    return x - s * (x - tail);
+}
+
 #define FLOAT_UNARY(TYPE, NAME, FROM) \
 kernel void unary_##NAME(device const TYPE* x [[buffer(0)]],device TYPE* out [[buffer(1)]], \
  constant ulong* d [[buffer(2)]],constant ulong* s [[buffer(3)]],constant uint& r [[buffer(4)]], \
@@ -462,7 +479,8 @@ kernel void unary_##NAME(device const TYPE* x [[buffer(0)]],device TYPE* out [[b
  case 4:z=sqrt(v);break;case 5:{float a=fabs(v);float t=a>=10.0f?1.0f:(a>=9.0f?1.0f-2.0f/(exp(2.0f*a)+1.0f):tanh(a));z=copysign(t,v);}break;case 6:z=1.0f/(1.0f+exp(-v));break;case 7:z=-v;break;case 8:z=fabs(v);break; \
  case 9:z=isnan(v)?v:float(v>0.0f)-float(v<0.0f);break;case 10:z=1.0f/v;break;case 11:z=floor(v);break;case 12:z=ceil(v);break; \
  /* rint rounds ties to even; MSL's round() goes away from zero. */ \
- case 13:z=rint(v);break;default:z=isnan(v)?v:erf_accurate(v);}out[gid]=FROM(z);}
+ case 13:z=rint(v);break;case 15:z=expm1_accurate(v);break;case 16:z=log1p_accurate(v);break; \
+ case 17:z=precise::sin(v);break;case 18:z=precise::cos(v);break;default:z=isnan(v)?v:erf_accurate(v);}out[gid]=FROM(z);}
 FLOAT_UNARY(half,f16,FROM_F16)
 FLOAT_UNARY(float,f32,FROM_F32)
 

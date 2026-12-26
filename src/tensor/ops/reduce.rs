@@ -1,6 +1,6 @@
 //! Reductions: `sum`/`mean`/`max`/`min`/`prod`/`var`/`std` in three spellings
-//! each, the `p`-norm `norm`, the normalizations `softmax`/`log_softmax`, and
-//! the index reductions `argmax`/`argmin`.
+//! each, `logsumexp` in the first two, the `p`-norm `norm`, the normalizations
+//! `softmax`/`log_softmax`, and the index reductions `argmax`/`argmin`.
 //!
 //! # Three spellings, one meaning
 //!
@@ -20,8 +20,8 @@
 //! > over an empty axis is a loud [`Error::InvalidArg`] naming the op.**
 //!
 //! So `sum` of an empty axis is `0`, while `mean`, `max`, `min`, `prod`,
-//! `var`, `std`, `norm`, `softmax`, `log_softmax`, `argmax` and `argmin`
-//! refuse rather than return the `NaN`/`-inf`/arbitrary-index answers a
+//! `var`, `std`, `norm`, `softmax`, `log_softmax`, `logsumexp`, `argmax` and
+//! `argmin` refuse rather than return the `NaN`/`-inf`/arbitrary-index answers a
 //! silent implementation would produce. `prod` is in that list even though ∏
 //! over nothing is conventionally `1`: the identity is only returned where a
 //! caller reduces an empty axis on purpose, which `sum` covers, and an empty
@@ -39,7 +39,7 @@
 //!   `f32` total of ones stops growing at 2²⁴.
 //! - `var`/`std` use **`correction = 1`** (Bessel's correction), `PyTorch`'s
 //!   default, and are float-only.
-//! - `softmax`/`log_softmax` use the standard max-shifted formulas, so a row
+//! - `softmax`/`log_softmax`/`logsumexp` use the standard max-shifted formulas, so a row
 //!   of large logits cannot overflow. The shift is **detached**: softmax is
 //!   invariant to it, so no gradient flows through the `max`.
 //! - **Mask-aware**: a row that is entirely `-inf` (the fully-masked attention
@@ -57,6 +57,7 @@
 //! | `prod(axis)` | the leave-one-out product ∏_{j≠k} xⱼ, never `∏/xₖ`, which is `0/0` in a line containing a zero |
 //! | `var`/`std`, `norm`, `log_softmax` | *composed* from recorded ops (`mean`/`sub`/`mul`/`sum`/`exp`/`div`), so the engine differentiates the composition; the outer root of `std` and `norm` is the exception, a node of its own whose gradient at zero is zero |
 //! | `softmax` | the fused last-axis `F32`/`F64` path records one node with `y · (g − Σ(g · y))`; other variants retain the composed path |
+//! | `logsumexp` | `softmax(x) · g` |
 //! | `argmax`/`argmin` | not differentiable ([`I64`](crate::DType::I64) output); they never reach the record seam |
 //!
 //! The `max`/`min` backward only compares its input and output, and captures
@@ -1241,6 +1242,74 @@ impl Tensor {
                     g.sub(&x.softmax(-1)?.mul(&g.sum_keepdim(-1)?)?)
                 })?;
                 Ok(vec![Some(dx)])
+            }
+        }))
+    }
+
+    // ---- logsumexp -------------------------------------------------------
+
+    /// `ln Σ exp(x)` over `axis`, dropping it: `torch.logsumexp`.
+    ///
+    /// Computed as `m + ln Σ exp(x − m)` with the maximum `m`, so it overflows
+    /// only where its result does. A line of `-inf` gives `-inf`, one with a
+    /// `+inf` gives `+inf`, and a NaN gives NaN. The gradient is the
+    /// [`softmax`](Tensor::softmax), which for a line of `-inf` is zero.
+    ///
+    /// # Errors
+    /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty
+    /// axis (where `PyTorch` returns `-inf`), [`Error::Unsupported`] on a
+    /// non-float dtype.
+    ///
+    /// ```
+    /// use rstorch::{Device, Tensor};
+    /// let x = Tensor::from_vec(vec![1000.0f64, 1000.0], [1, 2], &Device::Cpu)?;
+    /// let total = x.logsumexp(1)?.to_vec::<f64>()?;
+    /// assert!((total[0] - (1000.0 + 2f64.ln())).abs() < 1e-12);
+    /// # Ok::<(), rstorch::Error>(())
+    /// ```
+    pub fn logsumexp(&self, axis: isize) -> Result<Tensor> {
+        self.logsumexp_impl("logsumexp", axis, false)
+    }
+
+    /// [`logsumexp`](Tensor::logsumexp) keeping the reduced axis at size 1.
+    ///
+    /// # Errors
+    /// As [`logsumexp`](Tensor::logsumexp).
+    pub fn logsumexp_keepdim(&self, axis: isize) -> Result<Tensor> {
+        self.logsumexp_impl("logsumexp_keepdim", axis, true)
+    }
+
+    fn logsumexp_impl(&self, op: &'static str, axis: isize, keepdim: bool) -> Result<Tensor> {
+        let ax = self.shape().resolve_axis(axis, op)?;
+        require_float(op, self)?;
+        require_non_empty(op, self, ax)?;
+        let axis = ax as isize;
+        let out = widened(&self.detach(), |x| {
+            let peak = x.max_keepdim(axis)?;
+            // An infinite maximum is the answer already, and no use as a shift.
+            let finite = peak.abs()?.lt(&peak.full_like(f64::INFINITY)?)?;
+            let shift = finite.where_cond(&peak, &peak.zeros_like()?)?;
+            let total = x.sub(&shift)?.exp()?.sum_keepdim(axis)?;
+            total.ln()?.add(&shift)
+        });
+        let out = out.map_err(|e| e.with_op(op))?;
+        let out = if keepdim { out } else { out.squeeze(axis)? };
+        Ok(record(op, out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| {
+                let x = x.get(ctx);
+                let g = if keepdim {
+                    g.clone()
+                } else {
+                    g.unsqueeze(axis)?
+                };
+                // By way of the last axis, where softmax has a kernel and a
+                // reduced dtype can be computed a few rows at a time.
+                let x = x.transpose(axis, -1)?.contiguous()?;
+                let g = g.transpose(axis, -1)?.broadcast_to(x.dims())?;
+                let width = x.dims()[x.rank() - 1];
+                let dx = widened_rows(width, [&g, &x], |[g, x]| x.softmax(-1)?.mul(&g))?;
+                Ok(vec![Some(dx.transpose(axis, -1)?.contiguous()?)])
             }
         }))
     }

@@ -209,6 +209,12 @@ pub(crate) enum UnaryOp {
     Softplus,
     /// `exp(x) - 1`, accurate near zero.
     Expm1,
+    /// `ln(1 + x)`, accurate near zero.
+    Log1p,
+    /// Sine of an angle in radians.
+    Sin,
+    /// Cosine of an angle in radians.
+    Cos,
 }
 
 /// Element-wise comparisons; every variant produces a [`Bool`](DType::Bool)

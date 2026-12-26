@@ -1115,8 +1115,12 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         UnaryOp::Ceil => 12,
         UnaryOp::Round => 13,
         UnaryOp::Erf => 14,
-        // Declined by the caller; the op layer composes them.
-        UnaryOp::Softplus | UnaryOp::Expm1 => unreachable!("guarded by the caller"),
+        UnaryOp::Expm1 => 15,
+        UnaryOp::Log1p => 16,
+        UnaryOp::Sin => 17,
+        UnaryOp::Cos => 18,
+        // Declined by the caller; the op layer composes it.
+        UnaryOp::Softplus => unreachable!("guarded by the caller"),
     }
 }
 fn op_code_cmp(op: CmpOp) -> u32 {
@@ -1979,7 +1983,7 @@ impl BackendOps for WgpuBackend {
     }
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
         let dtype = self.numeric_dtype("unary", &[x])?;
-        let composed = matches!(op, UnaryOp::Softplus | UnaryOp::Expm1);
+        let composed = op == UnaryOp::Softplus;
         if composed || (dtype == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs)) {
             return Err(Error::unsupported("unary", x.device(), dtype));
         }
