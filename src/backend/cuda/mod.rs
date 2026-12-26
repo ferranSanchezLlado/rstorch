@@ -30,11 +30,13 @@ struct Context {
     stream: Arc<CudaStream>,
     module: Arc<CudaModule>,
     functions: Mutex<HashMap<String, CudaFunction>>,
+    ledger: Ledger,
 }
 
 /// The status is a flag that an index was out of range, and that index.
 type Validation = validation::Validation<CudaSlice<i64>>;
 type Validations = validation::Validations<CudaSlice<i64>>;
+type Ledger = validation::Ledger<CudaSlice<i64>>;
 
 /// Locks a cache even if a panic poisoned it: entries are added only once
 /// complete, so what it holds is always usable.
@@ -60,16 +62,21 @@ impl Context {
 
     /// The checks behind a result of `sources`.
     fn depend_on(&self, sources: &[&Validations]) -> Result<Validations> {
-        merge_validations(sources, |pending| self.read_verdicts(pending))
+        merge_validations(sources, || self.read_verdicts())
     }
 
-    /// Read the outcome of every check in `validations` that is still unknown.
-    /// The copies are ordered after the kernels that write them.
-    fn read_verdicts(&self, validations: &Validations) -> Result<()> {
-        for validation in validations.iter() {
-            if validation.verdict.get().is_some() {
-                continue;
-            }
+    /// Wait for the stream to drain and settle every bounds check.
+    fn wait(&self) -> Result<()> {
+        self.stream
+            .synchronize()
+            .map_err(|error| backend_error("synchronize", error))?;
+        self.read_verdicts()
+    }
+
+    /// Read the outcome of every check that is still unknown. The copies are
+    /// ordered after the kernels that write them.
+    fn read_verdicts(&self) -> Result<()> {
+        for validation in self.ledger.unread() {
             let status = self
                 .stream
                 .clone_dtoh(&validation.status)
@@ -79,6 +86,7 @@ impl Context {
                 .verdict
                 .set((status[0] != 0).then_some(status[1]));
         }
+        self.ledger.settle();
         Ok(())
     }
 }
@@ -109,17 +117,37 @@ impl CudaStorage {
         self.len
     }
 
-    /// Report the first bounds check behind this storage that failed.
+    /// Report the first bounds check behind this storage that is known to have
+    /// failed.
     fn check(&self) -> Result<()> {
-        self.context.read_verdicts(&self.validations)?;
-        self.validations.iter().try_for_each(|check| check.check())
+        validation::report(&self.validations)
     }
 
     /// This result of an indexing kernel, with the check of its own indices.
-    fn checked_by(mut self, own: &Validations) -> Result<CudaStorage> {
-        self.validations = self.context.depend_on(&[&self.validations, own])?;
+    fn checked_by(mut self, own: IndexCheck) -> Result<CudaStorage> {
+        let IndexCheck {
+            status,
+            op,
+            axis,
+            bound,
+        } = own;
+        let context = Arc::clone(&self.context);
+        let own = Validation::new(status, op, axis, bound, &self.validations);
+        let due = context.ledger.watch(&own);
+        self.validations = context.depend_on(&[&self.validations, &Arc::new(vec![own])])?;
+        if due {
+            context.read_verdicts()?;
+        }
         Ok(self)
     }
+}
+
+/// A launched bounds check, on its way to the result it is about.
+struct IndexCheck {
+    status: CudaSlice<i64>,
+    op: &'static str,
+    axis: usize,
+    bound: usize,
 }
 
 pub(crate) fn backend(ordinal: usize) -> &'static dyn BackendOps {
@@ -169,6 +197,7 @@ fn create_context(ordinal: usize) -> ContextResult {
         stream,
         module,
         functions: Mutex::new(HashMap::new()),
+        ledger: Ledger::default(),
     }))
 }
 
@@ -515,7 +544,7 @@ fn validate_indices(
     indices: View<'_>,
     axis: usize,
     bound: usize,
-) -> Result<Validations> {
+) -> Result<IndexCheck> {
     let input = storage(op, context.ordinal, indices)?;
     let layout = device_layout(context, indices.layout())?;
     let (len, bound64, slot) = (indices.layout().num_elements() as u64, bound as u64, 0u64);
@@ -526,7 +555,12 @@ fn validate_indices(
         input.buffer.as_ref(), &mut status, &layout.dims, &layout.strides,
         &layout.rank, &layout.offset, &len, &bound64, &slot
     )?;
-    Ok(Validation::new(status, op, axis, bound))
+    Ok(IndexCheck {
+        status,
+        op,
+        axis,
+        bound,
+    })
 }
 
 struct MatmulPlan {
@@ -1169,6 +1203,7 @@ impl BackendOps for CudaBackend {
             }
             DType::BF16 | DType::F64 => unreachable!("unsupported CUDA storage"),
         };
+        context.read_verdicts()?;
         value.check()?;
         Ok(result)
     }
@@ -1180,14 +1215,17 @@ impl BackendOps for CudaBackend {
     /// turns "submitted" into "completed", and the only point at which a launch
     /// failure can be observed without a host copy.
     fn synchronize(&self) -> Result<()> {
-        self.context()?
-            .stream
-            .synchronize()
-            .map_err(|error| backend_error("synchronize", error))
+        let context = self.context()?;
+        context.wait()?;
+        context.ledger.report()
     }
 
     fn settle(&self, x: &Storage) -> Result<()> {
-        self.synchronize()?;
+        self.context()?.wait()?;
+        self.known_failure(x)
+    }
+
+    fn known_failure(&self, x: &Storage) -> Result<()> {
         match x {
             Storage::Cuda(x) => x.check(),
             _ => Ok(()),
@@ -1703,7 +1741,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(&verdict)?,
+            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict)?,
         ))
     }
 
@@ -1808,7 +1846,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(&verdict)?,
+            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict)?,
         ))
     }
 
@@ -1853,7 +1891,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(&verdict)?,
+            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict)?,
         ))
     }
 
@@ -1945,7 +1983,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(&verdict)?,
+            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict)?,
         ))
     }
 

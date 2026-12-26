@@ -228,7 +228,9 @@ fn cross_entropy_impl(
     // came from `targets`, not from an index the user handed to `gather`, so
     // the error is re-labelled with the loss method the caller used.
     let nll = |logp: &Tensor, safe: &Tensor| -> Result<Tensor> {
-        logp.gather(1, safe).map_err(|e| e.with_op(op))?.neg()
+        crate::backend::on_behalf_of(op, || logp.gather(1, safe))
+            .map_err(|e| e.with_op(op))?
+            .neg()
     };
     let (nll, source) = if accumulation_dtype == dtype {
         let logp = logits_d.log_softmax(1)?;

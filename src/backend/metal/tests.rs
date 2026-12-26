@@ -744,6 +744,77 @@ fn index_family_reports_public_bounds_errors() {
     assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
 }
 
+/// [`Device::synchronize`] exists to surface a deferred verdict *before* a host
+/// read, whether or not anything is left that could be read.
+///
+/// Under `hardware_lane()` because it reports for the whole device.
+#[test]
+fn an_explicit_flush_reports_a_deferred_bounds_verdict() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
+    let bad = Tensor::from_vec(vec![7i64], [1], &METAL).unwrap();
+    let _ = x.index_select(0, &bad).unwrap();
+
+    // No host read above: the verdict is encoded but unread, and the
+    // flush is what has to produce it.
+    assert!(matches!(
+        METAL.synchronize(),
+        Err(Error::IndexOutOfBounds { index: 7, .. })
+    ));
+    // Collected, not sticky — the device is usable again.
+    METAL.synchronize().unwrap();
+    assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
+}
+
+/// Results without elements add dependencies but no dispatch, and must not pile
+/// up until the next one.
+#[test]
+fn a_loop_of_empty_results_keeps_a_bounded_journal() {
+    let Some(_lane) = hardware_lane() else { return };
+    let context = super::context(0).unwrap();
+    METAL.synchronize().unwrap();
+    let mut empty = Tensor::zeros([0, 3], DType::F32, &METAL).unwrap();
+    // Without anything in flight there is no journal to add to.
+    let _in_flight = Tensor::ones([4], DType::F32, &METAL)
+        .unwrap()
+        .neg()
+        .unwrap();
+    for _ in 0..3 * super::MAX_EDGES {
+        empty = empty.neg().unwrap();
+        let submission = super::lock(&context.submission);
+        let open = submission
+            .open
+            .as_ref()
+            .map(|open| open.journal.edges.len());
+        assert!(open.unwrap_or(0) < super::MAX_EDGES);
+        let pending = submission.pending.iter().map(|p| p.journal.edges.len());
+        assert!(pending.sum::<usize>() < 2 * super::MAX_EDGES);
+    }
+}
+
+#[test]
+fn a_command_buffer_that_cannot_be_created_is_an_error() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Metal(PRIVATE_ORDINAL + 2);
+    let context = super::context(PRIVATE_ORDINAL + 2).unwrap();
+    let x = Tensor::from_vec(vec![1.0f32, 2.0], [2], &device).unwrap();
+    let ids = Tensor::from_vec(vec![1i64], [1], &device).unwrap();
+    type Op<'a> = &'a dyn Fn() -> crate::Result<Tensor>;
+    let ops: [Op<'_>; 2] = [&|| x.add(&x), &|| x.index_select(0, &ids)];
+    for op in ops {
+        device.synchronize().unwrap();
+        context.creation_fault.arm(0, 1);
+        assert!(matches!(
+            op(),
+            Err(Error::Backend {
+                op: "metal_command",
+                ..
+            })
+        ));
+        assert!(op().unwrap().to_vec::<f32>().is_ok());
+    }
+}
+
 #[test]
 fn gelu_matches_cpu_on_adversarial_inputs() {
     let Some(_lane) = hardware_lane() else { return };
@@ -1856,6 +1927,14 @@ fn a_failed_allocation_is_an_error_and_leaves_the_device_usable() {
         }),
     ];
     for (name, op) in ops {
+        // Any one of its buffers may fail to come the first time, and what is
+        // cached or in flight is given up for it.
+        for buffer in 0..5 {
+            let _in_flight = big.add(&big).unwrap();
+            context.allocation_fault.arm(buffer, 1);
+            op().unwrap_or_else(|error| panic!("{name}, buffer {buffer}: {error}"));
+        }
+        context.allocation_fault.disarm();
         for buffer in 0.. {
             super::lock(&context.pool).by_size.clear();
             // Both the first attempt and the one after giving up idle buffers.
@@ -1912,6 +1991,9 @@ fn a_failed_command_buffer_invalidates_only_what_depends_on_it() {
         unrelated = unrelated.add_scalar(1.0).unwrap();
     }
     let late = lost.mul(&x).unwrap();
+    // Reported for the device once, and by its tensors every time.
+    assert!(matches!(device.synchronize(), Err(Error::Backend { .. })));
+    device.synchronize().unwrap();
     for _ in 0..2 {
         for tensor in [&lost, &derived, &late] {
             for error in [
@@ -1929,9 +2011,6 @@ fn a_failed_command_buffer_invalidates_only_what_depends_on_it() {
     // Known by now to have failed, so this has nothing left to wait for.
     assert!(lost.neg().unwrap().to_vec::<f32>().is_err());
 
-    // The device says so too, once: it can go on.
-    assert!(matches!(device.synchronize(), Err(Error::Backend { .. })));
-    device.synchronize().unwrap();
     assert_eq!(x.neg().unwrap().to_vec::<f32>().unwrap(), [-1.0, -2.0]);
     let submission = super::lock(&context.submission);
     assert!(submission.open.is_none() && submission.pending.is_empty());

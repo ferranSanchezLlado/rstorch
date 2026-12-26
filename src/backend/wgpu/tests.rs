@@ -467,7 +467,10 @@ fn sums_overflow_like_f32() {
 
 /// Two selected elements, the second through index `bad`.
 fn selected(bad: i64) -> crate::Tensor {
-    let device = Device::Wgpu(0);
+    selected_on(Device::Wgpu(0), bad)
+}
+
+fn selected_on(device: Device, bad: i64) -> crate::Tensor {
     let x = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &device).unwrap();
     let ids = crate::Tensor::from_vec(vec![0, bad], [2], &device).unwrap();
     x.index_select(0, &ids).unwrap()
@@ -492,14 +495,16 @@ fn a_bounds_check_is_carried_once_however_often_its_result_is_used() -> Result<(
     if !adapter_available() {
         return Ok(());
     }
-    let mut x = selected(1);
+    // Its own, because a read by anyone settles every check of a device.
+    let device = Device::Wgpu(PRIVATE_ORDINAL + 4);
+    let mut x = selected_on(device, 1);
     for _ in 0..12 {
         x = x.add(&x)?;
     }
     assert_eq!(pending(&x), 1);
     assert_eq!(x.to_vec::<f32>()?, vec![4096.0, 8192.0]);
     // The verdict is known now, so nothing downstream needs to carry it.
-    assert_eq!(pending(&x.add(&selected(2))?), 1);
+    assert_eq!(pending(&x.add(&selected_on(device, 2))?), 1);
     Ok(())
 }
 
@@ -646,7 +651,8 @@ fn a_failed_check_stays_with_the_state_it_updated() -> Result<()> {
     if !adapter_available() {
         return Ok(());
     }
-    let device = Device::Wgpu(0);
+    // Its own, because a read by anyone settles every check of a device.
+    let device = Device::Wgpu(PRIVATE_ORDINAL + 3);
     let mut table = Embedding::new(3, 2, &device, &mut crate::Rng::seed(1))?;
     let good = table.state_dict()?;
     let gradient = |table: &mut Embedding, id: i64| {
@@ -678,7 +684,16 @@ fn a_failed_check_stays_with_the_state_it_updated() -> Result<()> {
     adam.step(&mut table, grads)?;
     assert_eq!(bad_index(read(&table)), 7);
 
+    // Now that this is known, a step refuses the moments and touches nothing.
     table.load_state_dict(&good)?;
+    let grads = gradient(&mut table, 1)?;
+    let refused = adam.step(&mut table, grads);
+    assert!(matches!(
+        refused,
+        Err(Error::IndexOutOfBounds { index: 7, .. })
+    ));
+    assert!(read(&table).is_ok());
+
     let grads = gradient(&mut table, 1)?;
     Adam::new(0.1).step(&mut table, grads)?;
     assert!(read(&table).is_ok());
@@ -909,7 +924,7 @@ fn heavy_dispatches_are_submitted_alone() -> Result<()> {
     fill(1.0)?;
     assert_eq!(state(), (2, 1));
 
-    let bytes = context.read(&[], &product.buffer, 4)?;
+    let bytes = context.read(&product.buffer, 4)?;
     assert_eq!(f32::from_ne_bytes(bytes.try_into().unwrap()), N as f32);
     Ok(())
 }
@@ -946,7 +961,7 @@ fn a_long_product_is_split_without_changing_it() -> Result<()> {
                 assert_eq!((product.dtype, product.len), (dtype, 2));
                 product
                     .context
-                    .read(&[], &product.buffer, 2 * element_bytes(dtype).unwrap())
+                    .read(&product.buffer, 2 * element_bytes(dtype).unwrap())
             };
             let whole = bits(N)?;
             for segment in [N - 1, N / 2, 30_011] {
@@ -971,7 +986,7 @@ fn bytes(result: Result<Storage>) -> Vec<u8> {
         unreachable!()
     };
     let bytes = value.len * element_bytes(value.dtype).unwrap();
-    value.context.read(&[], &value.buffer, bytes).unwrap()
+    value.context.read(&value.buffer, bytes).unwrap()
 }
 
 /// Splitting a loop changes no bit of what it computes, whatever the segment.
@@ -1148,7 +1163,7 @@ fn reading_an_empty_tensor_flushes_the_batch() -> Result<()> {
     let output = context.allocate("full", 4, DType::F32)?;
     let filled = context.dispatch("full", &[], output, 4, 4, DType::F32, &params, false, None)?;
     assert!(context.batch.lock().unwrap().is_some());
-    assert!(context.read(&[], &filled.buffer, 0)?.is_empty());
+    assert!(context.read(&filled.buffer, 0)?.is_empty());
     assert!(context.batch.lock().unwrap().is_none());
     Ok(())
 }
@@ -1167,7 +1182,7 @@ fn a_lost_batch_is_reported_as_an_error() {
         });
         recording.join().unwrap_err();
     });
-    let read = context.read(&[], &output, 16);
+    let read = context.read(&output, 16);
     assert!(matches!(
         read,
         Err(Error::Backend {
@@ -1251,6 +1266,14 @@ fn a_failed_allocation_is_an_error_and_leaves_the_device_usable() -> Result<()> 
         ("to_device", &|| big.to_device(&Device::Cpu)),
     ];
     for (name, op) in ops {
+        // Any one of its buffers may fail to come the first time, and what is
+        // cached or in flight is given up for it.
+        for buffer in 0..5 {
+            let _in_flight = big.add(&big)?;
+            context.allocation_fault.arm(buffer, 1);
+            op().unwrap_or_else(|error| panic!("{name}, buffer {buffer}: {error}"));
+        }
+        context.allocation_fault.disarm();
         for buffer in 0.. {
             lock_cache(&context.buffers).clear();
             lock_cache(&context.readbacks).clear();

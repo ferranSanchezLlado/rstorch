@@ -50,8 +50,11 @@
 //!   it does not clear it. The contents are never handed out.
 //! - Of several failures, a storage reports the one of its first failed operand,
 //!   in operand order, and only then one of its own.
-//! - Dropping an affected storage reports nothing, and neither does
-//!   [`synchronize`](BackendOps::synchronize), which is about the device.
+//! - [`synchronize`](BackendOps::synchronize) returns the first failure that no
+//!   call has returned yet, whether or not an affected storage is still alive,
+//!   and regards the others as reported with it. The storages keep theirs.
+//! - A bounds check that failed on operands that were already invalid is not a
+//!   failure of its own.
 //!
 //! What can be decided without waiting, such as a buffer that cannot be
 //! allocated, is an error of the call itself. A device that is lost fails every
@@ -358,9 +361,8 @@ pub(crate) trait BackendOps: Send + Sync {
     fn transfer_out(&self, x: View<'_>) -> Result<CpuStorage>;
 
     /// Block until every operation previously submitted on this device has
-    /// completed, then report a failure of the device itself, such as a command
-    /// buffer it could not run. A failure that belongs to a tensor is not one of
-    /// those: see [`settle`](BackendOps::settle).
+    /// completed, then report the first deferred failure that no call has
+    /// returned yet, and only once.
     ///
     /// This is the seam behind
     /// [`Device::synchronize`](crate::Device::synchronize). A backend that
@@ -380,6 +382,12 @@ pub(crate) trait BackendOps: Send + Sync {
     /// dtype and shape (the public `contiguous()` and the copy branch of
     /// `reshape`).
     fn copy_strided(&self, x: View<'_>) -> Result<Storage>;
+
+    /// What reading `x` would report, as far as that is known already. Never
+    /// waits, so `Ok` does not mean that `x` is valid.
+    fn known_failure(&self, _x: &Storage) -> Result<()> {
+        Ok(())
+    }
 
     /// `value` such that reading it also reports any deferred failure that
     /// reading `source` would, or `None` if it already does. For a value whose
@@ -672,9 +680,39 @@ pub(crate) fn for_each_test_device(test: impl Fn(Device)) {
     }
 }
 
+thread_local! {
+    static PUBLIC_OP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f`, which computes the public operation `op` from others, so that a
+/// bounds check it leaves for later will name `op`. An error it returns has to be
+/// renamed as well.
+pub(crate) fn on_behalf_of<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
+    let outer = PUBLIC_OP.replace(Some(op));
+    let value = f();
+    PUBLIC_OP.set(outer);
+    value
+}
+
+/// The operation a bounds check of the kernel `op` is reported as.
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    all(feature = "wgpu", not(target_arch = "wasm32"))
+))]
+fn public_op(op: &'static str) -> &'static str {
+    PUBLIC_OP.get().unwrap_or(op)
+}
+
 /// Failures for a test to inject into an accelerator's context, which has to be
 /// one of its own.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "wgpu", not(target_arch = "wasm32"))
+    )
+))]
 pub(crate) mod faults {
     use std::sync::Mutex;
 

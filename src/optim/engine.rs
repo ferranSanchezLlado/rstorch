@@ -739,7 +739,11 @@ impl<R: Rule> Engine<R> {
     }
 }
 
-/// Require a float parameter with a gradient that matches it.
+/// Require a float parameter with a gradient that matches it, neither of which
+/// is known to be invalid.
+///
+/// That does not wait for the device. A step on a bad batch can still go through,
+/// but then the next ones are refused, from when the device has got that far.
 fn check_gradient(op: &'static str, path: &str, param: &Param, grads: &Grads) -> Result<()> {
     let value = param.value();
     if !value.dtype().is_float() {
@@ -752,6 +756,7 @@ fn check_gradient(op: &'static str, path: &str, param: &Param, grads: &Grads) ->
             ),
         });
     }
+    value.known_failure()?;
     // Validate only the stored gradient metadata. The public `wrt` accessor
     // intentionally narrows reduced-precision gradients for callers; the
     // optimizer must not perform that conversion only to widen the value again
@@ -787,6 +792,7 @@ fn check_buffers<R: Rule>(
         if buffer.dims() != value.dims() {
             return Err(Error::shape_mismatch(op, value.dims(), buffer.dims()));
         }
+        buffer.known_failure()?;
     }
     Ok(())
 }

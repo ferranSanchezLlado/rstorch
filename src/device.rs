@@ -82,7 +82,8 @@ impl Device {
     /// appear to have produced its tensors — Metal and WGPU accumulate encoded
     /// work in one command buffer and submit it in batches. This is the explicit
     /// flush for the cases where the waiting *is* the point rather than a side
-    /// effect of reading values back, such as timing a kernel.
+    /// effect of reading values back: timing a kernel, or forcing a deferred
+    /// error to surface now.
     ///
     /// Per backend:
     ///
@@ -101,33 +102,42 @@ impl Device {
     /// # Errors
     ///
     /// Returns [`Error::Backend`](crate::Error::Backend) if the device cannot
-    /// be reached or could not run the drained work. On Metal the device can go
-    /// on after that, and it is reported here once; a lost device fails every
-    /// call.
+    /// be reached or could not run the drained work, and
+    /// [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for an index
+    /// out of range that it came across, as explained below. Either is the first
+    /// failure that no call has returned yet, wherever on the device it
+    /// happened and whether or not its result still exists. It is returned here
+    /// once, and any others found by then are regarded as reported with it. A
+    /// lost device fails every call.
     ///
     /// # Deferred failures
     ///
-    /// An index out of range in an `index_select`, `gather`, embedding or
-    /// `cross_entropy` is *not* reported here. The accelerators find it while
-    /// they run, so the call succeeds and the failure belongs to its result, on
-    /// every one of them alike:
+    /// The accelerators find an index out of range in an `index_select`,
+    /// `gather`, embedding or `cross_entropy` while they run, so the call
+    /// succeeds and the failure belongs to its result, on every one of them
+    /// alike:
     ///
     /// - Every read of that tensor, and of any tensor computed from it, returns
-    ///   the same [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds),
-    ///   as often as it is read: `to_vec`, `to_scalar`, `item`, `to_device`,
-    ///   [`Tensor::realize`](crate::Tensor::realize), or saving it, which fails
-    ///   before the file is touched.
-    /// - Other tensors on the device are unaffected, and dropping the failed one
-    ///   unread is silent.
+    ///   the same error, as often as it is read: `to_vec`, `to_scalar`, `item`,
+    ///   `to_device`, [`Tensor::realize`](crate::Tensor::realize), or saving it,
+    ///   which fails before the file is touched.
+    /// - No other tensor on the device is affected.
     ///
     /// The CPU looks at the indices first and fails the call itself.
     ///
-    /// An optimizer step does not wait for the device, so it goes through with a
-    /// failed gradient, and everything it updated then fails to read. To
-    /// recover, restore the model *and* the optimizer (`load_state`, or a new
-    /// one): momentum and Adam's moments came from the same gradient, and would
-    /// pass the failure back to a restored model at the next step. Reading or
-    /// realizing the loss before the step keeps a bad batch out on every device.
+    /// An optimizer step does not wait for the device. It refuses a gradient, a
+    /// parameter or a moment that is *known* to be invalid, and then changes
+    /// nothing, but a step on a bad batch usually comes too early for that and
+    /// goes through. A loop that never reads anything back is stopped at a later
+    /// step, once the device has got that far: typically a few steps on Metal,
+    /// and up to about 256 indexed operations on CUDA and WGPU. Realizing the
+    /// loss before the step keeps a bad batch out on every device, at the price
+    /// of waiting for it.
+    ///
+    /// To recover from a step that went through, restore the model *and* the
+    /// optimizer (`load_state`, or a new one): momentum and Adam's moments came
+    /// from the same gradient, and would pass the failure back to a restored
+    /// model.
     ///
     /// # Examples
     ///

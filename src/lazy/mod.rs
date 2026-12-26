@@ -33,23 +33,30 @@ pub(crate) fn enabled() -> bool {
     switch::enabled()
 }
 
-/// Realize pending roots and synchronize only devices touched by them.
+/// Realize pending roots and wait for the devices touched by them.
 ///
 /// A pending tensor can outlive the guard that created it, so realization does
 /// not depend on the current thread-local switch. If every root is already
 /// backed by ordinary storage, this is a no-op; enabling fusion must not turn
 /// an otherwise asynchronous backend path into an unconditional synchronize.
+///
+/// Having waited, it reports a root that turned out to be invalid.
 pub(crate) fn flush_tensors(tensors: &[&crate::tensor::Tensor]) -> Result<()> {
     let mut devices = HashSet::new();
+    let mut roots = Vec::new();
     for tensor in tensors {
-        if !tensor.storage().is_pending() {
-            continue;
+        if tensor.storage().is_pending() {
+            roots.push((tensor.device(), tensor.storage().ready()?));
         }
-        tensor.storage().ready()?;
-        devices.insert(tensor.device());
     }
-    for device in devices {
-        device.synchronize()?;
+    for (device, root) in roots {
+        let backend = crate::backend::dispatch::backend(device);
+        // The first wait settles everything submitted so far.
+        if devices.insert(device) {
+            backend.settle(root)?;
+        } else {
+            backend.known_failure(root)?;
+        }
     }
     Ok(())
 }

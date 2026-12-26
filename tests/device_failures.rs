@@ -6,6 +6,8 @@
 //! Failures of the device itself cannot be caused from here. The backends' own
 //! tests inject them.
 
+use std::sync::{Mutex, PoisonError};
+
 use rstorch::nn::Embedding;
 use rstorch::persist::{Limits, LoadOptions, load_checkpoint, save_checkpoint};
 use rstorch::prelude::*;
@@ -20,20 +22,28 @@ mod metal;
 #[path = "common/wgpu.rs"]
 mod wgpu;
 
-/// Run one contract on the CPU and every accelerator of this build.
+/// Run one contract on the CPU and every accelerator of this build. One at a
+/// time, because `Device::synchronize` reports for everyone using the device.
 fn on_each_device(contract: impl Fn(&Device) -> Result<()>) -> Result<()> {
-    contract(&Device::Cpu)?;
+    static DEVICES: Mutex<()> = Mutex::new(());
+    let _turn = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
+    // An earlier contract may leave failures that nothing has returned.
+    let contract = |device: Device| {
+        let _ = device.synchronize();
+        contract(&device)
+    };
+    contract(Device::Cpu)?;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if metal::available() {
-        contract(&Device::Metal(0))?;
+        contract(Device::Metal(0))?;
     }
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     if cuda::available() {
-        contract(&Device::Cuda(0))?;
+        contract(Device::Cuda(0))?;
     }
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
     if wgpu::available() {
-        contract(&Device::Wgpu(0))?;
+        contract(Device::Wgpu(0))?;
     }
     Ok(())
 }
@@ -174,8 +184,8 @@ fn the_first_failed_operand_is_the_one_reported() -> Result<()> {
     })
 }
 
-/// Nothing else notices: not what was computed before or after, not from the
-/// same operands, and not the device.
+/// No other tensor notices: not one computed before or after, nor from the same
+/// operands.
 #[test]
 fn unrelated_results_are_unaffected() -> Result<()> {
     on_each_device(|device| {
@@ -188,24 +198,152 @@ fn unrelated_results_are_unaffected() -> Result<()> {
             assert_eq!(before.to_vec::<f32>()?, want);
             assert_eq!(after.to_vec::<f32>()?, [3.0, 4.0, 5.0]);
             after.realize()?;
-            device.synchronize()?;
         }
         assert_eq!(bad_index(device, "index_select", failed), 5);
+        // A read has returned it, so it is not news any more.
         device.synchronize()?;
         assert_eq!(x.sum_all()?.item()?, 66.0);
         Ok(())
     })
 }
 
+/// `Device::synchronize` returns a failure that nothing has returned yet, once,
+/// and even if nothing is left that could be read.
 #[test]
-fn dropping_an_unread_failure_is_silent() -> Result<()> {
+fn a_flush_reports_what_no_read_has() -> Result<()> {
     on_each_device(|device| {
         let x = table(device);
-        for _ in 0..300 {
-            drop(x.index_select(0, &ids(&[5], device)));
+        if device.is_cpu() {
+            return device.synchronize();
         }
-        device.synchronize()?;
-        assert_eq!(x.sum_all()?.item()?, 66.0);
+        for keep in [true, false] {
+            let failed = x.index_select(0, &ids(&[0, 5], device))?;
+            let derived = failed.add_scalar(1.0)?;
+            let kept = keep.then_some(derived);
+            drop(failed);
+            // Of two, the first.
+            drop(x.gather(0, &Tensor::full([1, 1], 8.0, DType::I64, device)?)?);
+            let flushed = device.synchronize();
+            assert!(
+                matches!(flushed, Err(Error::IndexOutOfBounds { index: 5, .. })),
+                "{device}, kept {keep}: {flushed:?}"
+            );
+            device.synchronize()?;
+            if let Some(kept) = kept {
+                assert_eq!(bad_index(device, "index_select", Ok(kept.clone())), 5);
+                // Nor is what was computed from it since a new failure.
+                drop(kept.neg()?);
+            }
+            device.synchronize()?;
+            assert_eq!(x.sum_all()?.item()?, 66.0);
+        }
+        // Many of them, on their way for longer than one flush.
+        for _ in 0..600 {
+            drop(x.index_select(0, &ids(&[5], device))?);
+        }
+        assert!(device.synchronize().is_err());
+        device.synchronize()
+    })
+}
+
+/// A bad batch in a loop that never reads anything back.
+#[test]
+fn training_without_reading_stops_after_a_bad_batch() -> Result<()> {
+    const BAD_STEP: usize = 5;
+    on_each_device(|device| {
+        for flush in [true, false] {
+            let mut model = Embedding::new(4, 3, device, &mut Rng::seed(1))?;
+            let mut optimizer = Adam::new(0.01);
+            let labels = ids(&[0, 1, 2], device);
+            let (good, bad) = (ids(&[0, 1, 2], device), ids(&[0, 9, 2], device));
+            let mut step = |at: usize| -> Result<()> {
+                let batch = if at == BAD_STEP { &bad } else { &good };
+                let loss = model.forward(batch, Mode::TRAIN)?.cross_entropy(&labels)?;
+                optimizer.step(&mut model, loss.into_backward()?)?;
+                if flush { device.synchronize() } else { Ok(()) }
+            };
+            let (stopped, error) = (0..2_000)
+                .find_map(|at| step(at).err().map(|error| (at, error)))
+                .unwrap_or_else(|| panic!("{device} trained on"));
+            assert!(
+                matches!(error, Error::IndexOutOfBounds { index: 9, .. }),
+                "{device}: {error}"
+            );
+            assert!(stopped >= BAD_STEP, "{device}: {stopped}");
+            if flush || device.is_cpu() {
+                assert_eq!(stopped, BAD_STEP, "{device}");
+            }
+            eprintln!("{device}, flush {flush}: stopped at step {stopped}");
+            // Nothing is left over for whoever comes next.
+            device.synchronize()?;
+        }
+        Ok(())
+    })
+}
+
+/// The step that is refused changes nothing: not the parameters, the moments, or
+/// the step count.
+#[test]
+fn a_step_on_a_known_failure_changes_nothing() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let mut model = Embedding::new(4, 3, device, &mut Rng::seed(1))?;
+        let mut optimizer = Adam::new(0.01);
+        let start = model.state_dict()?.get("weight").unwrap().to_vec::<f32>()?;
+        let loss = model.forward(&ids(&[9], device), Mode::TRAIN)?.sum_all()?;
+        let grads = loss.backward()?;
+        model.for_each_param(&mut |_, weight| {
+            assert!(grads.wrt(weight)?.realize().is_err());
+            Ok(())
+        })?;
+        assert!(optimizer.step(&mut model, grads).is_err());
+        assert_eq!(optimizer.steps(), 0);
+        assert_eq!(
+            model.state_dict()?.get("weight").unwrap().to_vec::<f32>()?,
+            start
+        );
+        Ok(())
+    })
+}
+
+/// A class label is found by a `gather` the caller knows nothing of.
+#[test]
+fn a_bad_label_is_reported_as_the_loss_that_was_asked_for() -> Result<()> {
+    on_each_device(|device| {
+        let logits = Tensor::ones([2, 3], DType::F32, device)?;
+        let labels = ids(&[0, 3], device);
+        for (result, op) in [
+            (logits.cross_entropy(&labels), "cross_entropy"),
+            (
+                logits.cross_entropy_ignore_index(&labels, -1),
+                "cross_entropy_ignore_index",
+            ),
+            (logits.gather(1, &labels.reshape([2, 1])?), "gather"),
+        ] {
+            let error = result.and_then(|x| x.realize()).unwrap_err();
+            let want = format!("{op}: index 3 out of bounds for axis 1 of size 3");
+            assert_eq!(error.to_string(), want, "{device}");
+        }
+        Ok(())
+    })
+}
+
+/// The root of a deferred expression is waited for before the backward pass.
+#[test]
+fn backward_from_a_deferred_root_reports_a_bad_index() -> Result<()> {
+    on_each_device(|device| {
+        let _fusion = rstorch::lazy::set_fusion(true);
+        let x = table(device).traced()?;
+        let loss = x
+            .index_select(0, &ids(&[7], device))
+            .and_then(|y| y.reshape([3])?.narrow(0, 0, 1)?.exp()?.add_scalar(1.0));
+        let result = loss.and_then(|loss| loss.backward().map(drop));
+        assert!(
+            matches!(result, Err(Error::IndexOutOfBounds { index: 7, .. })),
+            "{device}: {result:?}"
+        );
         Ok(())
     })
 }
@@ -240,9 +378,9 @@ fn a_save_of_a_failed_tensor_leaves_the_file_as_it_was() -> Result<()> {
     outcome
 }
 
-/// An optimizer step does not wait for the device either, so on an accelerator it
-/// goes through. The parameters then carry the failure, and asking for the loss
-/// first avoids that.
+/// An optimizer step does not wait for the device, so on an accelerator it may go
+/// through. The parameters then carry the failure, and asking for the loss first
+/// avoids that.
 #[test]
 fn a_step_on_a_bad_batch_is_never_mistaken_for_training() -> Result<()> {
     on_each_device(|device| {
@@ -275,13 +413,10 @@ fn a_step_on_a_bad_batch_is_never_mistaken_for_training() -> Result<()> {
         if device.is_cpu() {
             assert!(unchecked.is_err());
         } else {
-            unchecked?;
+            // Unless the device happened to have got that far.
+            let applied = unchecked.is_ok();
             for _ in 0..2 {
-                let read = weight(&model);
-                assert!(matches!(
-                    read,
-                    Err(Error::IndexOutOfBounds { index: 9, .. })
-                ));
+                assert_eq!(weight(&model).is_err(), applied, "{device}");
             }
             model.load_state_dict(&good)?;
         }

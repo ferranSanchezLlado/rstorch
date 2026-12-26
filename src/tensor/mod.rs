@@ -962,7 +962,8 @@ impl Tensor {
     /// index out of range in anything it was computed from, which the
     /// accelerators only find out while running (see
     /// [`Device::synchronize`](crate::Device::synchronize)). Although the wait is
-    /// device-wide, what went wrong elsewhere on the device is not reported.
+    /// device-wide, what went wrong elsewhere on the device is left to
+    /// `Device::synchronize`.
     ///
     /// # Examples
     ///
@@ -978,6 +979,12 @@ impl Tensor {
     pub fn realize(&self) -> Result<()> {
         let storage = self.storage().ready()?;
         dispatch::backend(self.device()).settle(storage)
+    }
+
+    /// What reading this tensor would report, as far as that is known already.
+    /// Never waits for the device, nor realizes a deferred expression.
+    pub(crate) fn known_failure(&self) -> Result<()> {
+        dispatch::backend(self.device()).known_failure(self.storage())
     }
 
     /// Move to `device`. A differentiable op: the backward pass moves the

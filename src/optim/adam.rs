@@ -466,6 +466,9 @@ impl Adam {
     ///   does not match its parameter, and
     ///   [`Error::InvalidArg`](crate::Error::InvalidArg) if a parameter is not a
     ///   float tensor or the module visits one parameter twice.
+    /// - The deferred failure of an accelerator behind a gradient, a parameter or
+    ///   this optimizer's state, if it is known already. The step does not wait
+    ///   to find out: see [`Device::synchronize`](crate::Device::synchronize).
     pub fn step(&mut self, model: &mut dyn Module, grads: Grads) -> Result<()> {
         self.engine.step(model, grads)
     }

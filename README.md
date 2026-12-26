@@ -190,14 +190,19 @@ The accelerators run asynchronously, so an index out of range in
 has returned. On all of them the error then belongs to the result: every read of
 it, or of anything computed from it, returns the same `Error::IndexOutOfBounds`,
 however often it is read. That includes `Tensor::realize`, `to_device` and saving
-a checkpoint, which leaves the file alone. Other tensors are unaffected, dropping
-the result is silent, and `Device::synchronize` does not report it. An optimizer
-step does not wait, so a bad batch leaves parameters that fail to read; realize
-the loss before the step to keep it out. On the CPU the call itself fails.
+a checkpoint, which leaves the file alone. Other tensors are unaffected.
+`Device::synchronize` returns, once, an error that no other call has returned
+yet. On the CPU the call itself fails.
+
+An optimizer step does not wait for the device. It refuses to update from what is
+already known to be invalid, so a loop that never reads its loss is stopped some
+steps after a bad batch, with parameters that have to be restored. To keep the
+batch out, call `loss.realize()?` before the step, which waits.
 
 A device that runs out of memory fails the call that needed it, or on Metal the
 result that was being computed, with an `Error::Backend`, and can be used again.
-Once a device is lost, every call fails.
+Once a device is lost, every call fails. With `panic = "abort"`, losing a WGPU
+device aborts the process, because wgpu itself panics.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU

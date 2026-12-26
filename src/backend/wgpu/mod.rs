@@ -65,6 +65,7 @@ pub(crate) struct WgpuStorage {
 
 type Validation = validation::Validation<::wgpu::Buffer>;
 type Validations = validation::Validations<::wgpu::Buffer>;
+type Ledger = validation::Ledger<::wgpu::Buffer>;
 
 struct Context {
     ordinal: usize,
@@ -92,6 +93,7 @@ struct Context {
     /// Every kernel binds whole buffers, so one binding bounds a tensor. The
     /// name of the limit that is reached first comes with it.
     max_tensor_bytes: (u64, &'static str),
+    ledger: Ledger,
     /// Why the device can no longer compute, once it cannot.
     lost: Arc<OnceLock<String>>,
     dummy: Arc<::wgpu::Buffer>,
@@ -373,6 +375,7 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
         allocation_fault: Fault::default(),
         params,
         max_tensor_bytes,
+        ledger: Ledger::default(),
         lost,
         dummy: Arc::new(dummy),
         status: Arc::new(status),
@@ -416,9 +419,10 @@ impl WgpuStorage {
         self.len
     }
 
-    /// The first failed bounds check behind this storage, of those read so far.
+    /// Report the first bounds check behind this storage that is known to have
+    /// failed.
     fn check(&self) -> Result<()> {
-        self.validations.iter().try_for_each(|check| check.check())
+        validation::report(&self.validations)
     }
 }
 
@@ -601,7 +605,6 @@ impl Context {
         // Held across the allocation below on purpose: releasing it early
         // would let two callers race past the reuse check and each allocate
         // a fresh buffer instead of one reusing the other's.
-        #[allow(clippy::significant_drop_tightening)]
         let mut buffers = lock_cache(&self.buffers);
         let entries = buffers.entry(size).or_default();
         if let Some(buffer) = entries.iter().find(|buffer| Arc::strong_count(buffer) == 1) {
@@ -610,27 +613,43 @@ impl Context {
         let usage = ::wgpu::BufferUsages::STORAGE
             | ::wgpu::BufferUsages::COPY_SRC
             | ::wgpu::BufferUsages::COPY_DST;
-        let buffer = match self.create_buffer(op, size, usage)? {
-            Some(buffer) => buffer,
-            None => {
-                // What is cached but idle may be all that is missing.
-                for entries in buffers.values_mut() {
-                    entries.retain(|buffer| Arc::strong_count(buffer) > 1);
-                }
-                self.new_buffer(op, size, usage)?
-            }
-        };
-        let buffer = Arc::new(buffer);
+        let mut buffer = self.create_buffer(op, size, usage)?;
+        if buffer.is_none() {
+            drop(buffers);
+            buffer = Some(self.reclaim_for(op, size, usage)?);
+            buffers = lock_cache(&self.buffers);
+        }
+        let buffer = Arc::new(buffer.expect("reclaiming fails without one"));
         buffers.entry(size).or_default().push(Arc::clone(&buffer));
         Ok(buffer)
     }
 
+    /// A buffer outside the pool. The caller holds none of the context's locks.
     fn new_buffer(
         &self,
         op: &'static str,
         size: u64,
         usage: ::wgpu::BufferUsages,
     ) -> Result<::wgpu::Buffer> {
+        match self.create_buffer(op, size, usage)? {
+            Some(buffer) => Ok(buffer),
+            None => self.reclaim_for(op, size, usage),
+        }
+    }
+
+    /// Try again after running out of memory. What is cached but idle may be all
+    /// that is missing, and work in flight holds on to buffers until it is done.
+    fn reclaim_for(
+        &self,
+        op: &'static str,
+        size: u64,
+        usage: ::wgpu::BufferUsages,
+    ) -> Result<::wgpu::Buffer> {
+        for entries in lock_cache(&self.buffers).values_mut() {
+            entries.retain(|buffer| Arc::strong_count(buffer) > 1);
+        }
+        lock_cache(&self.readbacks).clear();
+        self.wait(op)?;
         self.create_buffer(op, size, usage)?
             .ok_or_else(|| Error::Backend {
                 op,
@@ -791,17 +810,22 @@ impl Context {
         if indexed {
             self.record("first_bad_index", &bind_group, params, 1)?;
         }
-        let mut sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
-        let own = validation.map(|buffer| {
+        let sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
+        let mut validations = self.depend_on(&sources)?;
+        if let Some(buffer) = validation {
             // The kernel's name without its dtype is the operation's.
             let op = entry
                 .strip_prefix("f16_")
                 .or_else(|| entry.strip_prefix("i64_"))
                 .unwrap_or(entry);
-            Validation::new(buffer, op, params[2] as usize, params[3] as usize)
-        });
-        sources.extend(&own);
-        let validations = self.depend_on(&sources)?;
+            let (axis, bound) = (params[2] as usize, params[3] as usize);
+            let own = Validation::new(buffer, op, axis, bound, &validations);
+            let due = self.ledger.watch(&own);
+            validations = self.depend_on(&[&validations, &Arc::new(vec![own])])?;
+            if due {
+                self.read(&self.dummy, 0)?;
+            }
+        }
         Ok(WgpuStorage {
             buffer: output,
             dtype: output_dtype,
@@ -812,9 +836,7 @@ impl Context {
     }
 
     fn depend_on(&self, sources: &[&Validations]) -> Result<Validations> {
-        merge_validations(sources, |pending| {
-            self.read(pending, &self.dummy, 0).map(drop)
-        })
+        merge_validations(sources, || self.read(&self.dummy, 0).map(drop))
     }
 
     /// Adds one dispatch to the open batch, submitting the batch once full and
@@ -897,16 +919,8 @@ impl Context {
 
     /// Settles the verdicts in `validations` that are still unread and returns
     /// the first `bytes` bytes of `source`, all in one round trip.
-    fn read(
-        &self,
-        validations: &[Arc<Validation>],
-        source: &::wgpu::Buffer,
-        bytes: usize,
-    ) -> Result<Vec<u8>> {
-        let unread: Vec<_> = validations
-            .iter()
-            .filter(|validation| validation.verdict.get().is_none())
-            .collect();
+    fn read(&self, source: &::wgpu::Buffer, bytes: usize) -> Result<Vec<u8>> {
+        let unread = self.ledger.unread();
         let data_at = unread.len() * STATUS_BYTES;
         let requested = (data_at + bytes).next_multiple_of(4) as u64;
         if requested == 0 {
@@ -915,8 +929,8 @@ impl Context {
             return Ok(Vec::new());
         }
         if requested > self.device.limits().max_buffer_size && !unread.is_empty() && bytes != 0 {
-            self.read(validations, source, 0)?;
-            return self.read(validations, source, bytes);
+            self.read(source, 0)?;
+            return self.read(source, bytes);
         }
         // Out of the pool for the whole read and back only once unmapped: after
         // a failure it may still be mapped, so then it is dropped.
@@ -960,6 +974,7 @@ impl Context {
             }
             mapped[data_at..data_at + bytes].to_vec()
         };
+        self.ledger.settle();
         staging.unmap();
         self.return_staging(staging);
         Ok(result)
@@ -1011,7 +1026,7 @@ impl Context {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.check_device()?;
         // wgpu panics if the device is lost during the wait. It holds none of
-        // its locks by then.
+        // its locks by then. Nothing can be done about it under `panic = "abort"`.
         let polled = catch_unwind(AssertUnwindSafe(|| {
             self.device.poll(::wgpu::PollType::Wait)
         }));
@@ -1647,7 +1662,6 @@ impl BackendOps for WgpuBackend {
             }
         };
         let bytes = dense.context.read(
-            &dense.validations,
             &dense.buffer,
             dense.len * element_bytes(dense.dtype).unwrap(),
         )?;
@@ -1684,15 +1698,24 @@ impl BackendOps for WgpuBackend {
 
     /// Submit the open batch and wait for the adapter's queue to empty.
     fn synchronize(&self) -> Result<()> {
-        context(self.ordinal)?.wait("synchronize")
+        let context = context(self.ordinal)?;
+        context.read(&context.dummy, 0)?;
+        context.ledger.report()
     }
 
     fn settle(&self, x: &Storage) -> Result<()> {
         let Storage::Wgpu(x) = x else {
             return self.synchronize();
         };
-        x.context.read(&x.validations, &x.context.dummy, 0)?;
+        x.context.read(&x.context.dummy, 0)?;
         x.check()
+    }
+
+    fn known_failure(&self, x: &Storage) -> Result<()> {
+        match x {
+            Storage::Wgpu(x) => x.check(),
+            _ => Ok(()),
+        }
     }
 
     fn copy_strided(&self, x: View<'_>) -> Result<Storage> {
