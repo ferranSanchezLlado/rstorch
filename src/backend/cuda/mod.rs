@@ -1076,11 +1076,14 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
     })
 }
 
-/// The threads across a block of the `gemm` kernels for `n` columns, and down one. A
-/// thread computes 8 by 8 outputs. Blocks of 64 by 128 outputs, or 64 by 64 of a
-/// narrow product, were the fastest or close to it for every shape on a GTX 1080.
-fn gemm_block(n: u64) -> (u64, u64) {
-    (if n > 64 { 16 } else { 8 }, 8)
+/// The threads across a block of the `gemm` kernels, and down one. A thread computes 8
+/// by 8 outputs. Blocks of 64 by 128 outputs, or 64 by 64 of a narrow product, were the
+/// fastest or close to it for nearly every shape on a GTX 1080. Of products with up to
+/// 32 rows they compute half for nothing, which costs time once there are enough blocks
+/// to fill the GPU; with fewer, the threads are needed to read the operands.
+fn gemm_block(m: u64, n: u64, layers: u64) -> (u64, u64) {
+    let short = m <= 32 && layers.saturating_mul(n.div_ceil(128)) >= 32;
+    (if n > 64 { 16 } else { 8 }, if short { 4 } else { 8 })
 }
 
 /// The grid of the `gemm` kernels for `layers` products of `m` by `n`, or `None` if it
@@ -1088,7 +1091,7 @@ fn gemm_block(n: u64) -> (u64, u64) {
 fn gemm_config(m: u64, n: u64, layers: u64) -> Option<LaunchConfig> {
     const MAX_GRID: [u64; 3] = [i32::MAX as u64, 65_535, 65_535];
 
-    let (x, y) = gemm_block(n);
+    let (x, y) = gemm_block(m, n, layers);
     let grid = [n.div_ceil(8 * x), m.div_ceil(8 * y), layers];
     if grid
         .iter()

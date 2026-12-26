@@ -200,6 +200,7 @@ NUMERIC_KERNELS(i64,i64,i64,to_i64,from_i64,INT_ADD,INT_SUB,INT_MUL,INT_DIV)
 // shared memory for every four multiply-adds, which is what a GPU of this kind can do
 // at once. A block is 8 by 8 or 8 by 16 threads: the more it computes the more it
 // shares, but its registers have to leave room for two others on the same GPU core.
+// Four threads down do for up to 32 rows.
 //
 // Terms are added in order of their depth, each with one rounding, starting from what
 // `out` holds if `resume` is set. So a result does not depend on the size of a block,
@@ -212,20 +213,24 @@ static __device__ __forceinline__ void narrow(float* to, float v) { *to = v; }
 
 // What a thread is to pack of one operand. A tile is `size` rows of `lhs`, or columns
 // of `rhs`, by GEMM_DEPTH; the thread takes element `line`, `depth` and those that
-// follow by `line_step` and `depth_step`, `count` in all, which is 8 or 16. There are
-// as many threads as `size` or twice that, so one of the steps is zero.
-// With `along` the threads of a warp are neighbours in depth, and otherwise on
-// neighbouring lines, whichever lie next to each other in memory.
+// follow by `line_step` and `depth_step`, `count` in all, which is a multiple of 8.
+// One of the steps is zero. With `along` the threads of a warp are neighbours in
+// depth, and otherwise on neighbouring lines, whichever lie next to each other in
+// memory. In a block with fewer threads than lines, each then has several `parts`.
 struct Share {
     u32 line, depth, line_step, depth_step, count;
-    __device__ __forceinline__ Share(bool along, u32 size) {
+    __device__ __forceinline__ Share(bool along, u32 size, u32 part) {
         const u32 threads = blockDim.x * blockDim.y, thread = threadIdx.y * blockDim.x + threadIdx.x;
         const u32 shift = 31 - __clz(size);
-        line = along ? thread / GEMM_DEPTH : thread & (size - 1);
+        line = along ? thread / GEMM_DEPTH : (thread & (size - 1)) + part * threads;
         depth = along ? thread % GEMM_DEPTH : thread >> shift;
         line_step = along ? threads / GEMM_DEPTH : 0;
-        depth_step = along ? 0 : threads >> shift;
-        count = size * GEMM_DEPTH / threads;
+        depth_step = along ? 0 : max(threads >> shift, 1u);
+        count = along ? size * GEMM_DEPTH / threads : GEMM_DEPTH / depth_step;
+    }
+    static __device__ __forceinline__ u32 parts(bool along, u32 size) {
+        const u32 threads = blockDim.x * blockDim.y;
+        return along || threads >= size ? 1 : size / threads;
     }
 };
 
@@ -301,15 +306,20 @@ template <typename TYPE>
 struct Matrices {
     const TYPE *lhs, *rhs;
     u32 lhs_row, lhs_depth, rhs_depth, rhs_col;
-    Share lhs_share, rhs_share;
     __device__ __forceinline__ Matrices(const TYPE* a, const TYPE* b, const u64* p)
-        : lhs(a), rhs(b), lhs_row(p[5]), lhs_depth(p[6]), rhs_depth(p[7]), rhs_col(p[8]),
-          lhs_share(lhs_depth == 1, blockDim.y * GEMM_EDGE), rhs_share(rhs_col != 1, blockDim.x * GEMM_EDGE) {}
+        : lhs(a), rhs(b), lhs_row(p[5]), lhs_depth(p[6]), rhs_depth(p[7]), rhs_col(p[8]) {}
     __device__ __forceinline__ void pack_tiles(float* left, float* right, u32 row, u32 m, u32 q, u32 k, u32 col, u32 n) const {
-        pack(left, lhs_share, lhs, (row + lhs_share.line) * lhs_row + (q + lhs_share.depth) * lhs_depth,
-             lhs_share.line_step * lhs_row + lhs_share.depth_step * lhs_depth, inside(lhs_share, m - min(m, row), k - q));
-        pack(right, rhs_share, rhs, (col + rhs_share.line) * rhs_col + (q + rhs_share.depth) * rhs_depth,
-             rhs_share.line_step * rhs_col + rhs_share.depth_step * rhs_depth, inside(rhs_share, n - min(n, col), k - q));
+        const u32 height = blockDim.y * GEMM_EDGE, width = blockDim.x * GEMM_EDGE;
+        for (u32 part = 0; part < Share::parts(lhs_depth == 1, height); ++part) {
+            const Share share(lhs_depth == 1, height, part);
+            pack(left, share, lhs, (row + share.line) * lhs_row + (q + share.depth) * lhs_depth,
+                 share.line_step * lhs_row + share.depth_step * lhs_depth, inside(share, m - min(m, row), k - q));
+        }
+        for (u32 part = 0; part < Share::parts(rhs_col != 1, width); ++part) {
+            const Share share(rhs_col != 1, width, part);
+            pack(right, share, rhs, (col + share.line) * rhs_col + (q + share.depth) * rhs_depth,
+                 share.line_step * rhs_col + share.depth_step * rhs_depth, inside(share, n - min(n, col), k - q));
+        }
     }
 };
 #define GEMM_KERNEL(TYPE, NAME) \
@@ -453,8 +463,7 @@ struct Unfolded {
     const ConvProduct& p;
     int4 *cols, *depths;
     u32 first, thread;
-    bool strided;
-    Share lhs_share, rhs_share;
+    bool strided, next;
 
     __device__ __forceinline__ int4 place(u32 outer, int y, int x) const {
         const u32 at = strided ? outer : outer + (u32)y * p.rhs_y + (u32)x * p.rhs_x;
@@ -463,13 +472,12 @@ struct Unfolded {
 
     // `next` is whether neighbours in depth are neighbours in the image, as they are
     // for the weight gradient, and otherwise columns are.
-    __device__ __forceinline__ Unfolded(const TYPE* a, const TYPE* b, const ConvProduct& plan, int4* c, int4* d, u32 from, u32 col, bool next)
+    __device__ __forceinline__ Unfolded(const TYPE* a, const TYPE* b, const ConvProduct& plan, int4* c, int4* d, u32 from, u32 col, bool along)
         : lhs(a), rhs(b), p(plan), cols(c), depths(d), first(from), thread(threadIdx.y * blockDim.x + threadIdx.x),
-          strided(plan.divisor[0] != 1 || plan.divisor[1] != 1),
-          lhs_share(true, blockDim.y * GEMM_EDGE), rhs_share(next, blockDim.x * GEMM_EDGE) {
-        if (thread < blockDim.x * GEMM_EDGE) {
-            const u32 at = col + thread, area = p.col_grid[0] * p.col_grid[1], outer = at / area, rest = at - outer * area;
-            cols[thread] = place(outer * p.rhs_col, p.origin[0] + (int)(rest / p.col_grid[1]) * p.col_step[0],
+          strided(plan.divisor[0] != 1 || plan.divisor[1] != 1), next(along) {
+        for (u32 c = thread; c < blockDim.x * GEMM_EDGE; c += blockDim.x * blockDim.y) {
+            const u32 at = col + c, area = p.col_grid[0] * p.col_grid[1], outer = at / area, rest = at - outer * area;
+            cols[c] = place(outer * p.rhs_col, p.origin[0] + (int)(rest / p.col_grid[1]) * p.col_step[0],
                                  p.origin[1] + (int)(rest % p.col_grid[1]) * p.col_step[1]);
         }
     }
@@ -483,17 +491,24 @@ struct Unfolded {
             depths[thread] = depth;
         }
         __syncthreads();
-        pack(left, lhs_share, lhs, (row + lhs_share.line) * p.lhs_row + (u32)depths[lhs_share.depth].w,
-             lhs_share.line_step * p.lhs_row, inside(lhs_share, m - min(m, row), k - q));
-        const u32 count = inside(rhs_share, n - min(n, col), k - q);
-        u32 slot = rhs_share.depth * GEMM_SPAN + rhs_share.line;
-        const u32 slot_step = rhs_share.depth_step * GEMM_SPAN + rhs_share.line_step;
-        for (u32 done = 0; done < rhs_share.count; done += 8) {
+        const Share share(true, blockDim.y * GEMM_EDGE, 0);
+        pack(left, share, lhs, (row + share.line) * p.lhs_row + (u32)depths[share.depth].w,
+             share.line_step * p.lhs_row, inside(share, m - min(m, row), k - q));
+        for (u32 part = 0; part < Share::parts(next, blockDim.x * GEMM_EDGE); ++part)
+            unfold(right, Share(next, blockDim.x * GEMM_EDGE, part), n - min(n, col), k - q);
+    }
+
+    // What `pack` does, for `rhs`.
+    __device__ __forceinline__ void unfold(float* tile, const Share& share, u32 lines, u32 left) const {
+        const u32 count = inside(share, lines, left);
+        u32 slot = share.depth * GEMM_SPAN + share.line;
+        const u32 slot_step = share.depth_step * GEMM_SPAN + share.line_step;
+        for (u32 done = 0; done < share.count; done += 8) {
             float value[8];
 #pragma unroll
             for (u32 i = 0; i < 8; ++i) {
-                const int4 c = cols[rhs_share.line + (done + i) * rhs_share.line_step];
-                const int4 d = depths[rhs_share.depth + (done + i) * rhs_share.depth_step];
+                const int4 c = cols[share.line + (done + i) * share.line_step];
+                const int4 d = depths[share.depth + (done + i) * share.depth_step];
                 int y = c.y + d.y, x = c.z + d.z;
                 u32 at = (u32)c.x + (u32)d.x;
                 bool in = done + i < count;
@@ -509,7 +524,7 @@ struct Unfolded {
             }
 #pragma unroll
             for (u32 i = 0; i < 8; ++i) {
-                right[slot] = value[i];
+                tile[slot] = value[i];
                 slot += slot_step;
             }
         }

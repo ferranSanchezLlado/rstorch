@@ -640,3 +640,56 @@ fn idle_buffers_are_reused_in_order_and_bounded() {
     drop(Tensor::ones([1 << 20], DType::F32, &device).unwrap());
     assert_eq!(held(), 0, "larger than all that may be kept");
 }
+
+/// Enough products of few rows for blocks of half the height, on both sides of every
+/// edge of a block, and as many convolutions.
+#[test]
+fn short_blocks_match_the_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    const MANY: usize = 40;
+    let run = |device: &Device, dtype: DType, [m, k, n]: [usize; 3], turned: bool| {
+        assert_eq!(gemm_block(m as u64, n as u64, MANY as u64).1 == 4, m <= 32);
+        let lhs = small_integers(dtype, &[MANY, k, m], device).transpose(1, 2);
+        let mut rhs = small_integers(dtype, &[k, n], device);
+        if turned {
+            let turned = small_integers(dtype, &[n, k], device).transpose(0, 1);
+            rhs = turned.unwrap();
+        }
+        let product = lhs.unwrap().matmul(&rhs).unwrap();
+        product
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+    };
+    for dtype in [DType::F32, DType::F16] {
+        for m in [1, 8, 31, 32, 33] {
+            for [k, n] in [[15, 63], [16, 64], [17, 65], [33, 128], [48, 129]] {
+                for turned in [false, true] {
+                    let size = [m, k, n];
+                    assert_eq!(
+                        run(&Device::Cpu, dtype, size, turned),
+                        run(&CUDA, dtype, size, turned),
+                        "{dtype} {size:?} turned {turned}"
+                    );
+                }
+            }
+        }
+    }
+    for filters in [16, 32, 33] {
+        let run = |device: &Device| {
+            let x = small_integers(DType::F32, &[MANY, 3, 11, 13], device);
+            let w = small_integers(DType::F32, &[filters, 3, 3, 3], device);
+            let (x, w) = (x.traced().unwrap(), w.traced().unwrap());
+            let y = x.conv2d(&w, (1, 1), (1, 1), (1, 1)).unwrap();
+            let grads = y.sum_all().unwrap().backward().unwrap();
+            [
+                y,
+                grads.wrt_input(&x).unwrap(),
+                grads.wrt_input(&w).unwrap(),
+            ]
+            .map(|x| x.to_vec::<f32>().unwrap())
+        };
+        assert_eq!(run(&Device::Cpu), run(&CUDA), "{filters} filters");
+    }
+}
