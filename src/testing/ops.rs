@@ -13,7 +13,7 @@
 //!   inputs and six of cotangents. This is what holds an operation to the
 //!   crate's rule for them: compute wide, narrow once;
 //! - zeros, infinities and NaN in every dtype;
-//! - Metal and WGPU against the CPU, where the feature and a device are there;
+//! - Metal, CUDA and WGPU against the CPU, where the feature and a device are there;
 //! - an operand that comes from an index out of range, which those only find out
 //!   later: the output and every gradient have to report it, also where they or
 //!   the operand have no elements.
@@ -588,7 +588,8 @@ fn table() -> Vec<Entry> {
             &[&[2, 3], &[4, 3], &[4, 2]],
             |x| nn::scaled_dot_product_attention(&x[0], &x[1], &x[2], None),
         )
-        .composite(1.0, 16.0),
+        .composite(1.0, 16.0)
+        .cancels("one row's weights are nearly one-hot, where a softmax's gradient cancels"),
         on(
             "scaled_dot_product_attention, masked",
             &[&[2, 3, 4], &[2, 3, 4], &[2, 3, 4]],
@@ -689,7 +690,8 @@ fn table() -> Vec<Entry> {
                 Tensor::cat(&[&next.h, &next.c], 1)
             })
         })
-        .composite(5.0, 8.0),
+        .composite(5.0, 8.0)
+        .cancels("a saturated gate's gradient magnifies the rounding of what it is a gate of"),
         on("GruCell", &[&[2, 3], &[2, 2]], |x| {
             let build = |rng: &mut Rng| nn::GruCell::new(3, 2, &CPU, rng);
             layer(&x[0], build, |l| l.step(&x[0], Some(&x[1]), Mode::TRAIN))
@@ -1215,7 +1217,11 @@ fn zeros_infinities_and_nan_mean_the_same_in_every_dtype() {
 /// on ones with an infinity or a NaN in the first operand. A device rounds less exactly than the CPU,
 /// and what is left of terms that cancel can be small, so all of it is measured
 /// against the largest element. An entry in `unsupported` has to be refused.
-#[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu"))]
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    feature = "wgpu"
+))]
 fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
     let dtypes: Vec<DType> = [DType::F32, DType::F16]
         .into_iter()
@@ -1284,7 +1290,11 @@ fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
 /// - Any dtype but `F32`, and what is not in the table: comparisons, `argmax`,
 ///   `one_hot` and the like, `func`, optimizers, the typed tensors, and rules a
 ///   caller writes. `tests/device_failures.rs` has some of them.
-#[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu"))]
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    feature = "wgpu"
+))]
 fn a_failed_operand_fails_the_result(device: Device, unsupported: &[&str]) {
     let without_elements = Cell::new(0);
     let spoiled_ids = Cell::new(0);
@@ -1355,7 +1365,11 @@ fn a_failed_operand_fails_the_result(device: Device, unsupported: &[&str]) {
 }
 
 /// Require that whatever `entry` makes of `inputs` reports the bad `index`, twice.
-#[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu"))]
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    feature = "wgpu"
+))]
 fn fails(entry: &Entry, inputs: &[Tensor], index: i64) -> std::result::Result<(), String> {
     let verify = |what: &str, result: std::result::Result<Tensor, String>| {
         for _ in 0..2 {
@@ -1398,6 +1412,16 @@ fn a_failed_operand_fails_every_operation_on_metal() {
     }
 }
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn a_failed_operand_fails_every_operation_on_cuda() {
+    use crate::backend::cuda::tests::{SPOILED, hardware_lane};
+    if let Some(_lane) = hardware_lane() {
+        let _ = SPOILED.synchronize();
+        a_failed_operand_fails_the_result(SPOILED, &["sort", "topk"]);
+    }
+}
+
 #[cfg(feature = "wgpu")]
 #[test]
 fn a_failed_operand_fails_every_operation_on_wgpu() {
@@ -1411,6 +1435,14 @@ fn a_failed_operand_fails_every_operation_on_wgpu() {
 fn metal_matches_the_cpu() {
     if std::env::var_os("RSTORCH_SKIP_METAL_TESTS").is_none() {
         matches_the_cpu(Device::Metal(0), &[1.0, 300.0], &[]);
+    }
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn cuda_matches_the_cpu() {
+    if let Some(_lane) = crate::backend::cuda::tests::hardware_lane() {
+        matches_the_cpu(Device::Cuda(0), &[1.0, 300.0], &["sort", "topk"]);
     }
 }
 
