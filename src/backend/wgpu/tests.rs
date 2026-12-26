@@ -1417,3 +1417,39 @@ fn a_lost_device_fails_every_call() -> Result<()> {
     assert_eq!(other.to_vec::<f32>()?, [1.0, 1.0]);
     Ok(())
 }
+
+/// Checks do not add up while there is no memory to read them with, and one that
+/// belongs to a call that failed is not reported by another.
+#[test]
+fn unread_checks_stay_bounded_when_they_cannot_be_read() -> Result<()> {
+    if !adapter_available() {
+        return Ok(());
+    }
+    let device = Device::Wgpu(PRIVATE_ORDINAL + 5);
+    let context = context(PRIVATE_ORDINAL + 5)?;
+    let mut kept = Vec::new();
+    while context.ledger.unread().len() < MAX_PENDING_VALIDATIONS - 1 {
+        kept.push(selected_on(device, 1));
+    }
+    let x = crate::Tensor::ones([3], DType::F32, &device)?;
+    let bad = crate::Tensor::from_vec(vec![7i64], [1], &device)?;
+    let good = crate::Tensor::from_vec(vec![0i64], [1], &device)?;
+    for round in 0..8 {
+        // An idle output, so that the status buffer is the next to be created.
+        drop(crate::Tensor::zeros([1], DType::F32, &device)?);
+        lock_cache(&context.readbacks).clear();
+        context
+            .allocation_fault
+            .arm(usize::from(round < 4), usize::MAX);
+        let picked = x.index_select(0, &bad);
+        context.allocation_fault.disarm();
+        assert!(context.ledger.unread().len() <= MAX_PENDING_VALIDATIONS);
+        // One that did get through answers for itself.
+        if let Ok(picked) = picked {
+            assert_eq!(bad_index(picked.to_vec()), 7);
+        }
+    }
+    device.synchronize()?;
+    assert_eq!(x.index_select(0, &good)?.to_vec::<f32>()?, [1.0]);
+    Ok(())
+}

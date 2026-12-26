@@ -8,7 +8,8 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use rstorch::nn::Embedding;
+use rstorch::CrossEntropyOptions;
+use rstorch::nn::{Embedding, Linear};
 use rstorch::persist::{Limits, LoadOptions, load_checkpoint, save_checkpoint};
 use rstorch::prelude::*;
 
@@ -46,6 +47,13 @@ fn on_each_device(contract: impl Fn(&Device) -> Result<()>) -> Result<()> {
         contract(Device::Wgpu(0))?;
     }
     Ok(())
+}
+
+/// Whether a read that finds nothing wrong with its own tensor reports what else
+/// went wrong on the device, like `Device::synchronize`. Version 1 promises it for
+/// Metal and CUDA.
+fn reads_report_for(device: &Device) -> bool {
+    matches!(device.to_string().split(':').next(), Some("metal" | "cuda"))
 }
 
 /// Everything that lets a value leave the device, or says whether it could.
@@ -184,25 +192,72 @@ fn the_first_failed_operand_is_the_one_reported() -> Result<()> {
     })
 }
 
-/// No other tensor notices: not one computed before or after, nor from the same
-/// operands.
+/// No other tensor is affected: not one computed before or after, nor from the
+/// same operands. A read of one can be what a bad index is reported by, once.
 #[test]
 fn unrelated_results_are_unaffected() -> Result<()> {
     on_each_device(|device| {
-        let x = table(device);
-        let before = x.add_scalar(1.0)?;
-        let failed = x.index_select(0, &ids(&[5], device));
-        let after = x.index_select(0, &ids(&[1], device))?;
-        let want: Vec<f32> = (1..13).map(|v| v as f32).collect();
-        for _ in 0..2 {
-            assert_eq!(before.to_vec::<f32>()?, want);
-            assert_eq!(after.to_vec::<f32>()?, [3.0, 4.0, 5.0]);
-            after.realize()?;
+        type Read = fn(&Tensor) -> Result<()>;
+        let fences: [Read; 4] = [
+            |x| x.realize(),
+            |x| x.to_vec::<f32>().map(drop),
+            |x| x.narrow(0, 0, 1)?.sum_all()?.item().map(drop),
+            |x| x.to_device(&Device::Cpu)?.to_vec::<f32>().map(drop),
+        ];
+        for read in fences {
+            let x = table(device);
+            let before = x.add_scalar(1.0)?;
+            let failed = x.index_select(0, &ids(&[5], device));
+            let after = x.index_select(0, &ids(&[1], device))?;
+            let first = read(&before);
+            if reads_report_for(device) {
+                assert!(
+                    matches!(first, Err(Error::IndexOutOfBounds { index: 5, .. })),
+                    "{device}: {first:?}"
+                );
+            } else {
+                first?;
+            }
+            let want: Vec<f32> = (1..13).map(|v| v as f32).collect();
+            for _ in 0..2 {
+                assert_eq!(before.to_vec::<f32>()?, want);
+                assert_eq!(after.to_vec::<f32>()?, [3.0, 4.0, 5.0]);
+                after.realize()?;
+            }
+            // Reported or not, it stays with its tensor.
+            assert_eq!(bad_index(device, "index_select", failed), 5);
+            // A read has returned it, so it is not news any more.
+            device.synchronize()?;
+            assert_eq!(x.sum_all()?.item()?, 66.0);
         }
-        assert_eq!(bad_index(device, "index_select", failed), 5);
-        // A read has returned it, so it is not news any more.
+        Ok(())
+    })
+}
+
+/// A read returns its own tensor's failure first, and an earlier one of another
+/// is still to be reported.
+#[test]
+fn a_failed_tensor_reports_its_own_failure_before_others() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let x = table(device);
+        let (first, second) = (
+            x.index_select(0, &ids(&[5], device))?,
+            x.index_select(0, &ids(&[6], device))?,
+        );
+        assert_eq!(bad_index_once(&second), 6);
+        let next = match reads_report_for(device) {
+            true => x.realize(),
+            false => device.synchronize(),
+        };
+        assert!(
+            matches!(next, Err(Error::IndexOutOfBounds { index: 5, .. })),
+            "{next:?}"
+        );
         device.synchronize()?;
-        assert_eq!(x.sum_all()?.item()?, 66.0);
+        assert_eq!((bad_index_once(&first), bad_index_once(&second)), (5, 6));
         Ok(())
     })
 }
@@ -439,13 +494,225 @@ fn threads_only_see_their_own_failures() -> Result<()> {
                         if thread % 2 == 0 {
                             assert_eq!(bad_index(device, "index_select", picked), bad, "{round}");
                         } else {
+                            // It may be this read that another thread's bad
+                            // index is reported by, but its values are its own.
+                            let picked = picked.unwrap();
+                            let values = loop {
+                                match picked.to_vec::<f32>() {
+                                    Ok(values) => break values,
+                                    Err(Error::IndexOutOfBounds { index: 100.., .. })
+                                        if reads_report_for(device) => {}
+                                    Err(error) => panic!("{device}: {error}"),
+                                }
+                            };
                             let want = [0.0, 1.0, 2.0, 9.0, 10.0, 11.0];
-                            assert_eq!(picked.unwrap().to_vec::<f32>().unwrap(), want, "{round}");
+                            assert_eq!(values, want, "{round}");
                         }
                     }
                 });
             }
         });
         Ok(())
+    })
+}
+
+/// The device is always a few steps behind, wherever in them its command buffers
+/// begin and end. What it has found must catch up with the parameters anyway.
+#[test]
+fn training_without_reading_stops_however_the_steps_are_laid_out() -> Result<()> {
+    on_each_device(|device| {
+        for negations in 0..3 {
+            for before in 0..8 {
+                let mut model = Embedding::new(1, 1, device, &mut Rng::seed(1))?;
+                let mut optimizer = Sgd::new(0.01);
+                let one = Tensor::ones([1], DType::F32, device)?;
+                for _ in 0..before {
+                    drop(one.neg()?);
+                }
+                let (bad, good) = (ids(&[8], device), ids(&[0], device));
+                let mut step = |at: usize| -> Result<()> {
+                    let batch = if at == 0 { &bad } else { &good };
+                    let mut loss = model.forward(batch, Mode::TRAIN)?;
+                    for _ in 0..negations {
+                        loss = loss.neg()?;
+                    }
+                    optimizer.step(&mut model, loss.reshape(())?.into_backward()?)
+                };
+                let stopped = (0..512).find_map(|at| step(at).err());
+                assert!(
+                    matches!(stopped, Some(Error::IndexOutOfBounds { index: 8, .. })),
+                    "{device}, {negations} negations after {before}: {stopped:?}"
+                );
+                let _ = device.synchronize();
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Results without elements are made without running anything, but still come
+/// from their operands.
+#[test]
+fn an_empty_product_of_a_failed_operand_fails() -> Result<()> {
+    on_each_device(|device| {
+        let ones = Tensor::ones([1, 1], DType::F32, device)?;
+        let empty = |bad: i64| -> Result<Tensor> {
+            let x = Tensor::ones([1], DType::F32, device)?;
+            let picked = x.index_select(0, &ids(&[bad], device))?;
+            picked.reshape([1, 1])?.narrow(0, 0, 0)
+        };
+        let left = empty(5).and_then(|e| e.matmul(&ones));
+        assert_eq!(bad_index(device, "empty @ ones", left), 5);
+        let right = empty(6).and_then(|e| ones.matmul(&e.transpose(0, 1)?));
+        assert_eq!(bad_index(device, "ones @ empty", right), 6);
+        let both = empty(5).and_then(|a| a.matmul(&empty(6)?.transpose(0, 1)?));
+        assert_eq!(bad_index(device, "empty @ empty", both), 5);
+        for (first, second) in [(11, 12), (12, 11)] {
+            let cat = empty(first).and_then(|a| Tensor::cat(&[&a, &empty(second)?], 0));
+            assert_eq!(bad_index(device, "cat", cat), first);
+        }
+        Ok(())
+    })
+}
+
+/// However many there are, a flush only succeeds once each has been returned.
+#[test]
+fn no_number_of_failures_makes_a_flush_succeed() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let x = table(device);
+        for count in [65, 1_500] {
+            let failed = (0..count)
+                .map(|i| x.index_select(0, &ids(&[100 + i], device)))
+                .collect::<Result<Vec<_>>>()?;
+            let last = failed.last().unwrap();
+            for (i, one) in failed[..failed.len() - 1].iter().enumerate() {
+                assert_eq!(bad_index_once(one), 100 + i as i64, "{device}");
+            }
+            let flushed = device.synchronize();
+            assert!(
+                flushed.is_err(),
+                "{device}: the last of {count} was forgotten"
+            );
+            assert_eq!(bad_index_once(last), 99 + count);
+            device.synchronize()?;
+
+            // All at once, and none of them comes back.
+            let failed = (0..count)
+                .map(|i| x.index_select(0, &ids(&[100 + i], device)))
+                .collect::<Result<Vec<_>>>()?;
+            let flushed = device.synchronize();
+            assert!(
+                matches!(flushed, Err(Error::IndexOutOfBounds { index: 100, .. })),
+                "{device}: {flushed:?}"
+            );
+            device.synchronize()?;
+            drop(failed.last().unwrap().neg()?);
+            device.synchronize()?;
+        }
+        Ok(())
+    })
+}
+
+fn bad_index_once(x: &Tensor) -> i64 {
+    match x.to_vec::<f32>() {
+        Err(Error::IndexOutOfBounds { index, .. }) => index,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A deferred expression keeps its wrapper once it has been realized, and what is
+/// known of it with it.
+#[test]
+fn a_step_refuses_a_realized_expression_that_failed() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let mut model = Embedding::new(4, 3, device, &mut Rng::seed(1))?;
+        let mut optimizer = Sgd::new(0.1);
+        let loss = model.forward(&ids(&[9], device), Mode::TRAIN)?.sum_all()?;
+        let grads = loss.backward()?;
+        let scaled = {
+            let _fusion = rstorch::lazy::set_fusion(true);
+            grads.scale(0.5)?
+        };
+        model.for_each_param(&mut |_, weight| {
+            assert!(scaled.wrt(weight)?.realize().is_err());
+            Ok(())
+        })?;
+        assert!(optimizer.step(&mut model, scaled).is_err(), "{device}");
+        assert_eq!(optimizer.steps(), 0);
+
+        let spoiled = {
+            let _fusion = rstorch::lazy::set_fusion(true);
+            let picked = table(device).index_select(0, &ids(&[9, 0, 0, 0], device))?;
+            picked.mul_scalar(2.0)?
+        };
+        assert!(spoiled.realize().is_err());
+        model.for_each_param_mut(&mut |_, weight| weight.set(spoiled.clone()))?;
+        let grads = model
+            .forward(&ids(&[1], device), Mode::TRAIN)?
+            .sum_all()?
+            .backward()?;
+        assert!(optimizer.step(&mut model, grads).is_err(), "{device}");
+        assert_eq!(optimizer.steps(), 0);
+        Ok(())
+    })
+}
+
+/// A step that has something worse to say has not told anyone about the index.
+#[test]
+fn a_failure_the_step_did_not_return_is_still_to_be_reported() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let mut layer = Linear::new(3, 4, device, &mut Rng::seed(1))?;
+        let spoiled = table(device).index_select(0, &ids(&[0, 1, 2, 9], device))?;
+        let healthy = layer.state_dict()?.get("weight").unwrap().clone();
+        let x = Tensor::ones([1, 3], DType::F32, device)?;
+        let grads = layer.forward(&x, Mode::TRAIN)?.sum_all()?.backward()?;
+        layer.for_each_param_mut(&mut |path, param| match path {
+            "weight" => param.set(spoiled.reshape(healthy.dims().to_vec())?),
+            _ => Ok(()),
+        })?;
+        let mut optimizer =
+            Sgd::new(0.1).group(|path| path == "bias", |group| group.lr_scale(-1.0));
+        // Settle it without being given it: this read has an error of its own.
+        let other = table(device).index_select(0, &ids(&[8], device))?;
+        assert_eq!(bad_index_once(&other), 8);
+        let refused = optimizer.step(&mut layer, grads);
+        assert!(
+            matches!(refused, Err(Error::InvalidArg { .. })),
+            "{refused:?}"
+        );
+        let flushed = device.synchronize();
+        assert!(
+            matches!(flushed, Err(Error::IndexOutOfBounds { index: 9, .. })),
+            "{device}: {flushed:?}"
+        );
+        Ok(())
+    })
+}
+
+/// Class weights are looked up by label as well, but it is one bad label.
+#[test]
+fn a_weighted_loss_reports_a_bad_label_once() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let logits = Tensor::ones([2, 2], DType::F32, device)?;
+        let weights = Tensor::ones([2], DType::F32, device)?;
+        let options = CrossEntropyOptions::new().with_class_weights(weights);
+        let loss = logits.cross_entropy_with(&ids(&[0, 7], device), &options)?;
+        assert!(matches!(
+            loss.item(),
+            Err(Error::IndexOutOfBounds { index: 7, .. })
+        ));
+        device.synchronize()
     })
 }

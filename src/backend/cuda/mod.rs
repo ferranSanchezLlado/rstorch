@@ -11,6 +11,7 @@ use cudarc::nvrtc::Ptx;
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
+    deferred::Deferred,
     validation::{self, merge_validations},
 };
 use crate::device::Device;
@@ -32,6 +33,11 @@ struct Context {
     functions: Mutex<HashMap<String, CudaFunction>>,
     ledger: Ledger,
 }
+
+/// Whether reading a tensor that is fine reports what else went wrong on the
+/// device, as `Device::synchronize` does. Version 1 of the crate promises that, so
+/// only another major version may turn it off.
+const READS_REPORT_FOR_THE_DEVICE: bool = true;
 
 /// The status is a flag that an index was out of range, and that index.
 type Validation = validation::Validation<CudaSlice<i64>>;
@@ -58,11 +64,6 @@ impl Context {
             .map_err(|error| backend_error("cuda_kernel", error))?;
         functions.insert(name.to_owned(), function.clone());
         Ok(function)
-    }
-
-    /// The checks behind a result of `sources`.
-    fn depend_on(&self, sources: &[&Validations]) -> Result<Validations> {
-        merge_validations(sources, || self.read_verdicts())
     }
 
     /// Wait for the stream to drain and settle every bounds check.
@@ -117,14 +118,18 @@ impl CudaStorage {
         self.len
     }
 
-    /// Report the first bounds check behind this storage that is known to have
-    /// failed.
+    /// Report what was found out by a read of this storage: the first bounds
+    /// check behind it that failed, or else the first one of the device.
     fn check(&self) -> Result<()> {
-        validation::report(&self.validations)
+        validation::report(&self.validations)?;
+        if READS_REPORT_FOR_THE_DEVICE {
+            return self.context.ledger.report_first();
+        }
+        Ok(())
     }
 
     /// This result of an indexing kernel, with the check of its own indices.
-    fn checked_by(mut self, own: IndexCheck) -> Result<CudaStorage> {
+    fn checked_by(mut self, own: IndexCheck) -> CudaStorage {
         let IndexCheck {
             status,
             op,
@@ -133,12 +138,9 @@ impl CudaStorage {
         } = own;
         let context = Arc::clone(&self.context);
         let own = Validation::new(status, op, axis, bound, &self.validations);
-        let due = context.ledger.watch(&own);
-        self.validations = context.depend_on(&[&self.validations, &Arc::new(vec![own])])?;
-        if due {
-            context.read_verdicts()?;
-        }
-        Ok(self)
+        context.ledger.watch(&own);
+        self.validations = merge_validations(&[&self.validations, &Arc::new(vec![own])]);
+        self
     }
 }
 
@@ -268,7 +270,7 @@ fn finish(
         dtype,
         len,
         context: Arc::clone(context),
-        validations: context.depend_on(&sources)?,
+        validations: merge_validations(&sources),
     })
 }
 
@@ -548,6 +550,9 @@ fn validate_indices(
     axis: usize,
     bound: usize,
 ) -> Result<IndexCheck> {
+    if context.ledger.is_full() {
+        context.read_verdicts()?;
+    }
     let input = storage(op, context.ordinal, indices)?;
     let layout = device_layout(context, indices.layout())?;
     let (len, bound64, slot) = (indices.layout().num_elements() as u64, bound as u64, 0u64);
@@ -1220,19 +1225,21 @@ impl BackendOps for CudaBackend {
     fn synchronize(&self) -> Result<()> {
         let context = self.context()?;
         context.wait()?;
-        context.ledger.report()
+        context.ledger.report_first()
     }
 
     fn settle(&self, x: &Storage) -> Result<()> {
         self.context()?.wait()?;
-        self.known_failure(x)
-    }
-
-    fn known_failure(&self, x: &Storage) -> Result<()> {
         match x {
             Storage::Cuda(x) => x.check(),
             _ => Ok(()),
         }
+    }
+
+    fn known_failure(&self, x: &Storage) -> Option<Arc<dyn Deferred>> {
+        let Storage::Cuda(x) = x else { return None };
+        let failure = validation::known_failure(&x.validations)?;
+        Some(Arc::clone(failure) as Arc<dyn Deferred>)
     }
 
     fn inherit_checks(&self, value: &Storage, source: &Storage) -> Result<Option<Storage>> {
@@ -1255,7 +1262,7 @@ impl BackendOps for CudaBackend {
         }
         let checks = [&source.validations, &value.validations];
         Ok(Some(Storage::Cuda(CudaStorage {
-            validations: value.context.depend_on(&checks)?,
+            validations: merge_validations(&checks),
             ..value.clone()
         })))
     }
@@ -1333,9 +1340,7 @@ impl BackendOps for CudaBackend {
             &len64, &contiguous
         )?;
         // The rest of the destination still depends on what was written before.
-        output.validations = input
-            .context
-            .depend_on(&[&output.validations, &input.validations])?;
+        output.validations = merge_validations(&[&output.validations, &input.validations]);
         Ok(())
     }
 
@@ -1747,7 +1752,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict)?,
+            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict),
         ))
     }
 
@@ -1852,7 +1857,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict)?,
+            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict),
         ))
     }
 
@@ -1897,7 +1902,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict)?,
+            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict),
         ))
     }
 
@@ -1989,7 +1994,7 @@ impl BackendOps for CudaBackend {
             )?;
         }
         Ok(Storage::Cuda(
-            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict)?,
+            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict),
         ))
     }
 

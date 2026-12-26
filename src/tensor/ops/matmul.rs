@@ -146,11 +146,11 @@ fn product(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     same_dtype("matmul", lhs, rhs)?;
     let layout = Layout::contiguous(output_shape(lhs, rhs)?)?;
     let backend = dispatch::backend(lhs.device());
-    let storage = if layout.num_elements() == 0 {
-        backend.full(0, lhs.dtype(), 0.0)?
-    } else {
-        backend.matmul(lhs.ready_view()?, rhs.ready_view()?)?
-    };
+    if layout.num_elements() == 0 {
+        let empty = Tensor::from_parts(backend.full(0, lhs.dtype(), 0.0)?, layout);
+        return empty.inheriting_all_checks(&[lhs, rhs]);
+    }
+    let storage = backend.matmul(lhs.ready_view()?, rhs.ready_view()?)?;
     Ok(Tensor::from_parts(storage, layout))
 }
 

@@ -1,6 +1,7 @@
 //! Apple Metal backend: ordinal-scoped shared contexts and ordered async
 //! command encoding.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Deref;
@@ -24,7 +25,9 @@ use objc2_metal::{
 use crate::backend::faults::Fault;
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
-    View, conv_geometry::Conv2dGeometry,
+    View,
+    conv_geometry::Conv2dGeometry,
+    deferred::{self, Deferred, PublicCall, Reported, Unreported},
 };
 use crate::device::Device;
 use crate::dtype::DType;
@@ -153,22 +156,40 @@ pub(crate) struct MetalStorage {
     health: Health,
 }
 
-/// Why a storage is invalid: set once the command buffers behind it have
-/// finished and one of them failed, or found an index out of range. It is never
-/// cleared, so every read of the storage reports the same failure.
-///
-/// Whoever reads it must first have [`drain`]ed the queue, because until then
-/// an unset one only means that nothing is known yet.
-type Health = Arc<OnceLock<Failure>>;
+/// What is known to be wrong with a storage.
+type Health = Arc<Condition>;
+
+#[derive(Default)]
+struct Condition {
+    /// Why the storage is invalid: set once the command buffers behind it have
+    /// finished and one of them failed, or found an index out of range. It is
+    /// never cleared, so every read of the storage reports the same failure.
+    ///
+    /// Whoever reads it must first have [`drain`]ed the queue, because until then
+    /// an unset one only means that nothing is known yet.
+    failure: OnceLock<Failure>,
+    /// A failure that is known to be behind the storage although its own command
+    /// buffer is not done: `failure` will be set, to this or to one of an earlier
+    /// operand. See [`Submission::foresee`].
+    foreseen: OnceLock<Failure>,
+}
+
+impl Condition {
+    /// What is wrong, as far as that can be told without waiting.
+    fn known(&self) -> Option<&Failure> {
+        self.failure.get().or_else(|| self.foreseen.get())
+    }
+}
 
 /// A deferred error, shared by all the storages it spoiled.
 type Failure = Arc<Cause>;
 
 struct Cause {
     reason: Reason,
-    /// Whether a caller has been given it, which leaves nothing for
-    /// `Device::synchronize` to say.
-    reported: AtomicBool,
+    reported: Reported,
+    /// Whether it has spoiled a result yet. The first time is when it becomes
+    /// something for `Device::synchronize` to report.
+    spoiled: AtomicBool,
 }
 
 enum Reason {
@@ -182,20 +203,17 @@ enum Reason {
 }
 
 impl Cause {
-    fn new(reason: Reason) -> Failure {
+    fn new(reason: Reason, reported: Reported) -> Failure {
         Arc::new(Cause {
             reason,
-            reported: AtomicBool::new(false),
+            reported,
+            spoiled: AtomicBool::new(false),
         })
     }
+}
 
-    fn is_reported(&self) -> bool {
-        self.reported.load(Ordering::Relaxed)
-    }
-
-    /// The error to return to the caller.
-    fn report(&self) -> Error {
-        self.reported.store(true, Ordering::Relaxed);
+impl Deferred for Cause {
+    fn error(&self) -> Error {
         match self.reason {
             Reason::Index {
                 op,
@@ -214,7 +232,16 @@ impl Cause {
             },
         }
     }
+
+    fn reported(&self) -> &Reported {
+        &self.reported
+    }
 }
+
+/// Whether reading a tensor that is fine reports what else went wrong on the
+/// device, as `Device::synchronize` does. Version 1 of the crate promises that, so
+/// only another major version may turn it off.
+const READS_REPORT_FOR_THE_DEVICE: bool = true;
 
 struct Context {
     ordinal: usize,
@@ -249,11 +276,21 @@ struct Context {
 /// that fails is only known to have failed once it is done, too.
 ///
 /// So each command buffer keeps a journal of its bounds checks and of which
-/// result was computed from which. When it has completed, [`settle`] marks the
-/// results that are invalid and whatever was computed from them. Command buffers
-/// are settled in submission order, so a failure reaches later ones through the
-/// journal of each. That costs no synchronization: completed buffers are settled
-/// while the next ones are encoded, and the rest at the next host boundary.
+/// result depends on which. When it has completed, [`settle`] marks the results
+/// that are invalid and whatever depends on them. Command buffers are settled in
+/// submission order, so a failure reaches later ones through the journal of each.
+/// That costs no synchronization: completed buffers are settled while the next
+/// ones are encoded, and the rest at the next host boundary.
+///
+/// A result computed in a loop can be ahead of the settled command buffers
+/// forever, although a failure behind it was found long ago. Each failure is
+/// therefore also [foreseen](Submission::foresee) for all that is outstanding when
+/// it is found, and from then on passed along as operations are encoded.
+///
+/// The other backends have a storage carry the checks of all its ancestors
+/// instead. Here every command buffer can fail on its own, so that would be a set
+/// of command buffers as well, merged for every operand of every operation. An
+/// entry in a journal costs two reference counts.
 ///
 /// The shaders skip a bad index themselves, so this is never a memory-safety
 /// question, only a reporting one.
@@ -262,8 +299,8 @@ struct Submission {
     open: Option<OpenBuffer>,
     pending: VecDeque<PendingBuffer>,
     /// What `Device::synchronize` has to report: the failures that spoiled a
-    /// result, whether or not that is still alive, in the order they were found.
-    failures: Vec<Failure>,
+    /// result, whether or not that is still alive.
+    failures: Unreported<Cause>,
 }
 
 struct OpenBuffer {
@@ -288,14 +325,37 @@ struct Journal {
     /// [`NO_FAILURE`].
     status: Option<Arc<MetalBuffer>>,
     checks: Vec<Check>,
-    /// `(source, result)` for every operand of every dispatch, in program
-    /// order. The first failure to reach a result is the one it keeps.
-    edges: Vec<(Health, Health)>,
+    /// What depends on what, in program order. The first failure to reach a
+    /// result is the one it keeps.
+    edges: Vec<Edge>,
+}
+
+struct Edge {
+    source: Health,
+    result: Health,
+    /// Whether this command buffer computes `result` from `source`, so that the
+    /// result is lost with it. Otherwise it only takes over what is wrong with
+    /// the source.
+    computed: bool,
+}
+
+impl Journal {
+    fn depend(&mut self, source: &Health, result: &Health, computed: bool) {
+        if let Some(failure) = source.known() {
+            let _ = result.foreseen.set(Arc::clone(failure));
+        }
+        self.edges.push(Edge {
+            source: Arc::clone(source),
+            result: Arc::clone(result),
+            computed,
+        });
+    }
 }
 
 /// An encoded bounds check.
 struct Check {
     op: &'static str,
+    reported: Reported,
     axis: usize,
     bound: usize,
     /// The checked indices. Holding the buffer keeps the allocator from
@@ -305,9 +365,6 @@ struct Check {
     verdict: Health,
 }
 
-/// Unreported failures to remember. More only add up in a program that asks for
-/// none of them, and it is told about the first.
-const MAX_FAILURES: usize = 64;
 /// Edges an open command buffer may hold before it is committed whatever it
 /// computes: results without elements add some, but no dispatch.
 const MAX_EDGES: usize = 64 * COMMIT_THRESHOLD;
@@ -411,12 +468,16 @@ impl MetalStorage {
         self.len
     }
 
-    /// The failure this storage is invalid for, if any. Only conclusive once the
-    /// queue is [`drain`]ed.
-    fn check(&self) -> Result<()> {
-        self.health
-            .get()
-            .map_or(Ok(()), |failure| Err(failure.report()))
+    /// Report what was found out by a read of this storage, for which the queue
+    /// was [`drain`]ed: its own failure, or else the first one of the device.
+    fn check(&self, mut drained: MutexGuard<'_, Submission>) -> Result<()> {
+        if let Some(failure) = self.health.failure.get() {
+            return Err(deferred::report(&**failure));
+        }
+        if READS_REPORT_FOR_THE_DEVICE {
+            return drained.failures.report_first();
+        }
+        Ok(())
     }
 }
 
@@ -563,7 +624,7 @@ impl Context {
             let edges = open.journal.edges.iter().rev().take(LATEST);
             edges
                 .into_iter()
-                .any(|(from, to)| Arc::ptr_eq(from, source) && Arc::ptr_eq(to, result))
+                .any(|edge| Arc::ptr_eq(&edge.source, source) && Arc::ptr_eq(&edge.result, result))
         })
     }
 
@@ -571,8 +632,7 @@ impl Context {
     /// does not follow from the operands of a dispatch.
     ///
     /// Everything encoded so far is in the newest command buffer or an earlier
-    /// one, so its journal settles the pairs late enough. If that one command
-    /// buffer fails, so do they, needed or not.
+    /// one, so its journal settles the pairs late enough.
     fn link<const N: usize>(&self, pairs: [(&Health, &Health); N]) {
         let mut submission = lock(&self.submission);
         let Submission {
@@ -585,8 +645,9 @@ impl Context {
             None => pending.back_mut().map(|pending| &mut pending.journal),
         };
         if let Some(journal) = journal {
-            let pairs = pairs.map(|(source, result)| (Arc::clone(source), Arc::clone(result)));
-            journal.edges.extend(pairs);
+            for (source, result) in pairs {
+                journal.depend(source, result, false);
+            }
             if journal.edges.len() >= MAX_EDGES {
                 autoreleasepool(|_| {
                     commit_open(self, &mut submission);
@@ -595,39 +656,38 @@ impl Context {
             }
         } else {
             for (source, result) in pairs {
-                pass_on(source.get(), result, failures);
+                pass_on(source.failure.get(), result, failures);
             }
         }
     }
 }
 
-/// Mark `result` as spoiled by `failure`, unless it already is by another. The
-/// first result a failure spoils is what makes it one to report: a bounds check
-/// that only failed because its operands had is not.
-fn pass_on(failure: Option<&Failure>, result: &Health, failures: &mut Vec<Failure>) {
+/// Mark `result` as spoiled by `failure`, unless it already is by another. A
+/// failure is one to report from the first result it spoils: a bounds check that
+/// only failed because its operands had never does.
+fn pass_on(failure: Option<&Failure>, result: &Health, failures: &mut Unreported<Cause>) {
     let Some(failure) = failure else {
         return;
     };
-    let spoiled = result.set(Arc::clone(failure)).is_ok();
-    if !spoiled || failure.is_reported() || failures.iter().any(|f| Arc::ptr_eq(f, failure)) {
-        return;
+    let spoiled = result.failure.set(Arc::clone(failure)).is_ok();
+    if spoiled && !failure.spoiled.swap(true, Ordering::Relaxed) {
+        failures.push(failure);
     }
-    failures.retain(|failure| !failure.is_reported());
-    if failures.len() < MAX_FAILURES {
-        failures.push(Arc::clone(failure));
-    }
+}
+
+/// Wait for work in flight and give up what is idle then, which may be all that
+/// is missing. The caller must not be encoding.
+fn reclaim(context: &Context) {
+    drop(drain(context));
+    lock(&context.pool).release_idle();
 }
 
 fn allocate(context: &Arc<Context>, dtype: DType, len: usize) -> Result<MetalStorage> {
     let bytes = byte_len(dtype, len)?;
     let mut buffer = lock(&context.pool).take(context, bytes)?;
     if buffer.is_none() {
-        // What work in flight still uses becomes idle once it is done, and what
-        // is idle may be all that is missing.
-        drop(drain(context));
-        let mut pool = lock(&context.pool);
-        pool.release_idle();
-        buffer = pool.take(context, bytes)?;
+        reclaim(context);
+        buffer = lock(&context.pool).take(context, bytes)?;
     }
     let buffer = buffer.ok_or_else(|| out_of_memory(bytes))?;
     Ok(MetalStorage {
@@ -726,16 +786,37 @@ fn settle(submission: &mut Submission) {
         return;
     };
     let failure = command_failure(&done);
-    if failure.is_none() {
-        for (slot, check) in done.journal.checks.iter().enumerate() {
-            if let Some(failure) = check.failure(done.journal.status.as_ref(), slot) {
-                let _ = check.verdict.set(failure);
-            }
+    let mut found = failure.is_some();
+    for (slot, check) in done.journal.checks.iter().enumerate() {
+        // A check that did not run has not passed.
+        let failed = || check.failure(done.journal.status.as_ref(), slot);
+        if let Some(failure) = failure.clone().or_else(failed) {
+            let _ = check.verdict.failure.set(failure);
+            found = true;
         }
     }
-    for (source, result) in &done.journal.edges {
-        let failure = source.get().or(failure.as_ref());
-        pass_on(failure, result, &mut submission.failures);
+    for edge in &done.journal.edges {
+        let lost = failure.as_ref().filter(|_| edge.computed);
+        let failure = edge.source.failure.get().or(lost);
+        pass_on(failure, &edge.result, &mut submission.failures);
+    }
+    if found {
+        submission.foresee();
+    }
+}
+
+impl Submission {
+    /// Pass what is known by now on to everything outstanding that depends on it.
+    /// Needed whenever a failure is new: what is encoded later gets it from
+    /// [`Journal::depend`].
+    fn foresee(&self) {
+        let pending = self.pending.iter().map(|pending| &pending.journal);
+        let open = self.open.iter().map(|open| &open.journal);
+        for edge in pending.chain(open).flat_map(|journal| &journal.edges) {
+            if let Some(failure) = edge.source.known() {
+                let _ = edge.result.foreseen.set(Arc::clone(failure));
+            }
+        }
     }
 }
 
@@ -744,7 +825,8 @@ fn settle(submission: &mut Submission) {
 fn command_failure(done: &PendingBuffer) -> Option<Failure> {
     #[cfg(test)]
     if done.fail {
-        return Some(Cause::new(Reason::Command("injected".to_owned())));
+        let reason = Reason::Command("injected".to_owned());
+        return Some(Cause::new(reason, Reported::default()));
     }
     if done.command.status() != MTLCommandBufferStatus::Error {
         return None;
@@ -754,7 +836,7 @@ fn command_failure(done: &PendingBuffer) -> Option<Failure> {
         |error| error.localizedDescription().to_string(),
     );
     let msg = format!("a Metal command buffer failed: {reason}");
-    Some(Cause::new(Reason::Command(msg)))
+    Some(Cause::new(Reason::Command(msg), Reported::default()))
 }
 
 impl Check {
@@ -772,12 +854,13 @@ impl Check {
         // same layout, so `at` is in bounds of the retained `i64` buffer, which
         // no completed or future command writes.
         let index = unsafe { self.indices.contents().cast::<i64>().add(at).read() };
-        Some(Cause::new(Reason::Index {
+        let reason = Reason::Index {
             op: self.op,
             index,
             axis: self.axis,
             size: self.bound,
-        }))
+        };
+        Some(Cause::new(reason, self.reported.clone()))
     }
 }
 
@@ -909,11 +992,9 @@ fn encode_threadgroups(
         open.resources
             .extend(used.map(|storage| Arc::clone(&storage.buffer)));
         for write in writes {
-            open.journal.edges.extend(
-                reads
-                    .iter()
-                    .map(|read| (Arc::clone(&read.health), Arc::clone(&write.health))),
-            );
+            for read in reads {
+                open.journal.depend(&read.health, &write.health, true);
+            }
         }
         Ok(())
     })
@@ -1225,55 +1306,69 @@ fn validate_indices(
     let input = metal_storage(op, ordinal, indices)?;
     let pipe = pipeline(&context, PipelineKey::Named("validate_indices"))?;
     let (groups, threads) = line_of_threads(&pipe, len)?;
-    with_open(&context, |open| {
-        let slot = open.journal.checks.len();
-        let status = match &open.journal.status {
-            Some(status) => Arc::clone(status),
-            None => new_status(&context)?,
-        };
-        open.dispatch(&context, &pipe, groups, threads, |encoder| {
-            encoder.set_buffer(0, Some(&input.buffer), 0);
-            encoder.set_buffer(1, Some(&status), (slot * size_of::<u32>()) as u64);
-            layout_args(encoder, 2, indices.layout());
-            set_bytes(encoder, 6, &[len as u64]);
-            set_bytes(encoder, 7, &[bound as u64]);
-        });
-        open.journal.status = Some(status);
-        open.journal.checks.push(Check {
-            op: crate::backend::public_op(op),
-            axis,
-            bound,
-            indices: Arc::clone(&input.buffer),
-            layout: indices.layout().clone(),
-            verdict: Arc::clone(&verdict),
-        });
-        Ok(())
-    })?;
+    let (op, reported) = PublicCall::current(op);
+    let lacks_status = Cell::new(false);
+    let encode = || {
+        with_open(&context, |open| {
+            let slot = open.journal.checks.len();
+            let status = match &open.journal.status {
+                Some(status) => Arc::clone(status),
+                None => match new_status(&context)? {
+                    Some(status) => status,
+                    None => {
+                        lacks_status.set(true);
+                        return Ok(());
+                    }
+                },
+            };
+            lacks_status.set(false);
+            open.dispatch(&context, &pipe, groups, threads, |encoder| {
+                encoder.set_buffer(0, Some(&input.buffer), 0);
+                encoder.set_buffer(1, Some(&status), (slot * size_of::<u32>()) as u64);
+                layout_args(encoder, 2, indices.layout());
+                set_bytes(encoder, 6, &[len as u64]);
+                set_bytes(encoder, 7, &[bound as u64]);
+            });
+            open.journal.status = Some(status);
+            open.journal.checks.push(Check {
+                op,
+                reported: reported.clone(),
+                axis,
+                bound,
+                indices: Arc::clone(&input.buffer),
+                layout: indices.layout().clone(),
+                verdict: Arc::clone(&verdict),
+            });
+            Ok(())
+        })
+    };
+    encode()?;
+    if lacks_status.get() {
+        reclaim(&context);
+        encode()?;
+    }
+    if lacks_status.get() {
+        return Err(out_of_memory(STATUS_BYTES));
+    }
     Ok(verdict)
 }
 
-/// Status slots for the checks of one command buffer. Each is a dispatch, so
-/// there is one for every dispatch the command buffer may hold.
-fn new_status(context: &Context) -> Result<Arc<MetalBuffer>> {
-    let bytes = (COMMIT_THRESHOLD * size_of::<u32>()) as u64;
-    let mut pool = lock(&context.pool);
-    // The caller is encoding, so there is no waiting for work in flight.
-    let status = match pool.take(context, bytes)? {
-        Some(status) => status,
-        None => {
-            pool.release_idle();
-            pool.take(context, bytes)?
-                .ok_or_else(|| out_of_memory(bytes))?
-        }
+const STATUS_BYTES: u64 = (COMMIT_THRESHOLD * size_of::<u32>()) as u64;
+
+/// Status slots for the checks of one command buffer, or `None` if the device is
+/// out of memory. Each check is a dispatch, so there is a slot for every dispatch
+/// the command buffer may hold.
+fn new_status(context: &Context) -> Result<Option<Arc<MetalBuffer>>> {
+    let Some(status) = lock(&context.pool).take(context, STATUS_BYTES)? else {
+        return Ok(None);
     };
-    drop(pool);
     // SAFETY: a shared buffer of at least this many `u32`s that no command
     // buffer is using, or the pool would not have handed it out.
     unsafe {
         std::slice::from_raw_parts_mut(status.contents().cast::<u32>().as_ptr(), COMMIT_THRESHOLD)
     }
     .fill(NO_FAILURE);
-    Ok(status)
+    Ok(Some(status))
 }
 
 fn output_for(context: &Arc<Context>, dtype: DType, len: usize) -> Result<MetalStorage> {
@@ -2152,26 +2247,41 @@ impl MetalBackend {
     ) -> Result<Storage> {
         let context = context(self.ordinal)?;
         check_context("arg_reduce", &context, &[x])?;
-        let input = metal_storage("arg_reduce", self.ordinal, x)?;
-        let (len, count) = (reduced_len(x.layout(), axis), x.layout().dims()[axis]);
-        let output = output_for(&context, DType::I64, len)?;
-        let pipe = pipeline_typed(&context, "arg_reduce", x.dtype())?;
+        let count = x.layout().dims()[axis];
+        let output = output_for(&context, DType::I64, reduced_len(x.layout(), axis))?;
         for start in (0..count).step_by(segment) {
-            let end = count.min(start + segment);
-            encode(&context, &pipe, len, &[input], &[&output], |encoder| {
-                encoder.set_buffer(0, Some(&input.buffer), 0);
-                encoder.set_buffer(1, Some(&output.buffer), 0);
-                layout_args(encoder, 2, x.layout());
-                set_bytes(encoder, 6, &[len as u64]);
-                set_bytes(encoder, 7, &[axis as u32]);
-                set_bytes(encoder, 8, &[u32::from(matches!(op, ArgReduceOp::ArgMin))]);
-                set_words(encoder, 9, &[start, end]);
-            })?;
+            let part = start..count.min(start + segment);
+            self.arg_reduce_part(&context, op, x, axis, &output, part)?;
             if count > segment {
                 commit_open(&context, &mut lock(&context.submission));
             }
         }
         Ok(Storage::Metal(output))
+    }
+
+    /// One dispatch of an arg-reduction, over the positions `part`. Unless that is
+    /// the first, `output` holds the best position before it.
+    fn arg_reduce_part(
+        &self,
+        context: &Context,
+        op: ArgReduceOp,
+        x: View<'_>,
+        axis: usize,
+        output: &MetalStorage,
+        part: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let input = metal_storage("arg_reduce", self.ordinal, x)?;
+        let pipe = pipeline_typed(context, "arg_reduce", x.dtype())?;
+        let len = output.len;
+        encode(context, &pipe, len, &[input], &[output], |encoder| {
+            encoder.set_buffer(0, Some(&input.buffer), 0);
+            encoder.set_buffer(1, Some(&output.buffer), 0);
+            layout_args(encoder, 2, x.layout());
+            set_bytes(encoder, 6, &[len as u64]);
+            set_bytes(encoder, 7, &[axis as u32]);
+            set_bytes(encoder, 8, &[u32::from(matches!(op, ArgReduceOp::ArgMin))]);
+            set_words(encoder, 9, &[part.start, part.end]);
+        })
     }
 
     /// `x` narrowed along `axis`. A result that takes several command buffers is
@@ -2748,8 +2858,7 @@ impl BackendOps for MetalBackend {
             Some(Storage::Wgpu(_)) => unreachable!(),
             None => metal_storage("transfer_out", self.ordinal, x)?,
         };
-        drop(drain(&context));
-        storage.check()?;
+        storage.check(drain(&context))?;
         let len = x.layout().num_elements();
         // SAFETY: `storage` is either the contiguous input or the dense copy
         // produced above, so its first `len` elements are initialized values of
@@ -2797,30 +2906,20 @@ impl BackendOps for MetalBackend {
     /// is the only way to observe work this backend has batched up to
     /// [`COMMIT_THRESHOLD`] dispatches deep.
     fn synchronize(&self) -> Result<()> {
-        let context = context(self.ordinal)?;
-        let failures = std::mem::take(&mut drain(&context).failures);
-        let mut unreported = failures.iter().filter(|failure| !failure.is_reported());
-        let Some(first) = unreported.next() else {
-            return Ok(());
-        };
-        // The caller has to start over from here, so the others are settled too.
-        unreported.for_each(|failure| failure.reported.store(true, Ordering::Relaxed));
-        Err(first.report())
+        drain(&*context(self.ordinal)?).failures.report_first()
     }
 
     fn settle(&self, x: &Storage) -> Result<()> {
         let Storage::Metal(x) = x else {
             return self.synchronize();
         };
-        drop(drain(&x.context));
-        x.check()
+        x.check(drain(&x.context))
     }
 
-    fn known_failure(&self, x: &Storage) -> Result<()> {
-        match x {
-            Storage::Metal(x) => x.check(),
-            _ => Ok(()),
-        }
+    fn known_failure(&self, x: &Storage) -> Option<Arc<dyn Deferred>> {
+        let Storage::Metal(x) = x else { return None };
+        let failure = x.health.known()?;
+        Some(Arc::clone(failure) as Arc<dyn Deferred>)
     }
 
     fn inherit_checks(&self, value: &Storage, source: &Storage) -> Result<Option<Storage>> {

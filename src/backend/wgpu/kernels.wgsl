@@ -432,8 +432,10 @@ fn arg_reduce(@builtin(global_invocation_id) gid: vec3<u32>) {
     let step = p[18u + p[3]];
     // A long line takes several dispatches. This one looks at positions `p[6]`
     // to `p[4]`, starting from the best one before them.
+    // That is only used as a position before `p[6]`, whatever is in `out` if the
+    // dispatch that should have written it never ran.
     var best_i = 0u;
-    if (p[6] != 0u) { best_i = out[oi * 2u]; }
+    if (p[6] != 0u) { best_i = min(out[oi * 2u], p[6] - 1u); }
     var best = bitcast<f32>(a[start + best_i * step]);
     for (var k = p[6]; k < p[4]; k += 1u) {
         let x = bitcast<f32>(a[start + k * step]);
