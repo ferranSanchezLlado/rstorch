@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError, LaunchConfig,
-    PushKernelArg,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError, LaunchArgs,
+    LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 
@@ -49,6 +49,26 @@ struct Context {
     ledger: Ledger,
     /// The block that the next bounds check reports to, and its slot there.
     statuses: Mutex<Option<(Arc<CudaSlice<u64>>, usize)>>,
+    /// Shapes and strides that are on the device already.
+    metadata: Mutex<HashMap<Vec<u64>, Metadata>>,
+}
+
+/// Dimensions, strides and the like, as a kernel argument.
+///
+/// Copying even a few bytes to the device takes longer than launching a kernel, and
+/// a program goes through the same shapes again and again, so they stay there.
+#[derive(Clone)]
+struct Metadata(Arc<CudaSlice<u64>>);
+
+/// Most different [`Metadata`] kept, a few hundred bytes each. A program that comes
+/// up with more starts over.
+const MAX_METADATA: usize = 4096;
+
+// SAFETY: the kernels only read it, through the pointer that a slice passes.
+unsafe impl<'a, 'b: 'a> PushKernelArg<&'b Metadata> for LaunchArgs<'a> {
+    fn arg(&mut self, arg: &'b Metadata) -> &mut Self {
+        self.arg(arg.0.as_ref())
+    }
 }
 
 /// Whether reading a tensor that is fine reports what else went wrong on the
@@ -288,6 +308,7 @@ fn create_context(ordinal: usize) -> ContextResult {
         functions: Mutex::new(HashMap::new()),
         ledger: Ledger::default(),
         statuses: Mutex::default(),
+        metadata: Mutex::default(),
     }))
 }
 
@@ -493,21 +514,32 @@ macro_rules! launch {
 }
 
 struct DeviceLayout {
-    dims: CudaSlice<u64>,
-    strides: CudaSlice<u64>,
+    dims: Metadata,
+    strides: Metadata,
     rank: u32,
     offset: u64,
 }
 
-fn upload_u64(context: &Context, values: impl IntoIterator<Item = u64>) -> Result<CudaSlice<u64>> {
+fn upload_u64(context: &Context, values: impl IntoIterator<Item = u64>) -> Result<Metadata> {
     let mut values: Vec<u64> = values.into_iter().collect();
     if values.is_empty() {
         values.push(0);
     }
-    context
+    let mut known = lock_cache(&context.metadata);
+    if let Some(metadata) = known.get(&values) {
+        return Ok(metadata.clone());
+    }
+    let slice = context
         .stream
         .clone_htod(&values)
-        .map_err(|error| backend_error("cuda_metadata", error))
+        .map_err(|error| backend_error("cuda_metadata", error))?;
+    if known.len() == MAX_METADATA {
+        // What launches still use is freed behind them, in stream order.
+        known.clear();
+    }
+    let metadata = Metadata(Arc::new(slice));
+    known.insert(values, metadata.clone());
+    Ok(metadata)
 }
 
 fn device_layout(context: &Context, layout: &Layout) -> Result<DeviceLayout> {
@@ -1471,10 +1503,6 @@ impl CudaBackend {
         let mut next_velocity =
             allocate_raw(&context, DType::F32, if use_momentum { len } else { 1 })?;
         let hp = [scalars[0] as f32, scalars[1] as f32, scalars[2] as f32];
-        let hp_dev = context
-            .stream
-            .clone_htod(&hp)
-            .map_err(|e| backend_error("fused_sgd_step", e))?;
         let hasv = u32::from(values.len() == 3);
         let usem = u32::from(use_momentum);
         let len64 = len as u64;
@@ -1483,7 +1511,7 @@ impl CudaBackend {
             .map_or(values[0].buffer.as_ref(), |v| v.buffer.as_ref());
         launch!(&context, typed_name("sgd", dtype), len;
             values[0].buffer.as_ref(), values[1].buffer.as_ref(), velocity,
-            &mut next, &mut next_velocity, &len64, &hp_dev, &hasv, &usem
+            &mut next, &mut next_velocity, &len64, &hp, &hasv, &usem
         )?;
         let mut output = vec![Storage::Cuda(finish(&context, inputs, dtype, len, next)?)];
         if use_momentum {
@@ -1528,16 +1556,12 @@ impl CudaBackend {
         let mut next = allocate_raw(&context, dtype, len)?;
         let mut next_m = allocate_raw(&context, DType::F32, len)?;
         let mut next_v = allocate_raw(&context, DType::F32, len)?;
-        let hp: Vec<f32> = scalars.iter().map(|&value| value as f32).collect();
-        let hp_dev = context
-            .stream
-            .clone_htod(&hp)
-            .map_err(|e| backend_error("fused_adam_step", e))?;
+        let hp: [f32; 8] = std::array::from_fn(|i| scalars[i] as f32);
         let len64 = len as u64;
         launch!(&context, typed_name("adam", dtype), len;
             values[0].buffer.as_ref(), values[1].buffer.as_ref(),
             values[2].buffer.as_ref(), values[3].buffer.as_ref(),
-            &mut next, &mut next_m, &mut next_v, &len64, &hp_dev
+            &mut next, &mut next_m, &mut next_v, &len64, &hp
         )?;
         Ok(vec![
             Storage::Cuda(finish(&context, inputs, dtype, len, next)?),

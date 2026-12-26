@@ -334,8 +334,10 @@ extern "C" __global__ void layer_norm_backward_parallel_##NAME(const TYPE* g,con
 PARALLEL_FLOAT(__half,f16,to_f32,from_f16)
 PARALLEL_FLOAT(float,f32,to_f32,from_f32)
 
+struct Sgd {float v[3];};
+struct Adam {float v[8];};
 #define OPT_KERNELS(TYPE,NAME,TO,FROM) \
-extern "C" __global__ void sgd_##NAME(const TYPE* p,const TYPE* g,const float* vin,TYPE* pout,float* vout,u64 len,const float* hp,u32 hasv,u32 usem){u64 gid=global_id();if(gid>=len)return;float pv=TO(p[gid]),grad=TO(g[gid])+hp[2]*pv,dir=hasv?hp[1]*vin[gid]+grad:grad;if(usem)vout[gid]=dir;pout[gid]=FROM(pv-hp[0]*dir);} \
-extern "C" __global__ void adam_##NAME(const TYPE* p,const TYPE* g,const float* mi,const float* vi,TYPE* po,float* mo,float* vo,u64 len,const float* h){u64 gid=global_id();if(gid>=len)return;float pv=TO(p[gid]),grad=TO(g[gid]);bool dec=h[7]==1.0f;if(!dec)grad+=h[4]*pv;float m=h[1]*mi[gid]+(1-h[1])*grad,v=h[2]*vi[gid]+(1-h[2])*grad*grad,next=dec?pv*(1-h[0]*h[4]):pv;next-=h[0]*(m/h[5])/(sqrtf(v/h[6])+h[3]);po[gid]=FROM(next);mo[gid]=m;vo[gid]=v;}
+extern "C" __global__ void sgd_##NAME(const TYPE* p,const TYPE* g,const float* vin,TYPE* pout,float* vout,u64 len,Sgd hp,u32 hasv,u32 usem){u64 gid=global_id();if(gid>=len)return;float pv=TO(p[gid]),grad=TO(g[gid])+hp.v[2]*pv,dir=hasv?hp.v[1]*vin[gid]+grad:grad;if(usem)vout[gid]=dir;pout[gid]=FROM(pv-hp.v[0]*dir);} \
+extern "C" __global__ void adam_##NAME(const TYPE* p,const TYPE* g,const float* mi,const float* vi,TYPE* po,float* mo,float* vo,u64 len,Adam hp){u64 gid=global_id();if(gid>=len)return;const float* h=hp.v;float pv=TO(p[gid]),grad=TO(g[gid]);bool dec=h[7]==1.0f;if(!dec)grad+=h[4]*pv;float m=h[1]*mi[gid]+(1-h[1])*grad,v=h[2]*vi[gid]+(1-h[2])*grad*grad,next=dec?pv*(1-h[0]*h[4]):pv;next-=h[0]*(m/h[5])/(sqrtf(v/h[6])+h[3]);po[gid]=FROM(next);mo[gid]=m;vo[gid]=v;}
 OPT_KERNELS(__half,f16,to_f32,from_f16)
 OPT_KERNELS(float,f32,to_f32,from_f32)
