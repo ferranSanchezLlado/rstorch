@@ -119,20 +119,31 @@ impl Device {
     ///
     /// - Every read of that tensor, and of any tensor computed from it, returns
     ///   the same error, as often as it is read: `to_vec`, `to_scalar`, `item`,
-    ///   `to_device`, [`Tensor::realize`](crate::Tensor::realize), or saving it,
-    ///   which fails before the file is touched.
-    /// - No other tensor on the device is affected.
+    ///   [`Tensor::realize`](crate::Tensor::realize), a `to_device` that moves
+    ///   it, or saving it, which fails before the file is touched. A `to_device`
+    ///   to where it already is reads nothing, and returns a tensor with the
+    ///   same failure.
+    /// - No other tensor on the device becomes invalid.
+    ///
+    /// On Metal and CUDA, a read that finds nothing wrong with its own tensor
+    /// does what this method does as well: it returns the first failure on the
+    /// device that no call has returned yet, once. The tensor is fine, and the
+    /// next read of it says so. Any host read is therefore a fence for all the
+    /// work before it, also for that of other threads. On WGPU only this method
+    /// is.
     ///
     /// The CPU looks at the indices first and fails the call itself.
     ///
-    /// An optimizer step does not wait for the device. It refuses a gradient, a
-    /// parameter or a moment that is *known* to be invalid, and then changes
-    /// nothing, but a step on a bad batch usually comes too early for that and
-    /// goes through. A loop that never reads anything back is stopped at a later
-    /// step, once the device has got that far: typically a few steps on Metal,
-    /// and up to about 256 indexed operations on CUDA and WGPU. Realizing the
-    /// loss before the step keeps a bad batch out on every device, at the price
-    /// of waiting for it.
+    /// Before it changes anything, an optimizer step looks for a gradient, a
+    /// parameter or a moment that is *known* to be invalid, and refuses it. It
+    /// does not wait to find out, so a step on a bad batch usually comes too
+    /// early and goes through. A loop that never reads anything back is stopped
+    /// at a later step, once the device has got that far: typically a few steps
+    /// on Metal, and up to about 256 indexed operations on CUDA and WGPU. (A
+    /// step can still wait for other reasons: to free memory, to make room for
+    /// more index checks, or to realize deferred expressions.) Realizing the loss
+    /// before the step keeps a bad batch out on every device, at the price of
+    /// waiting for it.
     ///
     /// To recover from a step that went through, restore the model *and* the
     /// optimizer (`load_state`, or a new one): momentum and Adam's moments came

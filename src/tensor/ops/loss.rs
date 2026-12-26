@@ -63,6 +63,7 @@
 
 use super::{in_runs, require_dtype, same_device, same_dtype, widened};
 use crate::autograd::{self, BackwardCtx, Saved};
+use crate::backend::deferred::PublicCall;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
@@ -445,9 +446,8 @@ fn class_loss(
     // An out-of-range class label surfaces from `gather`; the offending value
     // came from `targets`, not from an index the user handed to `gather`, so
     // the error is re-labelled with the loss method the caller used.
-    let pick = |values: &Tensor, targets: &Tensor| {
-        crate::backend::on_behalf_of(op, || values.gather(1, targets)).map_err(|e| e.with_op(op))
-    };
+    let call = PublicCall::new(op);
+    let pick = |values: &Tensor, targets: &Tensor| call.run(|| values.gather(1, targets));
     let label_weights = match &weights {
         Some(weights) if has_labels => {
             Some(pick(&weights.broadcast_to([rows, classes])?, &targets_d)?)

@@ -182,8 +182,10 @@ kernel void arg_reduce_##NAME( \
     constant uint& r [[buffer(4)]], constant ulong& off [[buffer(5)]], \
     constant ulong& out_len [[buffer(6)]], constant uint& axis [[buffer(7)]], \
     constant uint& op [[buffer(8)]], constant ulong* part [[buffer(9)]], uint gid [[thread_position_in_grid]]) { \
-    /* Looks at positions part[0] to part[1], from the best one before them. */ \
-    if(gid>=out_len)return; ulong base=reduced_offset(gid,d,s,r,axis,off),best=part[0]?ulong(out[gid]):0; \
+    /* Looks at positions part[0] to part[1], from the best one before them. That \
+       is only used as such a position, whatever is in `out` if the command buffer \
+       that should have written it failed. */ \
+    if(gid>=out_len)return; ulong base=reduced_offset(gid,d,s,r,axis,off),best=part[0]?min(ulong(out[gid]),part[0]-1):0; \
     TYPE bv=x[base+best*s[axis]]; for(ulong i=part[0];i<part[1];i++){TYPE v=x[base+i*s[axis]]; \
       /* A NaN outranks every number for argmax AND argmin, so the selected \
          index always agrees with what max/min report; the first NaN wins. */ \
@@ -646,12 +648,15 @@ kernel void arg_sort_##NAME(device const TYPE* x [[buffer(0)]], device const lon
     uint end = n - mid < p.width ? n : mid + p.width; \
     bool left = pos < mid; \
     uint lo = left ? mid : start, hi = left ? end : mid, first = lo; \
-    /* The first pass has nothing to read yet: position i holds element i. */ \
-    long self = p.width == 1 ? long(pos) : from[line + pos * p.out_stride]; \
+    /* The first pass has nothing to read yet: position i holds element i. Later \
+       ones read positions, and keep to the axis whatever is there if the pass \
+       before failed. */ \
+    ulong last = n - 1; \
+    long self = p.width == 1 ? long(pos) : long(min(ulong(from[line + pos * p.out_stride]), last)); \
     KEY key = TO_KEY(x[base + ulong(self) * p.stride]); \
     while (lo < hi) { \
         uint at = lo + (hi - lo) / 2; \
-        long other = p.width == 1 ? long(at) : from[line + at * p.out_stride]; \
+        long other = p.width == 1 ? long(at) : long(min(ulong(from[line + at * p.out_stride]), last)); \
         KEY value = TO_KEY(x[base + ulong(other) * p.stride]); \
         bool ahead = value == key ? !left : (value < key) != bool(p.descending); \
         if (ahead) lo = at + 1; else hi = at; \

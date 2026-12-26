@@ -83,9 +83,7 @@ fn concat_values(
         // also covers a zero-sized axis anywhere in `out_dims`. An empty part
         // can still be the result of a failed bounds check.
         let empty = Tensor::from_parts(backend.full(0, dtype, 0.0)?, layout);
-        return parts
-            .iter()
-            .try_fold(empty, |empty, part| empty.inheriting_checks(part));
+        return empty.inheriting_all_checks(parts);
     }
 
     // Dense CPU inputs can be assembled in one allocation. The generic

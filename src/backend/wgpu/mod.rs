@@ -12,6 +12,7 @@ use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
     conv_geometry::Conv2dGeometry,
+    deferred::Deferred,
     validation::{self, merge_validations},
 };
 use crate::device::Device;
@@ -62,6 +63,10 @@ pub(crate) struct WgpuStorage {
     context: Arc<Context>,
     validations: Validations,
 }
+
+/// Reading a tensor only reports its own failures. Version 1 has never promised
+/// more for this backend.
+const READS_REPORT_FOR_THE_DEVICE: bool = false;
 
 type Validation = validation::Validation<::wgpu::Buffer>;
 type Validations = validation::Validations<::wgpu::Buffer>;
@@ -419,10 +424,14 @@ impl WgpuStorage {
         self.len
     }
 
-    /// Report the first bounds check behind this storage that is known to have
-    /// failed.
+    /// Report what was found out by a read of this storage: the first bounds
+    /// check behind it that failed.
     fn check(&self) -> Result<()> {
-        validation::report(&self.validations)
+        validation::report(&self.validations)?;
+        if READS_REPORT_FOR_THE_DEVICE {
+            return self.context.ledger.report_first();
+        }
+        Ok(())
     }
 }
 
@@ -739,6 +748,9 @@ impl Context {
         workgroups: Option<u32>,
     ) -> Result<WgpuStorage> {
         self.check_device()?;
+        if validate_indices && self.ledger.is_full() {
+            self.read(&self.dummy, 0)?;
+        }
         let validation = validate_indices
             .then(|| {
                 // WebGPU zero-initializes buffers, and zero means "no bad index".
@@ -811,7 +823,7 @@ impl Context {
             self.record("first_bad_index", &bind_group, params, 1)?;
         }
         let sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
-        let mut validations = self.depend_on(&sources)?;
+        let mut validations = merge_validations(&sources);
         if let Some(buffer) = validation {
             // The kernel's name without its dtype is the operation's.
             let op = entry
@@ -820,11 +832,8 @@ impl Context {
                 .unwrap_or(entry);
             let (axis, bound) = (params[2] as usize, params[3] as usize);
             let own = Validation::new(buffer, op, axis, bound, &validations);
-            let due = self.ledger.watch(&own);
-            validations = self.depend_on(&[&validations, &Arc::new(vec![own])])?;
-            if due {
-                self.read(&self.dummy, 0)?;
-            }
+            self.ledger.watch(&own);
+            validations = merge_validations(&[&validations, &Arc::new(vec![own])]);
         }
         Ok(WgpuStorage {
             buffer: output,
@@ -833,10 +842,6 @@ impl Context {
             context: Arc::clone(self),
             validations,
         })
-    }
-
-    fn depend_on(&self, sources: &[&Validations]) -> Result<Validations> {
-        merge_validations(sources, || self.read(&self.dummy, 0).map(drop))
     }
 
     /// Adds one dispatch to the open batch, submitting the batch once full and
@@ -917,8 +922,8 @@ impl Context {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Settles the verdicts in `validations` that are still unread and returns
-    /// the first `bytes` bytes of `source`, all in one round trip.
+    /// Settles every verdict that is still unread and returns the first `bytes`
+    /// bytes of `source`, all in one round trip.
     fn read(&self, source: &::wgpu::Buffer, bytes: usize) -> Result<Vec<u8>> {
         let unread = self.ledger.unread();
         let data_at = unread.len() * STATUS_BYTES;
@@ -1704,7 +1709,7 @@ impl BackendOps for WgpuBackend {
     fn synchronize(&self) -> Result<()> {
         let context = context(self.ordinal)?;
         context.read(&context.dummy, 0)?;
-        context.ledger.report()
+        context.ledger.report_first()
     }
 
     fn settle(&self, x: &Storage) -> Result<()> {
@@ -1715,11 +1720,10 @@ impl BackendOps for WgpuBackend {
         x.check()
     }
 
-    fn known_failure(&self, x: &Storage) -> Result<()> {
-        match x {
-            Storage::Wgpu(x) => x.check(),
-            _ => Ok(()),
-        }
+    fn known_failure(&self, x: &Storage) -> Option<Arc<dyn Deferred>> {
+        let Storage::Wgpu(x) = x else { return None };
+        let failure = validation::known_failure(&x.validations)?;
+        Some(Arc::clone(failure) as Arc<dyn Deferred>)
     }
 
     fn copy_strided(&self, x: View<'_>) -> Result<Storage> {
@@ -1780,7 +1784,7 @@ impl BackendOps for WgpuBackend {
         }
         let checks = [&source.validations, &value.validations];
         Ok(Some(Storage::Wgpu(WgpuStorage {
-            validations: value.context.depend_on(&checks)?,
+            validations: merge_validations(&checks),
             ..value.clone()
         })))
     }
@@ -1845,7 +1849,7 @@ impl BackendOps for WgpuBackend {
             None,
         )?;
         // The rest of the destination still depends on what was written before.
-        target.validations = context.depend_on(&[&target.validations, &updated.validations])?;
+        target.validations = merge_validations(&[&target.validations, &updated.validations]);
         Ok(())
     }
 
@@ -2052,9 +2056,7 @@ impl BackendOps for WgpuBackend {
         if let Storage::Wgpu(value) = &mut result {
             let checks = |view| storage(view, "where", self.ordinal).map(|v| &v.validations);
             value.validations =
-                value
-                    .context
-                    .depend_on(&[checks(cond)?, checks(on_true)?, checks(on_false)?])?;
+                merge_validations(&[checks(cond)?, checks(on_true)?, checks(on_false)?]);
         }
         Ok(result)
     }

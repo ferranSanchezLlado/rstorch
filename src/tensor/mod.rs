@@ -78,6 +78,14 @@ impl Tensor {
         )
     }
 
+    /// [`inheriting_checks`](Self::inheriting_checks) of every one of `sources`.
+    /// If several of them failed, the first one's failure is reported.
+    pub(crate) fn inheriting_all_checks(self, sources: &[&Tensor]) -> Result<Tensor> {
+        // A source comes before what the value has inherited so far.
+        let mut sources = sources.iter().rev();
+        sources.try_fold(self, |value, source| value.inheriting_checks(source))
+    }
+
     /// Build a tensor from parts **with** an autograd node (used by the
     /// [`record`](crate::autograd::record) engine).
     pub(crate) fn from_parts_traced(
@@ -961,10 +969,13 @@ impl Tensor {
     /// [`Error::Backend`](crate::Error::Backend) if the device could not compute
     /// it, or [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for an
     /// index out of range in anything it was computed from, which the
-    /// accelerators only find out while running (see
-    /// [`Device::synchronize`](crate::Device::synchronize)). Although the wait is
-    /// device-wide, what went wrong elsewhere on the device is left to
-    /// `Device::synchronize`.
+    /// accelerators only find out while running.
+    ///
+    /// Because the wait is device-wide, an error on Metal and CUDA need not come
+    /// from this tensor's own dependencies: if there is nothing wrong with those,
+    /// it is the first one on the device that no call has returned yet. See
+    /// [`Device::synchronize`](crate::Device::synchronize), which reports that on
+    /// every device.
     ///
     /// # Examples
     ///
@@ -984,8 +995,8 @@ impl Tensor {
 
     /// What reading this tensor would report, as far as that is known already.
     /// Never waits for the device, nor realizes a deferred expression.
-    pub(crate) fn known_failure(&self) -> Result<()> {
-        dispatch::backend(self.device()).known_failure(self.storage())
+    pub(crate) fn known_failure(&self) -> Option<Arc<dyn crate::backend::deferred::Deferred>> {
+        dispatch::backend(self.device()).known_failure(self.storage().if_ready()?)
     }
 
     /// Move to `device`. A differentiable op: the backward pass moves the

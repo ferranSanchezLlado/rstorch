@@ -191,20 +191,32 @@ The accelerators run asynchronously, so an index out of range in
 `index_select`, `gather`, an embedding or `cross_entropy` is found after the call
 has returned. On all of them the error then belongs to the result: every read of
 it, or of anything computed from it, returns the same `Error::IndexOutOfBounds`,
-however often it is read. That includes `Tensor::realize`, `to_device` and saving
-a checkpoint, which leaves the file alone. Other tensors are unaffected.
-`Device::synchronize` returns, once, an error that no other call has returned
-yet. On the CPU the call itself fails.
+however often it is read. That includes `Tensor::realize`, moving it to another
+device, and saving a checkpoint, which leaves the file alone. No other tensor
+becomes invalid. On the CPU the call itself fails.
 
-An optimizer step does not wait for the device. It refuses to update from what is
-already known to be invalid, so a loop that never reads its loss is stopped some
-steps after a bad batch, with parameters that have to be restored. To keep the
-batch out, call `loss.realize()?` before the step, which waits.
+`Device::synchronize` returns, once, the first such error that no call has
+returned yet. On Metal and CUDA so does a read of a tensor that is fine, which
+makes any host read a fence for the work before it; read it again for its values.
+On WGPU a read only speaks for its own tensor.
 
-A device that runs out of memory fails the call that needed it, or on Metal the
-result that was being computed, with an `Error::Backend`, and can be used again.
-Once a device is lost, every call fails. With `panic = "abort"`, losing a WGPU
-device aborts the process, because wgpu itself panics.
+Before an optimizer step changes anything, it refuses what is already known to be
+invalid, but it does not wait to find out. A loop that never reads its loss is
+stopped some steps after a bad batch, with parameters that have to be restored.
+To keep the batch out, call `loss.realize()?` before the step, which waits.
+
+When a buffer cannot be allocated, the call that needed it returns an
+`Error::Backend` and the device can still be used. Metal can also run out of
+memory while it computes, which fails the results it was computing. On WGPU any
+other error of the driver, and running out of memory anywhere else, is
+permanent: every later call on that device fails, as after losing it. With
+`panic = "abort"`, losing a WGPU device aborts the process, because wgpu itself
+panics.
+
+Long loops are split into submissions of an estimated tenth of a second on an
+Apple M4 Pro, so that a driver does not kill them. That is no guarantee on a
+slower device. A WGPU convolution is split between output elements only: one
+whose single output sums over a very large image stays one submission.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU

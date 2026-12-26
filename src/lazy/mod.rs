@@ -55,7 +55,9 @@ pub(crate) fn flush_tensors(tensors: &[&crate::tensor::Tensor]) -> Result<()> {
         if devices.insert(device) {
             backend.settle(root)?;
         } else {
-            backend.known_failure(root)?;
+            if let Some(failure) = backend.known_failure(root) {
+                return Err(crate::backend::deferred::report(&*failure));
+            }
         }
     }
     Ok(())

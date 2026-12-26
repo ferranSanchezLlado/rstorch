@@ -3,13 +3,13 @@
 //! [`backend`](super) for the contract they implement.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use super::deferred::{self, Deferred, PublicCall, Reported, Unreported};
 use crate::error::{Error, Result};
 
-/// Unread verdicts there may be on a device, or behind one storage, before they
-/// are read early.
+/// Unread verdicts there may be on a device, and so behind one storage, before
+/// they have to be read.
 pub(crate) const MAX_PENDING_VALIDATIONS: usize = 256;
 
 /// The bounds check of one indexing dispatch, shared by every storage computed
@@ -26,9 +26,7 @@ pub(crate) struct Validation<S> {
     /// The checks behind the operands, until the verdict is known. If one of
     /// them failed, that is what the result reports, and not this one.
     behind: Mutex<Validations<S>>,
-    /// Whether a caller has been given the failure, which leaves nothing for
-    /// `Device::synchronize` to say.
-    reported: AtomicBool,
+    reported: Reported,
 }
 
 /// The checks a storage depends on.
@@ -43,44 +41,43 @@ impl<S> Validation<S> {
         bound: usize,
         behind: &Validations<S>,
     ) -> Arc<Validation<S>> {
+        let (op, reported) = PublicCall::current(op);
         Arc::new(Validation {
             status,
-            op: super::public_op(op),
+            op,
             axis,
             bound,
             verdict: OnceLock::new(),
             behind: Mutex::new(Arc::clone(behind)),
-            reported: AtomicBool::new(false),
+            reported,
         })
     }
 
     fn failed(&self) -> bool {
         matches!(self.verdict.get(), Some(Some(_)))
     }
+}
 
-    fn is_reported(&self) -> bool {
-        self.reported.load(Ordering::Relaxed)
-    }
-
-    /// The error this check found, if it is known to have found one, to be
-    /// returned to the caller.
-    fn report(&self) -> Result<()> {
-        let Some(&Some(index)) = self.verdict.get() else {
-            return Ok(());
-        };
-        self.reported.store(true, Ordering::Relaxed);
-        Err(Error::IndexOutOfBounds {
+impl<S: Send + Sync> Deferred for Validation<S> {
+    fn error(&self) -> Error {
+        // Only a check that failed is ever handed out as a failure.
+        let index = self.verdict.get().copied().flatten().unwrap_or_default();
+        Error::IndexOutOfBounds {
             op: self.op,
             index,
             axis: self.axis,
             size: self.bound,
-        })
+        }
+    }
+
+    fn reported(&self) -> &Reported {
+        &self.reported
     }
 }
 
-/// Report the first of `checks` that is known to have failed.
-pub(crate) fn report<S>(checks: &Validations<S>) -> Result<()> {
-    checks.iter().try_for_each(|check| check.report())
+/// The first of `checks` that is known to have failed.
+pub(crate) fn known_failure<S>(checks: &Validations<S>) -> Option<&Arc<Validation<S>>> {
+    checks.iter().find(|check| check.failed())
 }
 
 /// The checks of one device that `Device::synchronize` has to know about.
@@ -90,33 +87,33 @@ struct Entries<S> {
     /// In program order, whether or not their results are still alive.
     unread: Vec<Arc<Validation<S>>>,
     /// Those that failed and spoiled a result.
-    failed: Vec<Arc<Validation<S>>>,
+    failed: Unreported<Validation<S>>,
 }
-
-/// Unreported failures to remember. More only add up in a program that asks for
-/// none of them, and it is told about the first.
-const MAX_FAILURES: usize = 64;
 
 impl<S> Default for Ledger<S> {
     fn default() -> Self {
         Ledger(Mutex::new(Entries {
             unread: Vec::new(),
-            failed: Vec::new(),
+            failed: Unreported::default(),
         }))
     }
 }
 
-impl<S> Ledger<S> {
+impl<S: Send + Sync> Ledger<S> {
     fn entries(&self) -> MutexGuard<'_, Entries<S>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Add a check that is on its way. Returns whether the verdicts are due to be
-    /// read, so that no more than [`MAX_PENDING_VALIDATIONS`] add up.
-    pub(crate) fn watch(&self, check: &Arc<Validation<S>>) -> bool {
-        let mut entries = self.entries();
-        entries.unread.push(Arc::clone(check));
-        entries.unread.len() >= MAX_PENDING_VALIDATIONS
+    /// Whether the verdicts have to be read before another check may be added.
+    /// Asked first, so that no more than [`MAX_PENDING_VALIDATIONS`] add up even
+    /// if reading them keeps failing.
+    pub(crate) fn is_full(&self) -> bool {
+        self.entries().unread.len() >= MAX_PENDING_VALIDATIONS
+    }
+
+    /// Add the check of a call that has succeeded in everything else.
+    pub(crate) fn watch(&self, check: &Arc<Validation<S>>) {
+        self.entries().unread.push(Arc::clone(check));
     }
 
     /// The checks without a verdict. That includes every such check behind any
@@ -136,48 +133,30 @@ impl<S> Ledger<S> {
             let mut behind = check.behind.lock().unwrap_or_else(PoisonError::into_inner);
             let behind = std::mem::take(&mut *behind);
             let spoils = check.failed() && !behind.iter().any(|check| check.failed());
-            if spoils && !check.is_reported() {
-                failed.retain(|check| !check.is_reported());
-                if failed.len() < MAX_FAILURES {
-                    failed.push(Arc::clone(check));
-                }
+            if spoils {
+                failed.push(check);
             }
             false
         });
     }
 
-    /// Report the first failure that no caller has been given yet. The caller has
-    /// to start over from there, so the others are settled with it.
-    pub(crate) fn report(&self) -> Result<()> {
-        let failed = std::mem::take(&mut self.entries().failed);
-        let mut unreported = failed.iter().filter(|check| !check.is_reported());
-        let Some(first) = unreported.next() else {
-            return Ok(());
-        };
-        unreported.for_each(|check| check.reported.store(true, Ordering::Relaxed));
-        first.report()
+    /// Report the first failure that no call has returned yet.
+    pub(crate) fn report_first(&self) -> Result<()> {
+        self.entries().failed.report_first()
     }
+}
+
+/// Report a storage that depends on `checks`, all of which have been read.
+pub(crate) fn report<S: Send + Sync>(checks: &Validations<S>) -> Result<()> {
+    known_failure(checks).map_or(Ok(()), |failure| Err(deferred::report(&**failure)))
 }
 
 /// The checks a result of `sources` depends on, each once, in first-seen
 /// order: the host boundary reports the first one that failed. Checks known to
 /// have passed are dropped, as are those after a known failure, which could
-/// never be the one reported.
-///
-/// If too many are left, `read` has to settle them first.
-pub(crate) fn merge_validations<S>(
-    sources: &[&Validations<S>],
-    read: impl FnOnce() -> Result<()>,
-) -> Result<Validations<S>> {
-    let merged = merge(sources);
-    if merged.len() <= MAX_PENDING_VALIDATIONS {
-        return Ok(merged);
-    }
-    read()?;
-    Ok(merge(&[&merged]))
-}
-
-fn merge<S>(sources: &[&Validations<S>]) -> Validations<S> {
+/// never be the one reported. What is left is unread, and so in the [`Ledger`],
+/// which bounds it.
+pub(crate) fn merge_validations<S>(sources: &[&Validations<S>]) -> Validations<S> {
     let mut sources = sources.iter().filter(|source| !source.is_empty());
     let Some(&first) = sources.next() else {
         return Arc::default();

@@ -12,6 +12,7 @@ use rstorch::lazy::set_fusion;
 use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
 use rstorch::{BackwardOptions, func};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Largest accepted `|device - cpu|`, relative to the largest CPU magnitude in
 /// the same tensor, so that small gradients are held to the same standard as
@@ -288,6 +289,7 @@ fn step_on_a_bad_index(
 /// later than the first read of the loss or of any updated parameter, and as
 /// the same kind of error.
 pub(crate) fn bad_indices_are_reported(device: &Device) {
+    let _exclusive = exclusive(device);
     let mut missed = Vec::new();
     for case in [
         BadIndex::Label,
@@ -325,20 +327,32 @@ pub(crate) fn bad_indices_are_reported(device: &Device) {
     assert!(missed.is_empty(), "not reported:\n{}", missed.join("\n"));
 }
 
+/// On Metal and CUDA any read reports a bad index that no call has returned yet,
+/// so the workloads of one binary take turns, from a device that has none.
+fn exclusive(device: &Device) -> MutexGuard<'static, ()> {
+    static DEVICE: Mutex<()> = Mutex::new(());
+    let turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = device.synchronize();
+    turn
+}
+
 /// The README classifier: MLP, cross-entropy, Adam, and on-device accuracy.
 pub(crate) fn classifier_matches_cpu(device: &Device) -> Result<()> {
+    let _exclusive = exclusive(device);
     assert_matches_cpu(run_classifier, device)
 }
 
 /// `DecoderTransformer`: embeddings, causal attention, ignored labels, global
 /// norm clipping, and `AdamW`.
 pub(crate) fn transformer_matches_cpu(device: &Device) -> Result<()> {
+    let _exclusive = exclusive(device);
     assert_matches_cpu(run_transformer, device)
 }
 
 /// A transform must report an index out of range that its function used, also
 /// where the derivative is a zero that nothing was computed for.
 pub(crate) fn transforms_report_bad_indices(device: &Device) -> Result<()> {
+    let _exclusive = exclusive(device);
     let x = Tensor::ones([2], DType::F32, device)?;
     let indices = Tensor::from_vec(vec![7i64], [1], device)?;
     let linear = |x: &Tensor| x.index_select(0, &indices)?.sum_all();
@@ -372,6 +386,7 @@ pub(crate) fn transforms_report_bad_indices(device: &Device) -> Result<()> {
 /// first-order pass has no use for: Hessian-vector products of one function per
 /// family of rule, and the parameter gradients of a gradient penalty.
 pub(crate) fn second_order_matches_cpu(device: &Device) -> Result<()> {
+    let _exclusive = exclusive(device);
     type Function = fn(&Tensor) -> Result<Tensor>;
     let functions: [(&str, Function); 12] = [
         ("activations", |x| {

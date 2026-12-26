@@ -13,7 +13,10 @@
 //!   inputs and six of cotangents. This is what holds an operation to the
 //!   crate's rule for them: compute wide, narrow once;
 //! - zeros, infinities and NaN in every dtype;
-//! - Metal and WGPU against the CPU, where the feature and a device are there.
+//! - Metal and WGPU against the CPU, where the feature and a device are there;
+//! - an operand that comes from an index out of range, which those only find out
+//!   later: the output and every gradient have to report it, also where they or
+//!   the operand have no elements.
 //!
 //! # Adding an operation
 //!
@@ -1211,6 +1214,117 @@ fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
         }
         Ok(())
     });
+}
+
+/// An index out of range is only found while a device runs, and then belongs to
+/// everything computed from the result: for every operation, from each operand,
+/// for its output and all its gradients. That holds as well for results that
+/// nothing has to run for, because they have no elements.
+#[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu"))]
+fn a_failed_operand_fails_the_result(device: Device, unsupported: &[&str]) {
+    let without_elements = std::cell::Cell::new(0);
+    check_all(|entry| {
+        if unsupported.contains(&entry.method()) {
+            return Ok(());
+        }
+        let base = entry.inputs(1.0, DType::F32);
+        let there = base.iter().map(|x| x.to_device(&device));
+        let there: Vec<Tensor> = there.collect::<Result<_>>().unwrap();
+        // As they are, and without elements: one operand along each of its axes,
+        // or all along their first or last one.
+        let mut cases = vec![("whole".to_owned(), there.clone())];
+        let empty = |x: &Tensor, axis: isize| match x.rank() {
+            0 => Ok(x.clone()),
+            _ => x.narrow(axis, 0, 0),
+        };
+        for axis in [0, -1] {
+            let all = there.iter().map(|x| empty(x, axis));
+            cases.push((format!("empty axis {axis}"), all.collect::<Result<_>>()?));
+        }
+        for i in 0..there.len() {
+            for axis in 0..there[i].rank() {
+                let mut inputs = there.clone();
+                inputs[i] = empty(&inputs[i], axis as isize)?;
+                cases.push((format!("empty axis {axis} of operand {i}"), inputs));
+            }
+        }
+        for (case, inputs) in cases {
+            if case != "whole" {
+                // Not every operation takes operands without elements, nor does
+                // every function here.
+                let healthy = std::panic::AssertUnwindSafe(|| run(entry, &inputs, 1.0));
+                if !matches!(std::panic::catch_unwind(healthy), Ok(Ok(_))) {
+                    continue;
+                }
+                without_elements.set(without_elements.get() + 1);
+            }
+            for i in 0..inputs.len() {
+                let x = &inputs[i];
+                // The same values, had there been no bad index beside them.
+                let index = 1000 + i as i64;
+                let zero = Tensor::zeros([1], DType::F32, &device)?;
+                let failed = zero.index_select(0, &Tensor::from_vec(vec![index], [1], &device)?)?;
+                let mut inputs = inputs.clone();
+                inputs[i] = x.add(&failed.reshape(vec![1; x.rank()])?.mul_scalar(0.0)?)?;
+                let leaves = inputs.iter().map(Tensor::traced);
+                let leaves = leaves.collect::<Result<Vec<Tensor>>>()?;
+                let verify = |what: &str, result: Result<Tensor>| {
+                    for _ in 0..2 {
+                        let read = result.as_ref().map_err(|e| e.to_string());
+                        let read = read.and_then(|x| x.realize().map_err(|e| e.to_string()));
+                        match read {
+                            Err(e) if e.contains(&format!("index {index} ")) => {}
+                            other => {
+                                return Err(format!(
+                                    "{case}, failed operand {i}: {what}: {other:?}"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                let y = (entry.op)(&leaves);
+                verify("output", y.as_ref().map(Tensor::clone).map_err(copy_of))?;
+                let Ok(y) = y else { continue };
+                match y
+                    .ones_like()
+                    .and_then(|ones| y.backward_with(&BackwardOptions::new().with_cotangent(ones)))
+                {
+                    Ok(grads) => {
+                        for (j, leaf) in leaves.iter().enumerate() {
+                            verify(&format!("gradient of {j}"), grads.wrt_input(leaf))?;
+                        }
+                    }
+                    Err(e) => verify("backward", Err(e))?,
+                }
+            }
+        }
+        Ok(())
+    });
+    assert!(without_elements.get() > 100, "{}", without_elements.get());
+}
+
+#[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu"))]
+fn copy_of(error: &crate::Error) -> crate::Error {
+    crate::Error::data(error.to_string())
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn a_failed_operand_fails_every_operation_on_metal() {
+    use crate::backend::metal::tests::{SPOILED, hardware_lane};
+    if let Some(_lane) = hardware_lane() {
+        let _ = SPOILED.synchronize();
+        a_failed_operand_fails_the_result(SPOILED, &[]);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_failed_operand_fails_every_operation_on_wgpu() {
+    if std::env::var_os("RSTORCH_SKIP_WGPU_TESTS").is_none() {
+        a_failed_operand_fails_the_result(Device::Wgpu(0), &["sort", "topk"]);
+    }
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

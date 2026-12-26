@@ -73,6 +73,7 @@
 //! leaf. One that is traced for another reason may still lead back to a dead
 //! leaf, and an ordinary walk prunes such paths.
 
+use crate::backend::deferred::Deferred;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
@@ -1368,7 +1369,12 @@ impl Grads {
                 got: accumulated.value.device(),
             });
         }
-        accumulated.value.known_failure()
+        Ok(())
+    }
+
+    /// What is known already to be wrong with a gradient, if there is one.
+    pub(crate) fn known_failure(&self, key: GradKey) -> Option<Arc<dyn Deferred>> {
+        self.grads.get(&key)?.value.known_failure()
     }
 
     /// Number of gradient entries.

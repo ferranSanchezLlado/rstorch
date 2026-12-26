@@ -53,8 +53,16 @@
 //! - [`synchronize`](BackendOps::synchronize) returns the first failure that no
 //!   call has returned yet, whether or not an affected storage is still alive,
 //!   and regards the others as reported with it. The storages keep theirs.
+//! - On a backend whose `READS_REPORT_FOR_THE_DEVICE` is set, a `transfer_out` or
+//!   `settle` that finds nothing wrong with its own storage does that as well.
+//!   Version 1 of the crate promises it for Metal and CUDA. Without that promise
+//!   the constant could be `false` everywhere, as it is on WGPU.
 //! - A bounds check that failed on operands that were already invalid is not a
 //!   failure of its own.
+//!
+//! A result that is made without running a kernel, because it has no elements or
+//! does not depend on the values, still depends on the operands' validity:
+//! [`inherit_checks`](BackendOps::inherit_checks) is for those.
 //!
 //! What can be decided without waiting, such as a buffer that cannot be
 //! allocated, is an error of the call itself. A device that is lost fails every
@@ -70,6 +78,17 @@ pub(crate) mod conv_geometry;
 pub(crate) mod cpu;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub(crate) mod cuda;
+// Compiled without an accelerator too, because the op layer and the optimizers
+// speak of what it defines, but then nothing is ever deferred.
+#[cfg_attr(
+    not(any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+        all(feature = "wgpu", not(target_arch = "wasm32"))
+    )),
+    allow(dead_code)
+)]
+pub(crate) mod deferred;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(any(
@@ -390,9 +409,10 @@ pub(crate) trait BackendOps: Send + Sync {
     fn copy_strided(&self, x: View<'_>) -> Result<Storage>;
 
     /// What reading `x` would report, as far as that is known already. Never
-    /// waits, so `Ok` does not mean that `x` is valid.
-    fn known_failure(&self, _x: &Storage) -> Result<()> {
-        Ok(())
+    /// waits, so `None` does not mean that `x` is valid. Looking at it does not
+    /// report it.
+    fn known_failure(&self, _x: &Storage) -> Option<std::sync::Arc<dyn deferred::Deferred>> {
+        None
     }
 
     /// `value` such that reading it also reports any deferred failure that
@@ -684,30 +704,6 @@ pub(crate) fn for_each_test_device(test: impl Fn(Device)) {
     if wgpu::tests::adapter_available() {
         test(Device::Wgpu(0));
     }
-}
-
-thread_local! {
-    static PUBLIC_OP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-}
-
-/// Run `f`, which computes the public operation `op` from others, so that a
-/// bounds check it leaves for later will name `op`. An error it returns has to be
-/// renamed as well.
-pub(crate) fn on_behalf_of<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
-    let outer = PUBLIC_OP.replace(Some(op));
-    let value = f();
-    PUBLIC_OP.set(outer);
-    value
-}
-
-/// The operation a bounds check of the kernel `op` is reported as.
-#[cfg(any(
-    all(feature = "metal", target_os = "macos"),
-    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
-    all(feature = "wgpu", not(target_arch = "wasm32"))
-))]
-fn public_op(op: &'static str) -> &'static str {
-    PUBLIC_OP.get().unwrap_or(op)
 }
 
 /// Failures for a test to inject into an accelerator's context, which has to be
