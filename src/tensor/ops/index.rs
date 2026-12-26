@@ -552,12 +552,12 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::InvalidAxis`] if `axis` is out of range, or
-    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on WGPU and
-    /// CUDA. `Bool` is not a matter of order — booleans do order — but of
+    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on
+    /// WGPU. `Bool` is not a matter of order — booleans do order — but of
     /// accumulation: the CPU kernel goes through the numeric dispatch, which
     /// has no accumulator type for `Bool` and declines there rather than
-    /// inventing one. The device restriction is that only the CPU and Metal
-    /// backends implement the underlying permutation kernel, and the others do
+    /// inventing one. The device restriction is that the WGPU backend does not
+    /// implement the underlying permutation kernel, and does
     /// not round-trip through the host behind the caller's back.
     pub fn sort(&self, axis: isize, descending: bool) -> Result<(Tensor, Tensor)> {
         const OP: &str = "sort";
@@ -577,10 +577,10 @@ impl Tensor {
     /// # Errors
     /// [`Error::InvalidAxis`] if `axis` is out of range,
     /// [`Error::InvalidArg`] if `k` exceeds the axis size, or
-    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on WGPU and
-    /// CUDA, for the reasons [`sort`](Tensor::sort) gives: `Bool` has no
-    /// accumulator type in the CPU numeric dispatch, and only the CPU and Metal
-    /// backends implement the permutation kernel both ops are built on.
+    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on
+    /// WGPU, for the reasons [`sort`](Tensor::sort) gives: `Bool` has no
+    /// accumulator type in the CPU numeric dispatch, and WGPU does not
+    /// implement the permutation kernel both ops are built on.
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};

@@ -1,3 +1,6 @@
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[path = "common/cuda.rs"]
+mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[path = "common/metal.rs"]
 mod gpu;
@@ -630,6 +633,14 @@ fn f16_statistics_do_not_overflow_on_metal() {
     }
 }
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn f16_statistics_do_not_overflow_on_cuda() {
+    if cuda::available() {
+        reduced_statistics_match_f32(&Device::Cuda(0), DType::F16).unwrap();
+    }
+}
+
 /// Gradients that `F16` can hold, of rules whose steps leave its range or round
 /// the answer away. `BF16` has the range but fewer digits.
 fn gradients_survive_their_intermediate_steps(device: &Device, dtype: DType) -> Result<()> {
@@ -732,6 +743,14 @@ fn reduced_gradients_survive_their_intermediate_steps() {
 fn f16_gradients_survive_their_intermediate_steps_on_metal() {
     if gpu::available() {
         gradients_survive_their_intermediate_steps(&Device::Metal(0), DType::F16).unwrap();
+    }
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn f16_gradients_survive_their_intermediate_steps_on_cuda() {
+    if cuda::available() {
+        gradients_survive_their_intermediate_steps(&Device::Cuda(0), DType::F16).unwrap();
     }
 }
 

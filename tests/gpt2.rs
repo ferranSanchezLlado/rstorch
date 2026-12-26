@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use rstorch::persist::{HostTensor, Limits, load_safetensors, save_safetensors};
 use rstorch::prelude::*;
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[path = "common/cuda.rs"]
+mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[path = "common/metal.rs"]
 mod metal;
@@ -25,6 +28,10 @@ fn devices() -> Vec<Device> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if metal::available() {
         devices.push(Device::Metal(0));
+    }
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    if cuda::available() {
+        devices.push(Device::Cuda(0));
     }
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
     if wgpu::available() {

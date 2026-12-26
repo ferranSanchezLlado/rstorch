@@ -32,7 +32,7 @@ use super::{
     coverage, evaluate, evaluate_with, float_host, judge,
 };
 use crate::backend::conv_geometry::Conv2dGeometry;
-use crate::backend::{Conv2dParams, ConvOp, FusedOp, ReduceOp, View, dispatch};
+use crate::backend::{Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::{DType, HostConv};
 use crate::error::Result;
@@ -620,7 +620,11 @@ fn binary_scalar(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
 
 fn unary(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
     let (op, (dims, _)) = (g.op(&UNARY_OPS), g.shape());
-    (Call::Unary(op), vec![g.view(dtype, &dims, Values::Wild)])
+    // The reference is wrong for large angles where Rust uses the GNU runtime of
+    // Windows, whose `sin` does not know enough digits of pi.
+    let wrong = cfg!(all(windows, target_env = "gnu")) && matches!(op, UnaryOp::Sin | UnaryOp::Cos);
+    let values = if wrong { Values::Grid } else { Values::Wild };
+    (Call::Unary(op), vec![g.view(dtype, &dims, values)])
 }
 
 fn compare(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
@@ -738,8 +742,8 @@ fn arg_sort(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
     (Call::ArgSort { axis, descending }, vec![x])
 }
 
-/// Channel counts: few, and either side of a 32-wide tile.
-const CHANNELS: [usize; 6] = [1, 2, 3, 5, 32, 33];
+/// Channel counts: few, and either side of a tile that is 32 or 64 wide.
+const CHANNELS: [usize; 7] = [1, 2, 3, 5, 32, 33, 65];
 
 /// A window, and an NCHW shape it fits in. Pooling caps the padding at half
 /// the window and ignores the dilation.

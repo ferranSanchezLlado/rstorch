@@ -168,19 +168,19 @@ compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
 I64/Bool storage. Individual operations can support fewer dtype combinations
-and return `Error::Unsupported` for the rest. CUDA has no kernels for `pow`,
-`prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sin`, `cos`, `expm1`,
-`log1p`, `sort` and `topk`, and WGPU has none for the last two. Higher-order derivatives work on
-every device, except through `prod`, which needs its operand on the CPU for them.
+and return `Error::Unsupported` for the rest. WGPU has no kernels for `sort`
+and `topk`. Higher-order derivatives work on every device, except through
+`prod`, which needs its operand on the CPU for them.
 
-Metal accumulates the gradients of repeated indices with unordered atomic adds,
-and so does CUDA for dense F32 tables, so an embedding gradient can differ in
-its last bits from one run to the next. CPU results do not.
+Metal and CUDA accumulate the gradients of repeated indices with unordered atomic
+adds, so an embedding gradient can differ in its last bits from one run to the
+next. CPU results do not.
 
 Metal treats F32 subnormals (below about `1.2e-38`) as zero, and so does WGPU
 where its driver does. `1e-40` equals `0` there, `argmax` of `[0, 1e-40]` is `0`
 instead of `1`, and on Metal, but not on WGPU, casting `1e-40` to `Bool` gives
-`false`. Sorting on Metal orders them as the CPU does.
+`false`. Sorting on Metal orders them as the CPU does. CUDA keeps them, except
+that the gradients of `index_select`, `gather` and embeddings add them up as zero.
 
 The CPU adds F32 values in F64. The accelerators add them in F32, WGPU always and
 Metal and CUDA from 64 elements on as partial sums, so a `sum` or `mean` of
@@ -213,33 +213,35 @@ have to be restored then. To keep a bad batch from updating them, call
 forward pass updates, such as `BatchNorm2d`'s, are affected even so.
 
 When a buffer cannot be allocated, the call that needed it returns an
-`Error::Backend` and the device can still be used. Metal can also run out of
-memory while it computes, which fails the results it was computing. On WGPU a
-lost device is permanent, and so is any other error that wgpu reports, including
-running out of memory anywhere else: every later call on that device fails.
-Waiting longer than a minute is an error that can be retried. wgpu does not report
-every failed command, so on this backend one can go unnoticed. With
-`panic = "abort"`, losing a WGPU device aborts the process, because wgpu itself
-panics.
+`Error::Backend` and the device can still be used. Before that, CUDA gives up the
+memory it keeps for reuse. Metal can also run out of memory while it computes,
+which fails the results it was computing. On WGPU a lost device is permanent, and
+so is any other error that wgpu reports, including running out of memory anywhere
+else: every later call on that device fails. Waiting longer than a minute is an
+error that can be retried. wgpu does not report every failed command, so on this
+backend one can go unnoticed. With `panic = "abort"`, losing a WGPU device aborts
+the process, because wgpu itself panics.
 
-Long loops are split into submissions of an estimated tenth of a second on an
-Apple M4 Pro, so that a driver does not kill them. That is no guarantee on a
-slower device. A WGPU convolution is split between output elements only: one
-whose single output sums over a very large image stays one submission.
+On CUDA about an eighth of the device's memory stays with the process once it has
+used that much, so that a training step does not have to ask for it again. Other
+processes cannot use it until this one ends or runs out of memory itself, and there is
+no setting to turn that off.
+
+Long loops are split into submissions, so that a driver does not kill them
+(Windows does after two seconds): of an estimated tenth of a second on an Apple M4
+Pro, and of up to 0.17 seconds on a GTX 1080 under CUDA. That is no guarantee on a
+slower device. A single output element of a WGPU or CUDA convolution is not split,
+however much it sums over: on that GTX 1080 it takes 0.22 seconds for each million
+weights. Nor are, on CUDA, a single row of `softmax` or `LayerNorm`, at 4
+milliseconds for each million elements, and a floating-point `sum`, `mean`, `max`
+or `min` along one axis, at 1 millisecond.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU
 ordinals are process-local adapter indices, not stable device identities; do
-not persist them. CUDA is built in CI but its kernels are validated locally
-because CI has no NVIDIA hardware.
-
-**CUDA has a known bug: `softmax`, and `LayerNorm` with its gradient, can
-return wrong values for rows of 64 or more elements.** A missing barrier lets
-one reduction overwrite the result of another before every thread has read it.
-Whether that happens depends on timing, and no error is reported. Attention
-uses both, so transformers are affected. The same race is fixed on Metal and
-WGPU. The CUDA changes since 1.0.0 are type-checked but have not been run on
-hardware.
+not persist them. CI builds the CUDA backend but has no NVIDIA hardware, so its
+tests run locally: so far on one GTX 1080 under Windows 11, with driver 582.78.
+Linux, WSL and newer GPUs have not been tried.
 
 On WSL, the CUDA feature needs a compatible NVIDIA Windows driver. The bundled
 PTX means the CUDA toolkit is not needed at runtime, and a Linux display driver

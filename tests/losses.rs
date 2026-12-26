@@ -9,6 +9,9 @@ use rstorch::{BackwardOptions, CrossEntropyOptions, Reduction};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[path = "common/cuda.rs"]
+mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[path = "common/metal.rs"]
 mod metal;
@@ -225,6 +228,16 @@ fn losses_on_metal() -> Result<()> {
     }
     a_label_that_is_no_class_is_an_error(Device::Metal(0))?;
     matches_pytorch(Device::Metal(0), DType::F32, 1e-6)
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn losses_on_cuda() -> Result<()> {
+    if !cuda::available() {
+        return Ok(());
+    }
+    a_label_that_is_no_class_is_an_error(Device::Cuda(0))?;
+    matches_pytorch(Device::Cuda(0), DType::F32, 1e-6)
 }
 
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]

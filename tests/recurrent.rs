@@ -9,6 +9,9 @@ use rstorch::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[path = "common/cuda.rs"]
+mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[path = "common/metal.rs"]
 mod metal;
@@ -128,6 +131,15 @@ fn matches_pytorch_on_metal() -> Result<()> {
         return Ok(());
     }
     matches_pytorch(Device::Metal(0))
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn matches_pytorch_on_cuda() -> Result<()> {
+    if !cuda::available() {
+        return Ok(());
+    }
+    matches_pytorch(Device::Cuda(0))
 }
 
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
@@ -340,4 +352,14 @@ fn half_precision_on_metal() -> Result<()> {
     }
     padded_steps_do_not_touch_the_gradients(Device::Metal(0))?;
     small_biases_survive_half_precision(Device::Metal(0))
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn half_precision_on_cuda() -> Result<()> {
+    if !cuda::available() {
+        return Ok(());
+    }
+    padded_steps_do_not_touch_the_gradients(Device::Cuda(0))?;
+    small_biases_survive_half_precision(Device::Cuda(0))
 }
