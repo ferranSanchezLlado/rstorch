@@ -83,7 +83,25 @@ pub(crate) fn known_failure<S>(checks: &Validations<S>) -> Option<&Arc<Validatio
 /// The checks of one device that `Device::synchronize` has to know about.
 pub(crate) struct Ledger<S>(Mutex<Entries<S>>);
 
+/// Room for one more check, given back unless it is used.
+pub(crate) struct Slot<'a, S>(&'a Ledger<S>);
+
+impl<S> Slot<'_, S> {
+    /// Add the check of a call that has succeeded in everything else.
+    pub(crate) fn watch(self, check: &Arc<Validation<S>>) {
+        self.0.entries().unread.push(Arc::clone(check));
+    }
+}
+
+impl<S> Drop for Slot<'_, S> {
+    fn drop(&mut self) {
+        self.0.entries().reserved -= 1;
+    }
+}
+
 struct Entries<S> {
+    /// [`Slot`]s of calls that are under way.
+    reserved: usize,
     /// In program order, whether or not their results are still alive.
     unread: Vec<Arc<Validation<S>>>,
     /// Those that failed and spoiled a result.
@@ -93,27 +111,32 @@ struct Entries<S> {
 impl<S> Default for Ledger<S> {
     fn default() -> Self {
         Ledger(Mutex::new(Entries {
+            reserved: 0,
             unread: Vec::new(),
             failed: Unreported::default(),
         }))
     }
 }
 
-impl<S: Send + Sync> Ledger<S> {
+impl<S> Ledger<S> {
     fn entries(&self) -> MutexGuard<'_, Entries<S>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
-    /// Whether the verdicts have to be read before another check may be added.
-    /// Asked first, so that no more than [`MAX_PENDING_VALIDATIONS`] add up even
-    /// if reading them keeps failing.
-    pub(crate) fn is_full(&self) -> bool {
-        self.entries().unread.len() >= MAX_PENDING_VALIDATIONS
-    }
-
-    /// Add the check of a call that has succeeded in everything else.
-    pub(crate) fn watch(&self, check: &Arc<Validation<S>>) {
-        self.entries().unread.push(Arc::clone(check));
+impl<S: Send + Sync> Ledger<S> {
+    /// Room for the check of a call that is about to start, or `None` if the
+    /// verdicts have to be read first. Asked before anything runs, so that no more
+    /// than [`MAX_PENDING_VALIDATIONS`] add up, however many threads there are and
+    /// even if reading them keeps failing.
+    pub(crate) fn reserve(&self) -> Option<Slot<'_, S>> {
+        let mut entries = self.entries();
+        if entries.unread.len() + entries.reserved >= MAX_PENDING_VALIDATIONS {
+            return None;
+        }
+        entries.reserved += 1;
+        drop(entries);
+        Some(Slot(self))
     }
 
     /// The checks without a verdict. That includes every such check behind any
@@ -125,7 +148,7 @@ impl<S: Send + Sync> Ledger<S> {
     /// Take note of the verdicts that were read.
     pub(crate) fn settle(&self) {
         let mut entries = self.entries();
-        let Entries { unread, failed } = &mut *entries;
+        let Entries { unread, failed, .. } = &mut *entries;
         unread.retain(|check| {
             if check.verdict.get().is_none() {
                 return true;
@@ -182,4 +205,29 @@ pub(crate) fn merge_validations<S>(sources: &[&Validations<S>]) -> Validations<S
         }
     }
     Arc::new(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_is_taken_with_the_question_and_given_back_unused() {
+        let ledger = Ledger::<()>::default();
+        let mut slots: Vec<_> = (0..MAX_PENDING_VALIDATIONS)
+            .map(|_| ledger.reserve().unwrap())
+            .collect();
+        assert!(ledger.reserve().is_none());
+        // One call failed, another went through.
+        drop(slots.pop());
+        let check = Validation::new((), "gather", 0, 1, &Arc::default());
+        ledger.reserve().unwrap().watch(&check);
+        assert_eq!(ledger.unread().len(), 1);
+        assert!(ledger.reserve().is_none());
+        check.verdict.set(Some(5)).unwrap();
+        ledger.settle();
+        assert!(ledger.reserve().is_some());
+        assert!(ledger.report_first().is_err());
+        assert!(ledger.report_first().is_ok());
+    }
 }

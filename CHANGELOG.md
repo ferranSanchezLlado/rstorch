@@ -239,12 +239,23 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   range that was found while running, as they do on Metal and CUDA. So far only
   reading the values did.
 - An optimizer step on Metal, CUDA or WGPU refuses a gradient, a parameter or a
-  moment that is already known to come from an index out of range, and changes
-  nothing. It does not wait to find out, so a loop that never reads its loss is
-  stopped some steps after the bad batch.
-- On Metal and CUDA, several unreported failures are now each reported by their
-  own tensor. Reading the result of the second used to return the first one's
-  error and forget both.
+  moment that is known to come from an index out of range by then, and changes
+  nothing. It does not wait to find out. A loop that never reads its loss is
+  stopped some steps after the bad batch on Metal, and on CUDA and WGPU once 256
+  index checks are waiting to be read.
+- What a program can notice on Metal beyond that, compared with 1.0.0. The first
+  three hold for CUDA as well:
+  - With several unreported failures, reading a tensor that failed returns its own
+    error and leaves the others to be reported. It used to return the earliest one
+    and forget the rest.
+  - A result with several invalid operands reports the first operand's error, not
+    the one that happened first.
+  - The 257th indexed operation without a read no longer returns an earlier
+    error; the next read or `Device::synchronize` does.
+  - A command buffer that fails always has the `op` `metal_command`; a read used
+    to give its own. It is reported in its turn instead of before any bad index,
+    and an unrelated operation that is encoded later no longer returns it.
+  - More than 1024 unreported failures end in an `Error::Backend` that says so.
 
 ### Fixed
 
@@ -388,11 +399,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   A product along one very long axis is slower for it: 65,536 elements take
   10 ms instead of 2 ms on an Apple M4 Pro.
 - Loops that run in order along a very long axis are split over several
-  submissions of an estimated tenth of a second or less: `prod`, `argmax`, `argmin`
+  submissions of an estimated tenth of a second or less on an Apple M4 Pro: `prod`, `argmax`, `argmin`
   and `matmul` on WGPU and Metal, reductions of I64 on Metal, and the gradients
   of `index_select` and `gather`, and convolutions, on WGPU. A line of 16.7
   million elements was one dispatch of one to five seconds, which a driver may
-  kill (Windows does after two). Results are unchanged to the last bit. `argmax`
+  kill (Windows does after two). One output of a WGPU convolution over a very
+  large image is still a single loop. Results are unchanged to the last bit. `argmax`
   and `argmin` on WGPU are also about three times faster.
 - After an index out of range on Metal or CUDA had been reported once, the
   results computed from it could be read, or saved to a checkpoint, as if they
@@ -408,7 +420,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - On WGPU, running out of memory, driver errors and a lost device are
   `Error::Backend` instead of a panic. Before either backend reports that a buffer
   could not be allocated, it waits for work in flight and gives up what is cached.
-  Other WGPU errors are permanent: the device fails every later call.
+  Other errors that wgpu reports are permanent: the device fails every later call.
+- `func::{vjp, jvp, hvp}` of a function whose derivative is zero report an invalid
+  vector, and a derivative on another device than the function's value reports what
+  went wrong there. Both returned a readable zero on Metal, CUDA and WGPU.
 - The gradient of `gather` on WGPU no longer reaches rows outside an index grid
   smaller than the input.
 - On WGPU, every gradient reports an out-of-range index or class label behind

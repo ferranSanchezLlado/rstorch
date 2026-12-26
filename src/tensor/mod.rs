@@ -62,10 +62,18 @@ impl Tensor {
         }))
     }
 
-    /// This value, reporting `source`'s deferred bounds checks as its own when
-    /// read (see `BackendOps::inherit_checks`). It keeps its place in the graph.
+    /// This value, reporting `source`'s deferred failures as its own when read
+    /// (see `BackendOps::inherit_checks`). It keeps its place in the graph.
+    ///
+    /// A device cannot carry what another one has still to find out, so if they
+    /// are on different ones this waits for `source`, and is its error if it
+    /// failed.
     pub(crate) fn inheriting_checks(self, source: &Tensor) -> Result<Tensor> {
         let backend = dispatch::backend(self.device());
+        if source.device() != self.device() {
+            dispatch::backend(source.device()).settle(source.storage().ready()?)?;
+            return Ok(self);
+        }
         Ok(
             match backend.inherit_checks(self.storage(), source.storage())? {
                 Some(storage) => Tensor(Arc::new(Inner {
@@ -996,7 +1004,7 @@ impl Tensor {
     /// What reading this tensor would report, as far as that is known already.
     /// Never waits for the device, nor realizes a deferred expression.
     pub(crate) fn known_failure(&self) -> Option<Arc<dyn crate::backend::deferred::Deferred>> {
-        dispatch::backend(self.device()).known_failure(self.storage().if_ready()?)
+        crate::lazy::known_failure(self.storage())
     }
 
     /// Move to `device`. A differentiable op: the backward pass moves the

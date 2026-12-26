@@ -11,7 +11,7 @@ use cudarc::nvrtc::Ptx;
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
-    deferred::Deferred,
+    deferred::{Deferred, Publishing},
     validation::{self, merge_validations},
 };
 use crate::device::Device;
@@ -82,10 +82,10 @@ impl Context {
                 .stream
                 .clone_dtoh(&validation.status)
                 .map_err(|error| backend_error(validation.op, error))?;
+            let index = (status[0] != 0).then_some(status[1]);
+            let _publishing = index.map(|_| Publishing::begin());
             // Another reader may have settled it first, to the same value.
-            let _ = validation
-                .verdict
-                .set((status[0] != 0).then_some(status[1]));
+            let _ = validation.verdict.set(index);
         }
         self.ledger.settle();
         Ok(())
@@ -129,23 +129,24 @@ impl CudaStorage {
     }
 
     /// This result of an indexing kernel, with the check of its own indices.
-    fn checked_by(mut self, own: IndexCheck) -> CudaStorage {
+    fn checked_by(mut self, own: IndexCheck<'_>) -> CudaStorage {
         let IndexCheck {
+            reserved,
             status,
             op,
             axis,
             bound,
         } = own;
-        let context = Arc::clone(&self.context);
         let own = Validation::new(status, op, axis, bound, &self.validations);
-        context.ledger.watch(&own);
+        reserved.watch(&own);
         self.validations = merge_validations(&[&self.validations, &Arc::new(vec![own])]);
         self
     }
 }
 
 /// A launched bounds check, on its way to the result it is about.
-struct IndexCheck {
+struct IndexCheck<'a> {
+    reserved: validation::Slot<'a, CudaSlice<i64>>,
     status: CudaSlice<i64>,
     op: &'static str,
     axis: usize,
@@ -543,16 +544,19 @@ fn copy_name(dtype: DType, into: bool) -> String {
 
 /// Launch the bounds check of `indices` against an axis of `bound` elements. Its
 /// verdict is read when a result that depends on it is.
-fn validate_indices(
-    context: &Arc<Context>,
+fn validate_indices<'a>(
+    context: &'a Arc<Context>,
     op: &'static str,
     indices: View<'_>,
     axis: usize,
     bound: usize,
-) -> Result<IndexCheck> {
-    if context.ledger.is_full() {
-        context.read_verdicts()?;
-    }
+) -> Result<IndexCheck<'a>> {
+    let reserved = loop {
+        match context.ledger.reserve() {
+            Some(reserved) => break reserved,
+            None => context.read_verdicts()?,
+        }
+    };
     let input = storage(op, context.ordinal, indices)?;
     let layout = device_layout(context, indices.layout())?;
     let (len, bound64, slot) = (indices.layout().num_elements() as u64, bound as u64, 0u64);
@@ -564,6 +568,7 @@ fn validate_indices(
         &layout.rank, &layout.offset, &len, &bound64, &slot
     )?;
     Ok(IndexCheck {
+        reserved,
         status,
         op,
         axis,

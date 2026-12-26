@@ -204,7 +204,9 @@ where
     };
     let product = match product {
         Some(product) => product,
-        None => y.zeros_like()?.inheriting_checks(y)?,
+        None => y
+            .zeros_like()?
+            .inheriting_all_checks(&[&applied.input, y, v])?,
     };
     let y = applied.y.clone();
     drop(applied);
@@ -368,8 +370,11 @@ impl Applied {
     fn pull(&self, y: &Tensor, seed: Option<&Tensor>, create_graph: bool) -> Result<Tensor> {
         match pull(self.op, y, &self.input, seed, create_graph)? {
             Some(gradient) => Ok(gradient),
-            // As zero as it is, it is not valid if `y` is not.
-            None => self.input.zeros_like()?.inheriting_checks(y),
+            // As zero as it is, it is not valid if what it is a product of is not.
+            None => {
+                let operands: Vec<&Tensor> = [&self.input, y].into_iter().chain(seed).collect();
+                self.input.zeros_like()?.inheriting_all_checks(&operands)
+            }
         }
     }
 
@@ -379,7 +384,7 @@ impl Applied {
         let rows = y.num_elements();
         if rows == 0 || y.node().is_none() {
             let (dtype, device) = (self.input.dtype(), self.input.device());
-            return Tensor::zeros(dims, dtype, &device)?.inheriting_checks(y);
+            return Tensor::zeros(dims, dtype, &device)?.inheriting_all_checks(&[&self.input, y]);
         }
         let device = y.device();
         let positions = Tensor::index_range(rows, &device)?;

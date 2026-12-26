@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 
@@ -21,6 +21,11 @@ impl Reported {
 
     fn set(&self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether both are about the same public call.
+    fn is(&self, other: &Reported) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -39,11 +44,57 @@ pub(crate) fn report(failure: &(impl Deferred + ?Sized)) -> Error {
     failure.error()
 }
 
+/// How many times a device has begun and finished telling its results that a
+/// failure was found. While one is at it, some of them know and others do not yet.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// Held by whoever passes a new failure on to the results it is behind.
+pub(crate) struct Publishing(());
+
+impl Publishing {
+    pub(crate) fn begin() -> Publishing {
+        BEGUN.fetch_add(1, Ordering::SeqCst);
+        Publishing(())
+    }
+}
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        FINISHED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// What `look` finds when no failure is being passed on, by looking again if one
+/// was. That only takes as long as marking the results does, during which nobody
+/// waits for a device. If new failures keep coming in, the last look has to do.
+pub(crate) fn undisturbed<T>(mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    const LOOKS: usize = 100;
+    for _ in 0..LOOKS {
+        let begun = loop {
+            // In this order, so that equal numbers mean that nobody was at it.
+            let finished = FINISHED.load(Ordering::SeqCst);
+            let begun = BEGUN.load(Ordering::SeqCst);
+            if begun == finished {
+                break begun;
+            }
+            std::thread::yield_now();
+        };
+        let found = look();
+        if found.is_some() || BEGUN.load(Ordering::SeqCst) == begun {
+            return found;
+        }
+    }
+    None
+}
+
 /// The failures of a device that no call has returned yet, in the order they were
 /// found.
 pub(crate) struct Unreported<F> {
     failures: Vec<Arc<F>>,
-    /// Whether there were more than are kept.
+    /// Whether there were more than are kept. They come after `failures`, and
+    /// nothing is added behind them, so that a later failure is not reported as if
+    /// it were the first.
     overflowed: bool,
 }
 
@@ -62,7 +113,8 @@ impl<F> Default for Unreported<F> {
 
 impl<F: Deferred> Unreported<F> {
     pub(crate) fn push(&mut self, failure: &Arc<F>) {
-        if failure.reported().get() {
+        let same = |kept: &Arc<F>| kept.reported().is(failure.reported());
+        if self.overflowed || failure.reported().get() || self.failures.iter().any(same) {
             return;
         }
         if self.failures.len() == MOST_KEPT {
@@ -77,28 +129,30 @@ impl<F: Deferred> Unreported<F> {
 
     /// Report the first of them. The caller has to start over from there, so the
     /// others are regarded as reported with it.
+    ///
+    /// Of those beyond [`MOST_KEPT`] it can only be said that there were some,
+    /// even if all of their tensors have been read since.
     pub(crate) fn report_first(&mut self) -> Result<()> {
         let Unreported {
             failures,
             overflowed,
         } = std::mem::take(self);
         let mut unreported = failures.iter().filter(|failure| !failure.reported().get());
-        let Some(first) = unreported.next() else {
-            if overflowed {
-                return Err(Error::Backend {
-                    op: "synchronize",
-                    msg: format!(
-                        "more than {MOST_KEPT} deferred failures were waiting to be reported, \
-                         and those beyond that were not kept; the results they belong to still \
-                         report them"
-                    ),
-                });
-            }
-            return Ok(());
-        };
-        let error = report(&**first);
-        unreported.for_each(|failure| failure.reported().set());
-        Err(error)
+        if let Some(first) = unreported.next() {
+            let error = report(&**first);
+            unreported.for_each(|failure| failure.reported().set());
+            return Err(error);
+        }
+        if overflowed {
+            return Err(Error::Backend {
+                op: "synchronize",
+                msg: format!(
+                    "more than {MOST_KEPT} deferred failures were waiting to be reported, and \
+                     those beyond that were not kept; the results they belong to still report them"
+                ),
+            });
+        }
+        Ok(())
     }
 }
 

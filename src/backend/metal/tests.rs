@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
-use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
+use super::{COMMIT_THRESHOLD, MTLDevice as _, MTLLibrary as _};
 use crate::backend::conformance::{self, Call, generated};
 use crate::backend::faults::PRIVATE_ORDINAL;
 use crate::backend::{ArgReduceOp, BackendOps as _, FusedOp, ReduceOp, View, dispatch};
@@ -19,6 +19,13 @@ static HARDWARE_LANE: Mutex<()> = Mutex::new(());
 /// the same context may report it, and tests elsewhere read [`METAL`] without
 /// taking the lane.
 pub(crate) const SPOILED: Device = Device::Metal(PRIVATE_ORDINAL + 7);
+
+/// Device 0 with a context for tests that count what it does.
+const COUNTED: Device = Device::Metal(PRIVATE_ORDINAL + 8);
+
+fn counted() -> Arc<super::Context> {
+    super::context(PRIVATE_ORDINAL + 8).unwrap()
+}
 
 /// Serialize hardware tests, but make ordinary no-GPU development runs
 /// pass cleanly. A panic in one hardware test does not stop the others: a test
@@ -499,38 +506,32 @@ fn saturating_tanh_matches_the_cpu_through_the_overflow_region() {
 
 #[test]
 fn async_submission_batches_defers_waits_and_reaps() {
+    const METAL: Device = COUNTED;
     let Some(_lane) = hardware_lane() else { return };
-    let before_dispatch = INSTRUMENTATION.dispatches.load(Ordering::Relaxed);
-    let before_commit = INSTRUMENTATION.commits.load(Ordering::Relaxed);
-    let before_wait = INSTRUMENTATION.waits.load(Ordering::Relaxed);
+    let counters = &counted().counters;
+    let before_dispatch = counters.dispatches.load(Ordering::Relaxed);
+    let before_commit = counters.commits.load(Ordering::Relaxed);
+    let before_wait = counters.waits.load(Ordering::Relaxed);
     let mut value = Tensor::ones([16], DType::F32, &METAL).unwrap();
     for _ in 0..COMMIT_THRESHOLD + 8 {
         value = value.add_scalar(1.0).unwrap();
     }
     assert_eq!(
-        INSTRUMENTATION.waits.load(Ordering::Relaxed),
+        counters.waits.load(Ordering::Relaxed),
         before_wait,
         "device-ordered operations must not wait"
     );
     assert!(
-        INSTRUMENTATION.commits.load(Ordering::Relaxed) > before_commit,
+        counters.commits.load(Ordering::Relaxed) > before_commit,
         "the threshold must commit without waiting"
     );
     assert_eq!(
         value.to_vec::<f32>().unwrap(),
         vec![(COMMIT_THRESHOLD + 9) as f32; 16]
     );
-    assert!(INSTRUMENTATION.waits.load(Ordering::Relaxed) > before_wait);
-    assert!(
-        INSTRUMENTATION.dispatches.load(Ordering::Relaxed) - before_dispatch
-            >= COMMIT_THRESHOLD + 8
-    );
-    assert!(
-        INSTRUMENTATION
-            .max_dispatches_per_buffer
-            .load(Ordering::Relaxed)
-            >= COMMIT_THRESHOLD
-    );
+    assert!(counters.waits.load(Ordering::Relaxed) > before_wait);
+    assert!(counters.dispatches.load(Ordering::Relaxed) - before_dispatch >= COMMIT_THRESHOLD + 8);
+    assert!(counters.max_dispatches_per_buffer.load(Ordering::Relaxed) >= COMMIT_THRESHOLD);
     let context = super::context(0).unwrap();
     let submission = context.submission.lock().unwrap();
     assert!(submission.open.is_none());
@@ -541,35 +542,29 @@ fn async_submission_batches_defers_waits_and_reaps() {
     drop(submission);
     eprintln!(
         "async counters: dispatches={}, commits={}, waits={}, max_dispatches_per_buffer={}, max_pending={}",
-        INSTRUMENTATION.dispatches.load(Ordering::Relaxed) - before_dispatch,
-        INSTRUMENTATION.commits.load(Ordering::Relaxed) - before_commit,
-        INSTRUMENTATION.waits.load(Ordering::Relaxed) - before_wait,
-        INSTRUMENTATION
-            .max_dispatches_per_buffer
-            .load(Ordering::Relaxed),
-        INSTRUMENTATION.max_pending.load(Ordering::Relaxed),
+        counters.dispatches.load(Ordering::Relaxed) - before_dispatch,
+        counters.commits.load(Ordering::Relaxed) - before_commit,
+        counters.waits.load(Ordering::Relaxed) - before_wait,
+        counters.max_dispatches_per_buffer.load(Ordering::Relaxed),
+        counters.max_pending.load(Ordering::Relaxed),
     );
 }
 
 #[test]
 fn cat_and_stack_do_not_cross_the_host_boundary() {
+    const METAL: Device = COUNTED;
     let Some(_lane) = hardware_lane() else { return };
-    let input_count = INSTRUMENTATION.transfer_in.load(Ordering::Relaxed);
-    let output_count = INSTRUMENTATION.transfer_out.load(Ordering::Relaxed);
+    let counters = &counted().counters;
+    let input_count = counters.transfer_in.load(Ordering::Relaxed);
+    let output_count = counters.transfer_out.load(Ordering::Relaxed);
     let a = Tensor::ones([2, 3], DType::F32, &METAL).unwrap();
     let b = Tensor::full([2, 3], 2.0, DType::F32, &METAL).unwrap();
     let cat = Tensor::cat(&[&a, &b], 0).unwrap();
     let stack = Tensor::stack(&[&a, &b], 1).unwrap();
     assert_eq!(cat.device(), METAL);
     assert_eq!(stack.device(), METAL);
-    assert_eq!(
-        INSTRUMENTATION.transfer_in.load(Ordering::Relaxed),
-        input_count
-    );
-    assert_eq!(
-        INSTRUMENTATION.transfer_out.load(Ordering::Relaxed),
-        output_count
-    );
+    assert_eq!(counters.transfer_in.load(Ordering::Relaxed), input_count);
+    assert_eq!(counters.transfer_out.load(Ordering::Relaxed), output_count);
 }
 
 #[test]
@@ -820,29 +815,50 @@ fn an_explicit_flush_reports_a_deferred_bounds_verdict() {
     assert_eq!(y.to_vec::<f32>().unwrap(), vec![4.0, 5.0]);
 }
 
-/// Results without elements add dependencies but no dispatch, and must not pile
-/// up until the next one.
+/// Results without elements add dependencies but no dispatch. They must not pile
+/// up, neither until the next one nor behind command buffers that take long.
 #[test]
 fn a_loop_of_empty_results_keeps_a_bounded_journal() {
     let Some(_lane) = hardware_lane() else { return };
-    let context = super::context(0).unwrap();
-    METAL.synchronize().unwrap();
-    let mut empty = Tensor::zeros([0, 3], DType::F32, &METAL).unwrap();
-    // Without anything in flight there is no journal to add to.
-    let _in_flight = Tensor::ones([4], DType::F32, &METAL)
-        .unwrap()
-        .neg()
-        .unwrap();
-    for _ in 0..3 * super::MAX_EDGES {
-        empty = empty.neg().unwrap();
+    let device = Device::Metal(PRIVATE_ORDINAL + 10);
+    let context = super::context(PRIVATE_ORDINAL + 10).unwrap();
+    let edges = || {
         let submission = super::lock(&context.submission);
-        let open = submission
-            .open
-            .as_ref()
-            .map(|open| open.journal.edges.len());
-        assert!(open.unwrap_or(0) < super::MAX_EDGES);
-        let pending = submission.pending.iter().map(|p| p.journal.edges.len());
-        assert!(pending.sum::<usize>() < 2 * super::MAX_EDGES);
+        let open = submission.open.iter().map(|open| &open.journal);
+        let pending = submission.pending.iter().map(|pending| &pending.journal);
+        let journals: Vec<_> = pending.chain(open).collect();
+        let metadata: usize = journals.iter().map(|journal| journal.metadata).sum();
+        assert_eq!(metadata, submission.metadata);
+        journals.iter().map(|j| j.edges.len()).sum::<usize>()
+    };
+    for busy in [false, true] {
+        let mut empty = Tensor::zeros([0, 3], DType::F32, &device).unwrap();
+        let bad = Tensor::from_vec(vec![5i64], [1], &device).unwrap();
+        let one = Tensor::ones([1, 3], DType::F32, &device).unwrap();
+        device.synchronize().unwrap();
+        super::lock(&context.submission).held = busy;
+        // Without anything in flight there is no journal to add to.
+        let failed = one.index_select(0, &bad).unwrap();
+        super::commit_open(&context, &mut super::lock(&context.submission));
+        empty = Tensor::cat(&[&empty, &failed.narrow(0, 0, 0).unwrap()], 0).unwrap();
+        let mut most = 0;
+        for _ in 0..3 * super::MAX_METADATA {
+            empty = empty.neg().unwrap();
+            most = most.max(edges());
+        }
+        assert!(
+            most <= super::MAX_METADATA + COMMIT_THRESHOLD,
+            "{busy}: {most}"
+        );
+        assert!(!busy || most >= super::MAX_METADATA, "{most}");
+        super::lock(&context.submission).held = false;
+        // Nothing was lost on the way.
+        let read = empty.to_vec::<f32>();
+        assert!(
+            matches!(read, Err(Error::IndexOutOfBounds { index: 5, .. })),
+            "{read:?}"
+        );
+        assert_eq!(edges(), 0);
     }
 }
 
@@ -1049,7 +1065,9 @@ fn f16_accumulators_remain_wide_on_hardware() {
 
 #[test]
 fn finite_differences_and_training_step_stay_device_resident() {
+    const METAL: Device = COUNTED;
     let Some(_lane) = hardware_lane() else { return };
+    let counters = &counted().counters;
     let input = Tensor::from_vec(vec![0.25f32, -0.5, 1.0, 0.75], [2, 2], &METAL).unwrap();
     crate::testing::check_grad(
         |xs| xs[0].matmul(&xs[0].transpose(0, 1)?)?.gelu()?.sum_all(),
@@ -1075,8 +1093,8 @@ fn finite_differences_and_training_step_stay_device_resident() {
     };
     let x = Tensor::from_vec(vec![1.0f32, 0.0, 0.0, 1.0], [2, 2], &METAL).unwrap();
     let labels = Tensor::from_vec(vec![0i64, 1], [2], &METAL).unwrap();
-    let transfer_in = INSTRUMENTATION.transfer_in.load(Ordering::Relaxed);
-    let transfer_out = INSTRUMENTATION.transfer_out.load(Ordering::Relaxed);
+    let transfer_in = counters.transfer_in.load(Ordering::Relaxed);
+    let transfer_out = counters.transfer_out.load(Ordering::Relaxed);
     let loss = model
         .forward(&x, Mode::TRAIN)
         .unwrap()
@@ -1088,13 +1106,10 @@ fn finite_differences_and_training_step_stay_device_resident() {
     // The first Adam step allocates its initial moment state on-device.
     // This constructor-side write is not a device-to-host fallback.
     assert_eq!(
-        INSTRUMENTATION.transfer_in.load(Ordering::Relaxed),
+        counters.transfer_in.load(Ordering::Relaxed),
         transfer_in + 1
     );
-    assert_eq!(
-        INSTRUMENTATION.transfer_out.load(Ordering::Relaxed),
-        transfer_out
-    );
+    assert_eq!(counters.transfer_out.load(Ordering::Relaxed), transfer_out);
 }
 
 #[test]
@@ -1283,16 +1298,17 @@ fn bounds_report_names_the_first_bad_index_of_a_strided_view() {
 fn checks_of_many_command_buffers_stay_apart() {
     const METAL: Device = SPOILED;
     let Some(_lane) = hardware_lane() else { return };
+    let context = super::context(PRIVATE_ORDINAL + 7).unwrap();
     let _ = METAL.synchronize();
     let x = Tensor::zeros([4], DType::F32, &METAL).unwrap();
     let pick = |id: i64| Tensor::from_vec(vec![id], [1], &METAL).unwrap();
     let (good, bad) = (pick(0), pick(5));
-    let waits = INSTRUMENTATION.waits.load(Ordering::Relaxed);
+    let waits = context.counters.waits.load(Ordering::Relaxed);
     let picked: Vec<Tensor> = (0..5 * COMMIT_THRESHOLD)
         .map(|i| x.index_select(0, if i % 37 == 36 { &bad } else { &good }))
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(INSTRUMENTATION.waits.load(Ordering::Relaxed), waits);
+    assert_eq!(context.counters.waits.load(Ordering::Relaxed), waits);
     // From here on every tensor speaks for itself.
     assert!(METAL.synchronize().is_err());
     for (i, picked) in picked.iter().enumerate() {
@@ -1705,9 +1721,13 @@ fn prod_stays_finite_where_the_cpu_product_is() {
 /// computes. The factors make every regrouping of a product round differently.
 #[test]
 fn long_loops_are_split_without_changing_them() {
+    const METAL: Device = COUNTED;
     const N: usize = 100_000;
     let Some(_lane) = hardware_lane() else { return };
-    let metal = super::MetalBackend { ordinal: 0 };
+    let counters = &counted().counters;
+    let metal = super::MetalBackend {
+        ordinal: PRIVATE_ORDINAL + 8,
+    };
     let mut rng = Rng::seed(11);
     let factors: Vec<f32> = (0..2 * N)
         .map(|_| rng.uniform(0.99, 1.0101) as f32)
@@ -1772,7 +1792,7 @@ fn long_loops_are_split_without_changing_them() {
             let depth = 4 * N / 50 / 16 * 16 + 5;
             let lhs = on(&noise[..rows * depth], [rows, depth], dtype);
             let rhs = on(&noise[..depth * columns], [depth, columns], dtype);
-            for simdgroup_matrix in [super::context(0).unwrap().simdgroup_matrix, false] {
+            for simdgroup_matrix in [counted().simdgroup_matrix, false] {
                 let whole = bits(metal.matmul_with(lhs.view(), rhs.view(), simdgroup_matrix));
                 for segment in [16, 1600, depth / 2 / 16 * 16] {
                     let split =
@@ -1783,7 +1803,7 @@ fn long_loops_are_split_without_changing_them() {
         }
     }
     // The public path, one element past the real segment.
-    let commits = || INSTRUMENTATION.commits.load(Ordering::Relaxed);
+    let commits = || counters.commits.load(Ordering::Relaxed);
     let line = Tensor::full([1, super::LINE_SEGMENT + 1], 1.0, DType::F32, &METAL).unwrap();
     let before = commits();
     assert_eq!(line.prod(1).unwrap().to_vec::<f32>().unwrap(), [1.0]);
@@ -1910,9 +1930,11 @@ fn sorting_orders_subnormals_like_the_cpu() {
 /// repeatedly: a deferred check must not cost a wait.
 #[test]
 fn a_training_step_waits_for_nothing() {
+    const METAL: Device = COUNTED;
     let Some(_lane) = hardware_lane() else { return };
-    let waits = || INSTRUMENTATION.waits.load(Ordering::Relaxed);
-    let dispatches = || INSTRUMENTATION.dispatches.load(Ordering::Relaxed);
+    let counters = &counted().counters;
+    let waits = || counters.waits.load(Ordering::Relaxed);
+    let dispatches = || counters.dispatches.load(Ordering::Relaxed);
     let mut rng = Rng::seed(3);
     let mut table = crate::nn::Embedding::new(32, 32, &METAL, &mut rng).unwrap();
     let ids = Tensor::from_vec((0..16i64).collect::<Vec<_>>(), [16], &METAL).unwrap();
@@ -2131,9 +2153,9 @@ fn a_failed_command_buffer_spares_what_it_did_not_compute() {
     loss.realize().unwrap();
     context.command_fault.arm(0, 1);
     let unrelated = Tensor::ones([1], DType::F32, &device).unwrap().neg();
-    let before = INSTRUMENTATION.dispatches.load(Ordering::Relaxed);
+    let before = context.counters.dispatches.load(Ordering::Relaxed);
     let grads = loss.backward().unwrap();
-    assert_eq!(INSTRUMENTATION.dispatches.load(Ordering::Relaxed), before);
+    assert_eq!(context.counters.dispatches.load(Ordering::Relaxed), before);
     assert!(unrelated.unwrap().item().is_err());
     assert_eq!(grads.wrt(&layer).unwrap().to_vec::<f32>().unwrap(), [1.0]);
     layer.set(grads.wrt(&layer).unwrap()).unwrap();
@@ -2149,7 +2171,7 @@ fn a_status_buffer_can_be_reclaimed_from_work_in_flight() {
     let x = Tensor::ones([2], DType::F32, &device).unwrap();
     let ids = Tensor::from_vec(vec![1i64], [1], &device).unwrap();
     drop(x.neg().unwrap());
-    let waits = || INSTRUMENTATION.waits.load(Ordering::Relaxed);
+    let waits = || context.counters.waits.load(Ordering::Relaxed);
     let before = waits();
     // It is the first allocation of a lookup, before the output.
     super::lock(&context.pool).by_size.clear();
@@ -2234,5 +2256,62 @@ fn a_result_of_several_command_buffers_needs_all_of_them() {
             let read = metal.transfer_out(View::new(&result, &layout));
             assert!(read.is_err(), "{name} without segment {lost}");
         }
+    }
+}
+
+/// An operand that was invalid already is what a result reports, whichever it is
+/// and whatever becomes of the command buffer. That it failed is still reported
+/// for the device.
+#[test]
+fn an_operand_that_failed_comes_before_the_command_buffer() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Metal(PRIVATE_ORDINAL + 9);
+    let context = super::context(PRIVATE_ORDINAL + 9).unwrap();
+    let healthy = Tensor::ones([1], DType::F32, &device).unwrap();
+    let ids = Tensor::from_vec(vec![76i64], [1], &device).unwrap();
+    let bad = healthy.index_select(0, &ids).unwrap();
+    assert!(device.synchronize().is_err());
+    type Op<'a> = &'a dyn Fn() -> crate::Result<Tensor>;
+    let ops: [(&str, Op<'_>, bool); 6] = [
+        ("bad.neg()", &|| bad.neg(), true),
+        ("healthy + bad", &|| healthy.add(&bad), true),
+        ("bad + healthy", &|| bad.add(&healthy), true),
+        ("cat", &|| Tensor::cat(&[&healthy, &bad], 0), true),
+        // Its first operand is lost with the command buffer, before `bad` counts.
+        ("(-healthy) + bad", &|| healthy.neg()?.add(&bad), false),
+        ("healthy.neg()", &|| healthy.neg(), false),
+    ];
+    for (name, op, operand) in ops {
+        context.command_fault.arm(0, 1);
+        let result = op().unwrap();
+        let flushed = device.synchronize().unwrap_err().to_string();
+        assert!(flushed.contains("injected"), "{name}: {flushed}");
+        device.synchronize().unwrap();
+        let read = result.sum_all().unwrap().item().unwrap_err().to_string();
+        let want = if operand { "index 76" } else { "injected" };
+        assert!(read.contains(want), "{name}: {read}");
+    }
+}
+
+/// The kernels divide by the width of a row; the layers refuse one of nothing
+/// before that.
+#[test]
+fn rows_without_a_width_are_refused() {
+    let Some(_lane) = hardware_lane() else { return };
+    let x = Tensor::zeros([2, 0], DType::F32, &METAL).unwrap();
+    let affine = Tensor::zeros([0], DType::F32, &METAL).unwrap();
+    let backend = dispatch::backend(METAL);
+    let norm = [x.view(), affine.view(), affine.view()];
+    let backward = [x.view(), x.view(), x.view(), affine.view()];
+    for (op, inputs, scalars) in [
+        (FusedOp::Softmax, &norm[..1], &[][..]),
+        (FusedOp::LayerNorm, &norm[..], &[1e-5][..]),
+        (FusedOp::LayerNorm, &backward[..], &[][..]),
+    ] {
+        let result = backend.fused(op, inputs, scalars).map(drop);
+        assert!(
+            matches!(result, Err(Error::InvalidArg { .. })),
+            "{op:?}: {result:?}"
+        );
     }
 }

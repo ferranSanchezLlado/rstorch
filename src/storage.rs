@@ -218,14 +218,6 @@ impl Storage {
         }
     }
 
-    /// The backing storage, if it is there already.
-    pub(crate) fn if_ready(&self) -> Option<&Storage> {
-        match self {
-            Storage::Pending(pending) => pending.cache.get()?.if_ready(),
-            _ => Some(self),
-        }
-    }
-
     /// Whether this handle denotes a pending expression.
     pub(crate) fn is_pending(&self) -> bool {
         matches!(self, Storage::Pending(_))

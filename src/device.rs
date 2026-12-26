@@ -78,6 +78,11 @@ impl Device {
     /// soon as its work is queued, and a backend otherwise synchronizes only at
     /// a host boundary ([`Tensor::to_vec`](crate::Tensor::to_vec),
     /// [`to_scalar`](crate::Tensor::to_scalar), [`item`](crate::Tensor::item)).
+    /// The exceptions are a call that finds no memory left, which waits for work
+    /// in flight to free some, one that is too far ahead of the device (on CUDA and
+    /// WGPU by 256 index checks that have not been read back, on Metal by as many
+    /// command buffers as its queue holds or the bookkeeping for them), and a
+    /// derivative that is on another device than the value it is of.
     /// A GPU backend can therefore be many dispatches behind the calls that
     /// appear to have produced its tensors — Metal and WGPU accumulate encoded
     /// work in one command buffer and submit it in batches. This is the explicit
@@ -110,6 +115,10 @@ impl Device {
     /// once, and any others found by then are regarded as reported with it. A
     /// lost device fails every call.
     ///
+    /// Up to 1024 failures are kept for this, in order. If there were more, the
+    /// next one reported after those is an [`Error::Backend`](crate::Error::Backend)
+    /// that says so, even if each of their tensors has been read in the meantime.
+    ///
     /// # Deferred failures
     ///
     /// The accelerators find an index out of range in an `index_select`,
@@ -132,23 +141,34 @@ impl Device {
     /// work before it, also for that of other threads. On WGPU only this method
     /// is.
     ///
+    /// What is reported for the device is reported to whoever asks first. That
+    /// can be another thread, or on Metal and CUDA even a `format!` of a healthy
+    /// tensor, and leaves `Ok` for this method to return. Read or
+    /// [realize](crate::Tensor::realize) a result to find out about that result.
+    ///
     /// The CPU looks at the indices first and fails the call itself.
     ///
-    /// Before it changes anything, an optimizer step looks for a gradient, a
-    /// parameter or a moment that is *known* to be invalid, and refuses it. It
-    /// does not wait to find out, so a step on a bad batch usually comes too
-    /// early and goes through. A loop that never reads anything back is stopped
-    /// at a later step, once the device has got that far: typically a few steps
-    /// on Metal, and up to about 256 indexed operations on CUDA and WGPU. (A
-    /// step can still wait for other reasons: to free memory, to make room for
-    /// more index checks, or to realize deferred expressions.) Realizing the loss
-    /// before the step keeps a bad batch out on every device, at the price of
-    /// waiting for it.
+    /// # Training
     ///
-    /// To recover from a step that went through, restore the model *and* the
-    /// optimizer (`load_state`, or a new one): momentum and Adam's moments came
-    /// from the same gradient, and would pass the failure back to a restored
-    /// model.
+    /// Before it changes anything, an optimizer step refuses a gradient, a
+    /// parameter or a moment that is *known* to be invalid when it looks. It does
+    /// not wait to find out, so a step on a bad batch usually comes too early and
+    /// goes through, and a later one is refused. How much later depends on when
+    /// the host learns of it. On Metal that is as the work completes, so it
+    /// depends on how far ahead of the device the loop is. CUDA and WGPU keep it
+    /// until something reads from the device, or until 256 index checks are
+    /// waiting: a loop that reads nothing back and goes on to use indices is
+    /// stopped after that many, and one that does neither is not stopped at all.
+    ///
+    /// Realizing the loss before the step keeps the step from happening, on every
+    /// device, at the price of waiting for it. It does not undo what the forward
+    /// pass did: the running statistics of a `BatchNorm2d` in training mode have
+    /// been updated from the bad batch by then.
+    ///
+    /// To recover, restore the model with its buffers, and after a step that went
+    /// through the optimizer as well (`load_state`, or a new one): momentum and
+    /// Adam's moments came from the same gradient, and would pass the failure back
+    /// to a restored model.
     ///
     /// # Examples
     ///
