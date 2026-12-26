@@ -455,7 +455,10 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         | UnaryOp::Round
         | UnaryOp::Erf
         | UnaryOp::Softplus
-        | UnaryOp::Expm1 => unreachable!("declined before dispatch"),
+        | UnaryOp::Expm1
+        | UnaryOp::Log1p
+        | UnaryOp::Sin
+        | UnaryOp::Cos => unreachable!("declined before dispatch"),
     }
 }
 
@@ -1358,6 +1361,9 @@ impl BackendOps for CudaBackend {
                     | UnaryOp::Erf
                     | UnaryOp::Softplus
                     | UnaryOp::Expm1
+                    | UnaryOp::Log1p
+                    | UnaryOp::Sin
+                    | UnaryOp::Cos
             )
         {
             return Err(unsupported("unary", x));

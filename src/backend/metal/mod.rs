@@ -879,8 +879,12 @@ fn op_code_unary(op: UnaryOp) -> u32 {
         UnaryOp::Ceil => 12,
         UnaryOp::Round => 13,
         UnaryOp::Erf => 14,
-        // No Metal shader; `unary` declines these before reaching here.
-        UnaryOp::Softplus | UnaryOp::Expm1 => unreachable!("guarded by the caller"),
+        UnaryOp::Expm1 => 15,
+        UnaryOp::Log1p => 16,
+        UnaryOp::Sin => 17,
+        UnaryOp::Cos => 18,
+        // No Metal shader; `unary` declines it before reaching here.
+        UnaryOp::Softplus => unreachable!("guarded by the caller"),
     }
 }
 
@@ -2657,8 +2661,8 @@ impl BackendOps for MetalBackend {
         supported_dtype("unary", x.dtype(), x.device())?;
         if x.dtype() == DType::Bool
             || (x.dtype() == DType::I64 && !matches!(op, UnaryOp::Neg | UnaryOp::Abs))
-            // The op layer composes these from other ops off the CPU.
-            || matches!(op, UnaryOp::Softplus | UnaryOp::Expm1)
+            // The op layer composes this one from other ops off the CPU.
+            || op == UnaryOp::Softplus
         {
             return Err(unsupported("unary", x));
         }

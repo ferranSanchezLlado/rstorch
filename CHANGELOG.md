@@ -129,6 +129,20 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   See `examples/gpt2.rs`.
 - `DecoderTransformer::reseed_dropout` starts new dropout masks, which a loaded
   model needs for them to differ between runs.
+- `Tensor::cross_entropy_with` takes `CrossEntropyOptions`: class weights, label
+  smoothing, a label to ignore, and a `Reduction` to the mean, the sum, or one
+  loss per row. Its targets are class labels or probabilities. `cross_entropy`
+  and `cross_entropy_ignore_index` are shorthands for it and unchanged.
+- `Tensor::nll_loss` is the same for a model that returns log-probabilities.
+- `Tensor::binary_cross_entropy_with_logits` (with an optional weight for the
+  positive class), `l1_loss`, `huber_loss` and `kl_div`, each with a `Reduction`.
+  These losses agree with PyTorch 2.16 in value and gradient. Where that returns
+  NaN for a mean over nothing, a masked class, or a KL target of zero, they
+  return zero; their docs say when.
+- `Tensor::sin`, `cos`, `expm1` and `log1p`, on every device but CUDA, and
+  `Tensor::logsumexp` and `logsumexp_keepdim`, on all of them. The typed tensors
+  have the first four too.
+- `nn::init::trunc_normal` and `nn::init::orthogonal`.
 - `persist::TrainState` saves a training run and continues it exactly: model,
   optimizer (`Sgd`, `Adam`, or your own through `persist::OptimizerState`),
   random streams, frozen parameters, and named generators, tensors and counters

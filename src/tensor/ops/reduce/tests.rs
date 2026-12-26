@@ -2,6 +2,7 @@
 //! `correction` conventions, keepdim spellings, and gradients.
 
 use super::*;
+use crate::backend::for_each_test_device;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::shape::Shape;
@@ -1081,4 +1082,40 @@ fn grad_flows_through_a_reduction_chain() {
         },
         &x,
     );
+}
+
+#[test]
+fn logsumexp_has_the_range_of_its_result() {
+    let inf = f64::INFINITY;
+    for_each_test_device(|device| {
+        let of = |values: &[f32]| {
+            let x = Tensor::from_vec(values.to_vec(), [1, values.len()], &device).unwrap();
+            let x = x.traced().unwrap();
+            let y = x.logsumexp(1).unwrap();
+            assert_eq!(y.dims(), [1]);
+            let grads = y.backward().unwrap();
+            let grad = grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap();
+            (y.sum_all().unwrap().item().unwrap(), grad)
+        };
+        // Any of these overflows or underflows without the shift.
+        for at in [1000.0, -1000.0, 0.0] {
+            let (y, grad) = of(&[at, at]);
+            assert!(
+                (y - (f64::from(at) + 2f64.ln())).abs() < 1e-4,
+                "{device}: {y}"
+            );
+            assert!(grad.iter().all(|g| (g - 0.5).abs() < 1e-6), "{device}");
+        }
+        assert_eq!(of(&[f32::NEG_INFINITY; 2]), (-inf, vec![0.0, 0.0]));
+        assert_eq!(of(&[f32::INFINITY, 1.0]).0, inf);
+        assert!(of(&[f32::NAN, 1.0]).0.is_nan());
+    });
+    let empty = Tensor::zeros([2, 0], DType::F32, &Device::Cpu).unwrap();
+    assert!(matches!(
+        empty.logsumexp(1),
+        Err(Error::InvalidArg {
+            op: "logsumexp",
+            ..
+        })
+    ));
 }

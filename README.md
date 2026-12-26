@@ -60,7 +60,7 @@ complete loop is in [`examples/mlp.rs`](examples/mlp.rs).
 
 | Area | Contents |
 |---|---|
-| Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses |
+| Tensors | Elementwise operations, broadcasting, matmul, reductions, indexing, convolution, pooling, softmax, and losses: cross-entropy with class weights, label smoothing and soft targets, negative log-likelihood, binary cross-entropy, mean squared, absolute and Huber error, and KL divergence |
 | Autograd | Reverse-mode gradients, input gradients, custom backward rules, gradient norms, clipping, scaling, and merging |
 | Higher-order derivatives | Differentiable gradients to any order; `grad`, `vjp`, `jvp`, `hvp`, `jacobian`, and `hessian` of a function |
 | `nn` | Linear, convolution/pooling, recurrent (`Rnn`, `Lstm`, `Gru`), activations, dropout, embedding, attention, normalization, sequential modules, `#[derive(Module)]`, and visiting or freezing parameters by path |
@@ -168,7 +168,9 @@ compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
 I64/Bool storage. Individual operations can support fewer dtype combinations
-and return `Error::Unsupported` for the rest. Higher-order derivatives work on
+and return `Error::Unsupported` for the rest. CUDA has no kernels for `pow`,
+`prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sin`, `cos`, `expm1`,
+`log1p`, `sort` and `topk`, and WGPU has none for the last two. Higher-order derivatives work on
 every device, except through `prod`, which needs its operand on the CPU for them.
 
 Metal accumulates the gradients of repeated indices with unordered atomic adds,

@@ -86,6 +86,7 @@ pub use error::{Error, Result};
 pub use rng::Rng;
 pub use shape::Shape;
 pub use tensor::Tensor;
+pub use tensor::ops::loss::{CrossEntropyOptions, Reduction};
 
 /// Derive an implementation of [`nn::Module`] — see the [`rstorch_derive`]
 /// crate docs for the loud-by-default field-classification rule and
