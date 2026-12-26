@@ -52,6 +52,7 @@ use crate::nn::{self, Forward, Mode, Module, ModuleExt};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 use crate::tensor::ops::loss::{CrossEntropyOptions, Reduction};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
 const CPU: Device = Device::Cpu;
@@ -178,8 +179,42 @@ fn embedding(x: &Tensor, run: impl FnOnce(&mut nn::Embedding) -> Result<Tensor>)
     x.index_select(0, &ids(x, &[2, 0], &[2])?)?.add(&rows)
 }
 
+thread_local! {
+    /// How many calls of [`ids`] are left until the one to spoil, and the bad
+    /// index to do it with.
+    static SPOILED_IDS: Cell<Option<(usize, i64)>> = const { Cell::new(None) };
+    /// What the function of an entry computed [`beside`] its output, if anyone
+    /// wants to know.
+    static BESIDE: RefCell<Option<Vec<Tensor>>> = const { RefCell::new(None) };
+}
+
 fn ids(like: &Tensor, values: &[i64], dims: &[usize]) -> Result<Tensor> {
-    Tensor::from_vec(values.to_vec(), dims, &like.device())
+    let ids = Tensor::from_vec(values.to_vec(), dims, &like.device())?;
+    match SPOILED_IDS.take() {
+        Some((0, index)) => spoiled(&ids, index),
+        later => {
+            SPOILED_IDS.set(later.map(|(calls, index)| (calls - 1, index)));
+            Ok(ids)
+        }
+    }
+}
+
+/// `x`, computed from what the bad `index` selected as well.
+fn spoiled(x: &Tensor, index: i64) -> Result<Tensor> {
+    let device = x.device();
+    let index = Tensor::from_vec(vec![index], [1], &device)?;
+    let failed = Tensor::zeros([1], x.dtype(), &device)?.index_select(0, &index)?;
+    x.add(&failed.reshape(vec![1; x.rank()])?.mul_scalar(0.0)?)
+}
+
+/// The `output` of an operation that has other results too.
+fn beside(output: Tensor, others: &[&Tensor]) -> Tensor {
+    BESIDE.with_borrow_mut(|beside| {
+        if let Some(beside) = beside {
+            beside.extend(others.iter().map(|&other| other.detach()));
+        }
+    });
+    output
 }
 
 /// A weight for each of three classes, in values every float dtype holds.
@@ -318,7 +353,7 @@ fn table() -> Vec<Entry> {
         }),
         unary("chunk", |x| {
             let pieces = x[0].chunk(2, 1)?;
-            Tensor::cat(&[&pieces[1], &pieces[0]], 1)
+            Tensor::cat(&pieces.iter().rev().collect::<Vec<_>>(), 1)
         }),
         unary("contiguous", |x| x[0].transpose(0, 1)?.contiguous()),
         unary("to_device", |x| x[0].to_device(&CPU)),
@@ -342,8 +377,14 @@ fn table() -> Vec<Entry> {
         unary("take_along_dim", |x| {
             x[0].take_along_dim(1, &ids(&x[0], &[2, 0], &[2, 1])?)
         }),
-        unary("sort", |x| Ok(x[0].sort(1, true)?.0)),
-        unary("topk", |x| Ok(x[0].topk(2, 1, false)?.0)),
+        unary("sort", |x| {
+            let (values, positions) = x[0].sort(1, true)?;
+            Ok(beside(values, &[&positions]))
+        }),
+        unary("topk", |x| {
+            let (values, positions) = x[0].topk(2, 1, false)?;
+            Ok(beside(values, &[&positions]))
+        }),
         unary("flip", |x| x[0].flip(1)),
         unary("tril", |x| x[0].tril(0)),
         unary("triu", |x| x[0].triu(1)),
@@ -657,19 +698,28 @@ fn table() -> Vec<Entry> {
         on("Rnn", &[&[2, 3, 2]], |x| {
             let build = |rng: &mut Rng| nn::Rnn::new(2, 2, &CPU, rng);
             let input = nn::RecurrentInput::new(x[0].clone(), None);
-            layer(&x[0], build, |l| Ok(l.forward(&input, Mode::TRAIN)?.0))
+            layer(&x[0], build, |l| {
+                let (output, state) = l.forward(&input, Mode::TRAIN)?;
+                Ok(beside(output, &[&state]))
+            })
         })
         .composite(5.0, 8.0),
         on("Lstm", &[&[2, 3, 2]], |x| {
             let build = |rng: &mut Rng| nn::Lstm::new(2, 2, &CPU, rng);
             let input = nn::RecurrentInput::new(x[0].clone(), None).with_lengths([3, 2]);
-            layer(&x[0], build, |l| Ok(l.forward(&input, Mode::TRAIN)?.0))
+            layer(&x[0], build, |l| {
+                let (output, state) = l.forward(&input, Mode::TRAIN)?;
+                Ok(beside(output, &[&state.h, &state.c]))
+            })
         })
         .composite(5.0, 8.0),
         on("Gru", &[&[2, 3, 2]], |x| {
             let build = |rng: &mut Rng| nn::Gru::new(2, 2, &CPU, rng);
             let input = nn::RecurrentInput::new(x[0].clone(), None);
-            layer(&x[0], build, |l| Ok(l.forward(&input, Mode::TRAIN)?.0))
+            layer(&x[0], build, |l| {
+                let (output, state) = l.forward(&input, Mode::TRAIN)?;
+                Ok(beside(output, &[&state]))
+            })
         })
         .composite(5.0, 8.0),
     ];
@@ -1217,12 +1267,27 @@ fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
 }
 
 /// An index out of range is only found while a device runs, and then belongs to
-/// everything computed from the result: for every operation, from each operand,
-/// for its output and all its gradients. That holds as well for results that
-/// nothing has to run for, because they have no elements.
+/// everything computed from the result: for every operation, from each operand
+/// and each [`ids`] of its function, for its output, what is [`beside`] that, and
+/// all gradients. That holds as well for results that nothing has to run for,
+/// because they have no elements.
+///
+/// What this does not see:
+///
+/// - Masks, class weights and running statistics that a function makes itself.
+/// - The input of `DecoderTransformer`, `logits`, `prefill` and `logits_cached`,
+///   and that of `Embedding` and `lookup`, which is only combined with what the
+///   model returned. Their token ids are spoiled, and through those the cache.
+/// - Gradients of a layer's parameters, buffers it updates, and caches.
+/// - Operands without elements for operations that take none. How many cases do
+///   is counted below.
+/// - Any dtype but `F32`, and what is not in the table: comparisons, `argmax`,
+///   `one_hot` and the like, `func`, optimizers, the typed tensors, and rules a
+///   caller writes. `tests/device_failures.rs` has some of them.
 #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu"))]
 fn a_failed_operand_fails_the_result(device: Device, unsupported: &[&str]) {
-    let without_elements = std::cell::Cell::new(0);
+    let without_elements = Cell::new(0);
+    let spoiled_ids = Cell::new(0);
     check_all(|entry| {
         if unsupported.contains(&entry.method()) {
             return Ok(());
@@ -1249,64 +1314,78 @@ fn a_failed_operand_fails_the_result(device: Device, unsupported: &[&str]) {
             }
         }
         for (case, inputs) in cases {
+            // Nothing that went wrong before may be reported to this run.
+            let _ = device.synchronize();
+            match run(entry, &inputs, 1.0) {
+                Ok(_) => {}
+                // Not every operation takes operands without elements.
+                Err(
+                    crate::Error::InvalidArg { .. }
+                    | crate::Error::ShapeMismatch { .. }
+                    | crate::Error::ReshapeMismatch { .. }
+                    | crate::Error::IndexOutOfBounds { .. },
+                ) if case != "whole" => continue,
+                Err(error) => return Err(format!("{case}: {error}").into()),
+            }
             if case != "whole" {
-                // Not every operation takes operands without elements, nor does
-                // every function here.
-                let healthy = std::panic::AssertUnwindSafe(|| run(entry, &inputs, 1.0));
-                if !matches!(std::panic::catch_unwind(healthy), Ok(Ok(_))) {
-                    continue;
-                }
                 without_elements.set(without_elements.get() + 1);
             }
             for i in 0..inputs.len() {
-                let x = &inputs[i];
-                // The same values, had there been no bad index beside them.
                 let index = 1000 + i as i64;
-                let zero = Tensor::zeros([1], DType::F32, &device)?;
-                let failed = zero.index_select(0, &Tensor::from_vec(vec![index], [1], &device)?)?;
                 let mut inputs = inputs.clone();
-                inputs[i] = x.add(&failed.reshape(vec![1; x.rank()])?.mul_scalar(0.0)?)?;
-                let leaves = inputs.iter().map(Tensor::traced);
-                let leaves = leaves.collect::<Result<Vec<Tensor>>>()?;
-                let verify = |what: &str, result: Result<Tensor>| {
-                    for _ in 0..2 {
-                        let read = result.as_ref().map_err(|e| e.to_string());
-                        let read = read.and_then(|x| x.realize().map_err(|e| e.to_string()));
-                        match read {
-                            Err(e) if e.contains(&format!("index {index} ")) => {}
-                            other => {
-                                return Err(format!(
-                                    "{case}, failed operand {i}: {what}: {other:?}"
-                                ));
-                            }
-                        }
-                    }
-                    Ok(())
-                };
-                let y = (entry.op)(&leaves);
-                verify("output", y.as_ref().map(Tensor::clone).map_err(copy_of))?;
-                let Ok(y) = y else { continue };
-                match y
-                    .ones_like()
-                    .and_then(|ones| y.backward_with(&BackwardOptions::new().with_cotangent(ones)))
-                {
-                    Ok(grads) => {
-                        for (j, leaf) in leaves.iter().enumerate() {
-                            verify(&format!("gradient of {j}"), grads.wrt_input(leaf))?;
-                        }
-                    }
-                    Err(e) => verify("backward", Err(e))?,
+                inputs[i] = spoiled(&inputs[i], index)?;
+                fails(entry, &inputs, index).map_err(|e| format!("{case}, operand {i}: {e}"))?;
+            }
+            for call in 0.. {
+                let index = 2000 + call as i64;
+                SPOILED_IDS.set(Some((call, index)));
+                let result = fails(entry, &inputs, index);
+                if SPOILED_IDS.take().is_some() {
+                    // There were no more, so nothing failed.
+                    break;
                 }
+                result.map_err(|e| format!("{case}, ids {call}: {e}"))?;
+                spoiled_ids.set(spoiled_ids.get() + 1);
             }
         }
         Ok(())
     });
-    assert!(without_elements.get() > 100, "{}", without_elements.get());
+    let counts = (without_elements.get(), spoiled_ids.get());
+    assert!(counts.0 > 500 && counts.1 > 25, "{counts:?}");
 }
 
+/// Require that whatever `entry` makes of `inputs` reports the bad `index`, twice.
 #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu"))]
-fn copy_of(error: &crate::Error) -> crate::Error {
-    crate::Error::data(error.to_string())
+fn fails(entry: &Entry, inputs: &[Tensor], index: i64) -> std::result::Result<(), String> {
+    let verify = |what: &str, result: std::result::Result<Tensor, String>| {
+        for _ in 0..2 {
+            let read = result.as_ref().map_err(Clone::clone);
+            match read.and_then(|x| x.realize().map_err(|e| e.to_string())) {
+                Err(e) if e.contains(&format!("index {index} ")) => {}
+                other => return Err(format!("{what}: {other:?}")),
+            }
+        }
+        Ok(())
+    };
+    let leaves = inputs.iter().map(Tensor::traced);
+    let leaves: Vec<Tensor> = leaves.collect::<Result<_>>().map_err(|e| e.to_string())?;
+    BESIDE.set(Some(Vec::new()));
+    let y = (entry.op)(&leaves).map_err(|e| e.to_string());
+    let beside = BESIDE.take().unwrap_or_default();
+    verify("output", y.clone())?;
+    let Ok(y) = y else { return Ok(()) };
+    for (i, other) in beside.into_iter().enumerate() {
+        verify(&format!("result {} beside it", i + 1), Ok(other))?;
+    }
+    let ones = y.ones_like();
+    let options = ones.map(|ones| BackwardOptions::new().with_cotangent(ones));
+    match options.and_then(|options| y.backward_with(&options)) {
+        Ok(grads) => leaves.iter().enumerate().try_for_each(|(j, leaf)| {
+            let gradient = grads.wrt_input(leaf).map_err(|e| e.to_string());
+            verify(&format!("gradient of {j}"), gradient)
+        }),
+        Err(e) => verify("backward", Err(e.to_string())),
+    }
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

@@ -198,18 +198,27 @@ becomes invalid. On the CPU the call itself fails.
 `Device::synchronize` returns, once, the first such error that no call has
 returned yet. On Metal and CUDA so does a read of a tensor that is fine, which
 makes any host read a fence for the work before it; read it again for its values.
-On WGPU a read only speaks for its own tensor.
+On WGPU a read only speaks for its own tensor. That report goes to whoever asks
+first, which can be another thread, or a `format!` of a healthy tensor: to find
+out about one result, read or realize that one. Up to 1024 unreported errors are
+kept in order, and an `Error::Backend` stands for any beyond that.
 
-Before an optimizer step changes anything, it refuses what is already known to be
-invalid, but it does not wait to find out. A loop that never reads its loss is
-stopped some steps after a bad batch, with parameters that have to be restored.
-To keep the batch out, call `loss.realize()?` before the step, which waits.
+Before an optimizer step changes anything, it refuses what is known to be invalid
+at that moment, but it does not wait to find out. After a bad batch, a loop that
+never reads its loss is stopped some steps later on Metal. On CUDA and WGPU the
+host only learns of it from a read, or once 256 index checks are waiting, so a
+loop that neither reads nor goes on using indices is not stopped. The parameters
+have to be restored then. To keep a bad batch from updating them, call
+`loss.realize()?` before the step, which waits. Running statistics that the
+forward pass updates, such as `BatchNorm2d`'s, are affected even so.
 
 When a buffer cannot be allocated, the call that needed it returns an
 `Error::Backend` and the device can still be used. Metal can also run out of
-memory while it computes, which fails the results it was computing. On WGPU any
-other error of the driver, and running out of memory anywhere else, is
-permanent: every later call on that device fails, as after losing it. With
+memory while it computes, which fails the results it was computing. On WGPU a
+lost device is permanent, and so is any other error that wgpu reports, including
+running out of memory anywhere else: every later call on that device fails.
+Waiting longer than a minute is an error that can be retried. wgpu does not report
+every failed command, so on this backend one can go unnoticed. With
 `panic = "abort"`, losing a WGPU device aborts the process, because wgpu itself
 panics.
 

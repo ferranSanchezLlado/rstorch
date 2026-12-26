@@ -30,9 +30,10 @@
 //! looking at the data: the CPU backend reads it on the host and reports
 //! immediately, while Metal, CUDA and WGPU validate on device. There the error
 //! belongs to the result: every read of it, or of anything computed from it,
-//! returns the error. If no call has returned it yet, so does the next read of
-//! any other tensor on Metal and CUDA, once. No wrong value is observable,
-//! because the host cannot see a result without passing the check.
+//! returns the error. If no call has returned it yet, so does the next read of a
+//! healthy tensor on Metal and CUDA, once; a tensor with a failure of its own
+//! reports that instead. No wrong value is observable, because the host cannot
+//! see a result without passing the check.
 //! Parameters and optimizer state updated from such a result are invalid with
 //! it: restore both, as [`Device::synchronize`](crate::Device::synchronize)
 //! explains.

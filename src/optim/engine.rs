@@ -344,7 +344,7 @@ impl<R: Rule> Engine<R> {
         let mut frozen: HashMap<GradKey, String> = HashMap::new();
         let mut exhausted = None;
         let mut invalid = None;
-        let mut rejected: Option<Rejection> = None;
+        let mut rejected = None;
         visit_all(model, &mut |path, leaf| {
             let Leaf::Param(param) = leaf else {
                 return;
@@ -352,15 +352,13 @@ impl<R: Rule> Engine<R> {
             let key = param.grad_key();
             let first = plan.get(&key).map(|planned| &planned.path);
             if let Some(first) = first.or_else(|| frozen.get(&key)) {
-                rejected.get_or_insert_with(|| {
-                    Rejection::Error(Error::InvalidArg {
-                        op,
-                        msg: format!(
-                            "one parameter is visited twice (as `{first}` and as `{path}`): the \
+                rejected.get_or_insert_with(|| Error::InvalidArg {
+                    op,
+                    msg: format!(
+                        "one parameter is visited twice (as `{first}` and as `{path}`): the \
                          optimizer would step it twice in one update. Own a tied parameter \
                          once and write both uses inline"
-                        ),
-                    })
+                    ),
                 });
             }
             if param.is_frozen() {
@@ -413,11 +411,36 @@ impl<R: Rule> Engine<R> {
                 ),
             });
         }
-        match (invalid, rejected) {
-            (Some(error), _) => Err(error),
-            (None, Some(rejection)) => Err(rejection.into_error()),
-            (None, None) => Ok(plan),
+        match invalid.or(rejected) {
+            Some(error) => Err(error),
+            None => Ok(plan),
         }
+    }
+
+    /// The first parameter, gradient or state that a step would read and that is
+    /// known to be invalid. This does not wait for the device to find out. A step
+    /// on a bad batch can still go through, but then the next ones are refused,
+    /// from when the device has got that far.
+    fn known_failure(&self, model: &dyn Module, grads: &Grads) -> Option<Arc<dyn Deferred>> {
+        let mut known = None;
+        visit_all(model, &mut |path, leaf| {
+            let Leaf::Param(param) = leaf else {
+                return;
+            };
+            let value = param.value();
+            if known.is_some() || param.is_frozen() || value.device().is_cpu() {
+                return;
+            }
+            let key = param.grad_key();
+            known = value.known_failure().or_else(|| grads.known_failure(key));
+            if let (None, Some(state)) = (&known, self.state.get(&key)) {
+                let hyper = self.groups.resolve(path);
+                let read = R::read_by_update(&state.buffers, hyper, value.dtype());
+                let mut read = read.into_iter().flatten();
+                known = read.find_map(Tensor::known_failure);
+            }
+        });
+        known
     }
 
     /// One optimizer step over `model`, consuming `grads`.
@@ -434,7 +457,10 @@ impl<R: Rule> Engine<R> {
     ///    [`Rule::update`] for the new value and buffers, narrows the value back
     ///    to the parameter's own dtype and records the new state.
     ///
-    /// Nothing has been modified if either of the first two refuses. The third
+    /// Between the last two, a walk that only looks refuses what a device
+    /// [is known](Self::known_failure) to have failed at.
+    ///
+    /// Nothing has been modified if any of those refuses. The third
     /// can only be stopped by a backend failure, or by a module whose mutable
     /// walk differs between two consecutive calls. The latter is an error here
     /// rather than an undo: holding every old value and buffer until the walk
@@ -463,6 +489,10 @@ impl<R: Rule> Engine<R> {
         })?;
         let mut plan = self.plan(OP, model, &grads)?;
         check_mutable_walk(OP, model, &mut plan)?;
+        // Last, because what is known grows all the time.
+        if let Some(failure) = deferred::undisturbed(|| self.known_failure(model, &grads)) {
+            return Err(deferred::report(&*failure));
+        }
 
         let mut failure = None;
         visit_all_mut(model, &mut |path, leaf| {
@@ -744,57 +774,19 @@ impl<R: Rule> Engine<R> {
     }
 }
 
-/// Why a parameter cannot be updated.
-enum Rejection {
-    Error(Error),
-    /// Something it takes is known to be invalid. That is only reported if it is
-    /// what the step returns, and still to be reported otherwise.
-    Deferred(Arc<dyn Deferred>),
-}
-
-impl From<Error> for Rejection {
-    fn from(error: Error) -> Rejection {
-        Rejection::Error(error)
-    }
-}
-
-impl Rejection {
-    fn into_error(self) -> Error {
-        match self {
-            Rejection::Error(error) => error,
-            Rejection::Deferred(failure) => deferred::report(&*failure),
-        }
-    }
-}
-
-/// Require that nothing is known to be wrong with a tensor, given what is.
-fn require_valid(known: Option<Arc<dyn Deferred>>) -> Result<(), Rejection> {
-    known.map_or(Ok(()), |failure| Err(Rejection::Deferred(failure)))
-}
-
-/// Require a float parameter with a gradient that matches it, neither of which
-/// is known to be invalid.
-///
-/// That does not wait for the device. A step on a bad batch can still go through,
-/// but then the next ones are refused, from when the device has got that far.
-fn check_gradient(
-    op: &'static str,
-    path: &str,
-    param: &Param,
-    grads: &Grads,
-) -> Result<(), Rejection> {
+/// Require a float parameter with a gradient that matches it.
+fn check_gradient(op: &'static str, path: &str, param: &Param, grads: &Grads) -> Result<()> {
     let value = param.value();
     if !value.dtype().is_float() {
-        return Err(Rejection::Error(Error::InvalidArg {
+        return Err(Error::InvalidArg {
             op,
             msg: format!(
                 "parameter `{path}` has dtype {}: only floating-point parameters \
                  can be optimized (an integer buffer is structure, not precision)",
                 value.dtype()
             ),
-        }));
+        });
     }
-    require_valid(value.known_failure())?;
     // Validate only the stored gradient metadata. The public `wrt` accessor
     // intentionally narrows reduced-precision gradients for callers; the
     // optimizer must not perform that conversion only to widen the value again
@@ -807,8 +799,7 @@ fn check_gradient(
                 path: path.to_string(),
             },
             error => error,
-        })?;
-    require_valid(grads.known_failure(param.grad_key()))
+        })
 }
 
 /// Require the buffers the next update reads to match the parameter, in its
@@ -818,20 +809,19 @@ fn check_buffers<R: Rule>(
     value: &Tensor,
     buffers: &R::Buffers,
     hyper: R::Hyper,
-) -> Result<(), Rejection> {
+) -> Result<()> {
     let expected = value.dtype().accumulation_dtype();
     let read = R::read_by_update(buffers, hyper, value.dtype());
     for buffer in read.into_iter().flatten() {
         if buffer.dtype() != expected {
-            return Err(Error::dtype_mismatch(op, expected, buffer.dtype()).into());
+            return Err(Error::dtype_mismatch(op, expected, buffer.dtype()));
         }
         if buffer.device() != value.device() {
-            return Err(Error::device_mismatch(op, value.device(), buffer.device()).into());
+            return Err(Error::device_mismatch(op, value.device(), buffer.device()));
         }
         if buffer.dims() != value.dims() {
-            return Err(Error::shape_mismatch(op, value.dims(), buffer.dims()).into());
+            return Err(Error::shape_mismatch(op, value.dims(), buffer.dims()));
         }
-        require_valid(buffer.known_failure())?;
     }
     Ok(())
 }

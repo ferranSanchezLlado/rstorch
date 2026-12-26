@@ -2,7 +2,7 @@
 //! command encoding.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -27,7 +27,7 @@ use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
     conv_geometry::Conv2dGeometry,
-    deferred::{self, Deferred, PublicCall, Reported, Unreported},
+    deferred::{self, Deferred, PublicCall, Publishing, Reported, Unreported},
 };
 use crate::device::Device;
 use crate::dtype::DType;
@@ -115,6 +115,8 @@ impl MetalEncoderExt for MetalEncoderRef {
     }
 }
 
+/// What a context has done, for tests that count it. Those use a context of their
+/// own, because other tests run on device 0 at the same time.
 #[cfg(test)]
 #[derive(Default)]
 struct Instrumentation {
@@ -126,17 +128,6 @@ struct Instrumentation {
     max_dispatches_per_buffer: AtomicUsize,
     max_pending: AtomicUsize,
 }
-
-#[cfg(test)]
-static INSTRUMENTATION: Instrumentation = Instrumentation {
-    dispatches: AtomicUsize::new(0),
-    commits: AtomicUsize::new(0),
-    waits: AtomicUsize::new(0),
-    transfer_in: AtomicUsize::new(0),
-    transfer_out: AtomicUsize::new(0),
-    max_dispatches_per_buffer: AtomicUsize::new(0),
-    max_pending: AtomicUsize::new(0),
-};
 
 #[cfg(test)]
 fn observe_max(counter: &AtomicUsize, value: usize) {
@@ -255,6 +246,8 @@ struct Context {
     submission: Mutex<Submission>,
     pool: Mutex<BufferPool>,
     #[cfg(test)]
+    counters: Instrumentation,
+    #[cfg(test)]
     allocation_fault: Fault,
     /// Creating a command buffer.
     #[cfg(test)]
@@ -301,6 +294,13 @@ struct Submission {
     /// What `Device::synchronize` has to report: the failures that spoiled a
     /// result, whether or not that is still alive.
     failures: Unreported<Cause>,
+    /// How many of the outstanding edges belong to no dispatch. A command buffer
+    /// can only hold so many dispatches, and the queue so many command buffers,
+    /// but nothing else limits these.
+    metadata: usize,
+    /// Pretend that no command buffer completes until it is waited for.
+    #[cfg(test)]
+    held: bool,
 }
 
 struct OpenBuffer {
@@ -328,6 +328,8 @@ struct Journal {
     /// What depends on what, in program order. The first failure to reach a
     /// result is the one it keeps.
     edges: Vec<Edge>,
+    /// How many of `edges` are not `computed`.
+    metadata: usize,
 }
 
 struct Edge {
@@ -344,6 +346,7 @@ impl Journal {
         if let Some(failure) = source.known() {
             let _ = result.foreseen.set(Arc::clone(failure));
         }
+        self.metadata += usize::from(!computed);
         self.edges.push(Edge {
             source: Arc::clone(source),
             result: Arc::clone(result),
@@ -368,6 +371,10 @@ struct Check {
 /// Edges an open command buffer may hold before it is committed whatever it
 /// computes: results without elements add some, but no dispatch.
 const MAX_EDGES: usize = 64 * COMMIT_THRESHOLD;
+/// Outstanding edges without a dispatch at which encoding waits for the oldest
+/// command buffer. The bounds checks and gradients of ordinary operations add up
+/// to less than two for each dispatch the queue can hold.
+const MAX_METADATA: usize = 4 * MAX_EDGES;
 
 /// The value of a status slot whose check has not failed. Never a position: a
 /// dispatch is capped at [`MAX_GRID_SIZE`] threads.
@@ -445,6 +452,8 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             pipelines: Mutex::new(HashMap::new()),
             submission: Mutex::new(Submission::default()),
             pool: Mutex::new(BufferPool::default()),
+            #[cfg(test)]
+            counters: Instrumentation::default(),
             #[cfg(test)]
             allocation_fault: Fault::default(),
             #[cfg(test)]
@@ -639,25 +648,31 @@ impl Context {
             open,
             pending,
             failures,
+            ..
         } = &mut *submission;
         let journal = match open {
             Some(open) => Some(&mut open.journal),
             None => pending.back_mut().map(|pending| &mut pending.journal),
         };
-        if let Some(journal) = journal {
-            for (source, result) in pairs {
-                journal.depend(source, result, false);
-            }
-            if journal.edges.len() >= MAX_EDGES {
-                autoreleasepool(|_| {
-                    commit_open(self, &mut submission);
-                    reap(&mut submission);
-                });
-            }
-        } else {
+        let Some(journal) = journal else {
             for (source, result) in pairs {
                 pass_on(source.failure.get(), result, failures);
             }
+            return;
+        };
+        for (source, result) in pairs {
+            journal.depend(source, result, false);
+        }
+        let full = journal.edges.len() >= MAX_EDGES;
+        submission.metadata += N;
+        if full && submission.open.is_some() || submission.metadata >= MAX_METADATA {
+            autoreleasepool(|_| {
+                commit_open(self, &mut submission);
+                reap(&mut submission);
+                while submission.metadata >= MAX_METADATA {
+                    wait(self, &mut submission, 1);
+                }
+            });
         }
     }
 }
@@ -770,45 +785,98 @@ fn pipeline(context: &Context, key: PipelineKey) -> Result<Arc<MetalPipeline>> {
 
 /// Settle the command buffers that have completed, without waiting for others.
 fn reap(submission: &mut Submission) {
-    while let Some(next) = submission.pending.front() {
-        let status = next.command.status();
-        if status != MTLCommandBufferStatus::Completed && status != MTLCommandBufferStatus::Error {
+    #[cfg(test)]
+    if submission.held {
+        return;
+    }
+    let completed = submission.pending.iter().take_while(|pending| {
+        let status = pending.command.status();
+        status == MTLCommandBufferStatus::Completed || status == MTLCommandBufferStatus::Error
+    });
+    let completed = completed.count();
+    settle(submission, completed);
+}
+
+/// Wait for the oldest `count` command buffers and settle them.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn wait(context: &Context, submission: &mut Submission, count: usize) {
+    for pending in submission.pending.iter().take(count) {
+        #[cfg(test)]
+        context.counters.waits.fetch_add(1, Ordering::Relaxed);
+        pending.command.waitUntilCompleted();
+    }
+    settle(submission, count);
+}
+
+/// Take the oldest `count` pending command buffers, which have completed, and
+/// mark every result that they show to be invalid.
+fn settle(submission: &mut Submission, count: usize) {
+    // From the first failure on. Results are looked at without this lock.
+    let mut publishing = None;
+    for _ in 0..count {
+        let Some(done) = submission.pending.pop_front() else {
             break;
+        };
+        submission.metadata -= done.journal.metadata;
+        let failure = command_failure(&done);
+        if failure.is_some() {
+            publishing.get_or_insert_with(Publishing::begin);
         }
-        settle(submission);
+        for (slot, check) in done.journal.checks.iter().enumerate() {
+            // A check that did not run has not passed.
+            let failed = || check.failure(done.journal.status.as_ref(), slot);
+            if let Some(failure) = failure.clone().or_else(failed) {
+                publishing.get_or_insert_with(Publishing::begin);
+                let _ = check.verdict.failure.set(failure);
+            }
+        }
+        match failure {
+            None => {
+                for edge in &done.journal.edges {
+                    pass_on(
+                        edge.source.failure.get(),
+                        &edge.result,
+                        &mut submission.failures,
+                    );
+                }
+            }
+            Some(failure) => {
+                settle_lost(&done.journal.edges, &failure, &mut submission.failures);
+            }
+        }
+    }
+    if publishing.is_some() {
+        submission.foresee();
     }
 }
 
-/// Take the oldest pending command buffer, which has completed, and mark every
-/// result that it shows to be invalid.
-fn settle(submission: &mut Submission) {
-    let Some(done) = submission.pending.pop_front() else {
-        return;
-    };
-    let failure = command_failure(&done);
-    let mut found = failure.is_some();
-    for (slot, check) in done.journal.checks.iter().enumerate() {
-        // A check that did not run has not passed.
-        let failed = || check.failure(done.journal.status.as_ref(), slot);
-        if let Some(failure) = failure.clone().or_else(failed) {
-            let _ = check.verdict.failure.set(failure);
-            found = true;
+/// Settle the edges of a command buffer that failed. A result reports its first
+/// operand that is invalid, and only if there is none that it was lost itself. So
+/// that is decided when the result is first used, or at the end.
+fn settle_lost(edges: &[Edge], failure: &Failure, failures: &mut Unreported<Cause>) {
+    let mut lost = HashSet::new();
+    for edge in edges {
+        if lost.contains(&Arc::as_ptr(&edge.source)) {
+            pass_on(Some(failure), &edge.source, failures);
+        }
+        pass_on(edge.source.failure.get(), &edge.result, failures);
+        if edge.computed {
+            lost.insert(Arc::as_ptr(&edge.result));
         }
     }
-    for edge in &done.journal.edges {
-        let lost = failure.as_ref().filter(|_| edge.computed);
-        let failure = edge.source.failure.get().or(lost);
-        pass_on(failure, &edge.result, &mut submission.failures);
+    for edge in edges.iter().filter(|edge| edge.computed) {
+        pass_on(Some(failure), &edge.result, failures);
     }
-    if found {
-        submission.foresee();
+    // The device failed, even if everything it computed was invalid already.
+    if !failure.spoiled.swap(true, Ordering::Relaxed) {
+        failures.push(failure);
     }
 }
 
 impl Submission {
     /// Pass what is known by now on to everything outstanding that depends on it.
-    /// Needed whenever a failure is new: what is encoded later gets it from
-    /// [`Journal::depend`].
+    /// Needed whenever a failure is new, once for all that were settled together:
+    /// what is encoded later gets it from [`Journal::depend`].
     fn foresee(&self) {
         let pending = self.pending.iter().map(|pending| &pending.journal);
         let open = self.open.iter().map(|open| &open.journal);
@@ -917,8 +985,8 @@ fn commit_open(context: &Context, submission: &mut Submission) {
     if let Some(open) = submission.open.take() {
         #[cfg(test)]
         {
-            INSTRUMENTATION.commits.fetch_add(1, Ordering::Relaxed);
-            observe_max(&INSTRUMENTATION.max_dispatches_per_buffer, open.dispatches);
+            context.counters.commits.fetch_add(1, Ordering::Relaxed);
+            observe_max(&context.counters.max_dispatches_per_buffer, open.dispatches);
         }
         open.encoder.endEncoding();
         open.command.commit();
@@ -930,7 +998,7 @@ fn commit_open(context: &Context, submission: &mut Submission) {
             fail: context.command_fault.strikes(),
         });
         #[cfg(test)]
-        observe_max(&INSTRUMENTATION.max_pending, submission.pending.len());
+        observe_max(&context.counters.max_pending, submission.pending.len());
     }
 }
 
@@ -1017,7 +1085,7 @@ impl OpenBuffer {
         self.dispatches += 1;
         #[cfg(test)]
         {
-            INSTRUMENTATION.dispatches.fetch_add(1, Ordering::Relaxed);
+            context.counters.dispatches.fetch_add(1, Ordering::Relaxed);
             crate::backend::conformance::coverage::note(|| tests::kernel_name(context, pipeline));
         }
     }
@@ -1053,14 +1121,19 @@ fn drain(context: &Context) -> MutexGuard<'_, Submission> {
     let mut submission = lock(&context.submission);
     autoreleasepool(|_| {
         commit_open(context, &mut submission);
-        while let Some(next) = submission.pending.front() {
-            #[cfg(test)]
-            INSTRUMENTATION.waits.fetch_add(1, Ordering::Relaxed);
-            next.command.waitUntilCompleted();
-            settle(&mut submission);
-        }
+        let all = submission.pending.len();
+        wait(context, &mut submission, all);
     });
     submission
+}
+
+/// The rows of `width` elements that `layout` holds.
+fn rows_of(op: &'static str, layout: &Layout, width: usize) -> Result<usize> {
+    let rows = layout.num_elements().checked_div(width);
+    rows.ok_or_else(|| Error::InvalidArg {
+        op,
+        msg: "last-axis width must be non-zero".to_owned(),
+    })
 }
 
 fn checked_product(op: &'static str, values: impl IntoIterator<Item = usize>) -> Result<usize> {
@@ -1787,7 +1860,7 @@ impl MetalBackend {
                 return Err(unsupported("fused_layer_norm_backward_input", *grad));
             }
             let width = grad.layout().dims()[grad.layout().rank() - 1];
-            let rows = grad.layout().num_elements() / width;
+            let rows = rows_of("fused_layer_norm_backward_input", grad.layout(), width)?;
             let context = context(self.ordinal)?;
             check_context("fused_layer_norm_backward_input", &context, inputs)?;
             let g = metal_storage("fused_layer_norm_backward_input", self.ordinal, *grad)?;
@@ -1877,7 +1950,7 @@ impl MetalBackend {
             return Err(unsupported("fused_layer_norm", *x));
         }
         let width = x.layout().dims()[x.layout().rank() - 1];
-        let rows = x.layout().num_elements() / width;
+        let rows = rows_of("fused_layer_norm", x.layout(), width)?;
         let save = scalars.get(1).is_some_and(|&value| value == 1.0);
         let context = context(self.ordinal)?;
         check_context("fused_layer_norm", &context, inputs)?;
@@ -2799,9 +2872,9 @@ impl MetalBackend {
 
 impl BackendOps for MetalBackend {
     fn transfer_in(&self, host: CpuStorage) -> Result<Storage> {
-        #[cfg(test)]
-        INSTRUMENTATION.transfer_in.fetch_add(1, Ordering::Relaxed);
         let context = context(self.ordinal)?;
+        #[cfg(test)]
+        context.counters.transfer_in.fetch_add(1, Ordering::Relaxed);
         let dtype = host.dtype();
         supported_dtype("from_vec", dtype, Device::Metal(self.ordinal))?;
         let storage = allocate(&context, dtype, host.len())?;
@@ -2841,10 +2914,13 @@ impl BackendOps for MetalBackend {
     }
 
     fn transfer_out(&self, x: View<'_>) -> Result<CpuStorage> {
-        #[cfg(test)]
-        INSTRUMENTATION.transfer_out.fetch_add(1, Ordering::Relaxed);
         metal_storage("transfer_out", self.ordinal, x)?;
         let context = context(self.ordinal)?;
+        #[cfg(test)]
+        context
+            .counters
+            .transfer_out
+            .fetch_add(1, Ordering::Relaxed);
         check_context("transfer_out", &context, &[x])?;
         let dense = if x.layout().is_contiguous() {
             None
@@ -3661,7 +3737,7 @@ impl BackendOps for MetalBackend {
                         op: "fused_softmax",
                         msg: "requires rank >= 1".to_owned(),
                     })?;
-                let rows = input.layout().num_elements() / width;
+                let rows = rows_of("fused_softmax", input.layout(), width)?;
                 let context = context(self.ordinal)?;
                 check_context("fused_softmax", &context, inputs)?;
                 let x = metal_storage("fused_softmax", self.ordinal, *input)?;

@@ -13,6 +13,7 @@ pub(crate) mod realize;
 mod switch;
 
 use crate::Result;
+use crate::backend::deferred::{self, Deferred};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -56,11 +57,38 @@ pub(crate) fn flush_tensors(tensors: &[&crate::tensor::Tensor]) -> Result<()> {
             backend.settle(root)?;
         } else {
             if let Some(failure) = backend.known_failure(root) {
-                return Err(crate::backend::deferred::report(&*failure));
+                return Err(deferred::report(&*failure));
             }
         }
     }
     Ok(())
+}
+
+/// What reading `storage` would report, as far as that is known already, without
+/// waiting for a device or realizing anything. An expression is as invalid as the
+/// first of its operands that is.
+pub(crate) fn known_failure(storage: &Storage) -> Option<Arc<dyn Deferred>> {
+    let mut seen = HashSet::new();
+    let mut left = vec![storage.clone()];
+    while let Some(storage) = left.pop() {
+        let Storage::Pending(pending) = &storage else {
+            let known = crate::backend::dispatch::backend(storage.device()).known_failure(&storage);
+            if known.is_some() {
+                return known;
+            }
+            continue;
+        };
+        if let Some(realized) = pending.cache.get() {
+            left.push(realized.clone());
+        } else if seen.insert(Arc::as_ptr(pending)) {
+            let first = left.len();
+            pending
+                .expr
+                .for_each_operand(|operand| left.push(operand.clone()));
+            left[first..].reverse();
+        }
+    }
+    None
 }
 
 fn pending(dtype: DType, device: Device, layout: Layout, expr: LazyExpr) -> Result<Storage> {

@@ -8,10 +8,10 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use rstorch::CrossEntropyOptions;
 use rstorch::nn::{Embedding, Linear};
 use rstorch::persist::{Limits, LoadOptions, load_checkpoint, save_checkpoint};
 use rstorch::prelude::*;
+use rstorch::{CrossEntropyOptions, func};
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 #[path = "common/cuda.rs"]
@@ -714,5 +714,216 @@ fn a_weighted_loss_reports_a_bad_label_once() -> Result<()> {
             Err(Error::IndexOutOfBounds { index: 7, .. })
         ));
         device.synchronize()
+    })
+}
+
+/// Every transform, with a bad index behind its input, the function's value or
+/// the vector: the derivative reports it, also where it is a zero that nothing
+/// was computed for, and on whichever device it is.
+#[test]
+fn derivatives_of_failed_operands_fail() -> Result<()> {
+    on_each_device(|device| {
+        type Function<'a> = &'a dyn Fn(&Tensor) -> Result<Tensor>;
+        let one = Tensor::ones([1], DType::F32, device)?;
+        let pick = |x: &Tensor, bad: i64| x.index_select(0, &ids(&[bad], &x.device()));
+        let functions: [(&str, Function<'_>); 5] = [
+            ("linear", &|x| x.mul_scalar(3.0)),
+            ("square", &|x| x.mul(x)),
+            ("detached", &|x| x.detach().neg()),
+            ("constant", &|_| Tensor::ones([1], DType::F32, device)),
+            ("sum", &|x| x.sum_keepdim(0)),
+        ];
+        let transforms = |f: Function<'_>, x: &Tensor, v: &Tensor| {
+            let second = |pair: Result<(Tensor, Tensor)>| pair.map(|(_, product)| product);
+            [
+                ("vjp", second(func::vjp(f, x, v))),
+                ("jvp", second(func::jvp(f, x, v))),
+                ("hvp", func::hvp(f, x, v)),
+                ("grad", func::grad(f, x)),
+                ("jacobian", func::jacobian(f, x)),
+                ("hessian", func::hessian(f, x)),
+            ]
+        };
+        for (name, f) in functions {
+            if device.is_cpu() {
+                continue;
+            }
+            for (transform, result) in transforms(f, &one, &pick(&one, 8)?).into_iter().take(3) {
+                let what = format!("{transform} of {name}, failed vector");
+                assert_eq!(bad_index(device, &what, result), 8);
+            }
+            for (transform, result) in transforms(f, &pick(&one, 9)?, &one) {
+                let what = format!("{transform} of {name}, failed input");
+                assert_eq!(bad_index(device, &what, result), 9);
+            }
+            let inside: Function<'_> = &|x| f(x)?.add(&pick(&one, 10)?);
+            for (transform, result) in transforms(inside, &one, &one) {
+                let what = format!("{transform} of {name}, failed inside");
+                assert_eq!(bad_index(device, &what, result), 10);
+            }
+            for (transform, result) in transforms(f, &pick(&one, 9)?, &pick(&one, 8)?)
+                .into_iter()
+                .take(3)
+            {
+                let what = format!("{transform} of {name}, both");
+                assert_eq!(bad_index(device, &what, result), 9);
+            }
+        }
+
+        // The derivative is where the input is, and cannot carry over what the
+        // device has still to find out.
+        let host = Tensor::ones([1], DType::F32, &Device::Cpu)?;
+        let detached = |x: &Tensor| pick(&x.to_device(device)?.detach(), 8);
+        let lookup = |x: &Tensor| pick(&x.to_device(device)?, 8);
+        for f in [&detached as Function<'_>, &lookup] {
+            let v = one.to_device(device)?;
+            for (transform, result) in [
+                ("grad", func::grad(f, &host)),
+                ("jacobian", func::jacobian(f, &host)),
+                ("vjp", func::vjp(f, &host, &v).map(|(_, product)| product)),
+                ("hvp", func::hvp(f, &host, &host)),
+            ] {
+                let read = result.and_then(|x| x.item());
+                assert!(
+                    matches!(read, Err(Error::IndexOutOfBounds { index: 8, .. })),
+                    "{device}, {transform}: {read:?}"
+                );
+            }
+            let _ = device.synchronize();
+        }
+        Ok(())
+    })
+}
+
+/// Past the number of failures that are kept, the flush says that there were
+/// more. Nothing that failed later gets ahead of those.
+#[test]
+fn an_overflow_of_failures_is_reported_in_its_place() -> Result<()> {
+    const KEPT: i64 = 1024;
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let x = table(device);
+        let fail = |index: i64| x.index_select(0, &ids(&[index], device));
+        let is_overflow = |result: &Result<()>| matches!(result, Err(Error::Backend { msg, .. }) if msg.contains("deferred failures"));
+        // How many there are, how many are read, and whether another comes after.
+        for (count, read, later) in [
+            (KEPT, KEPT - 1, false),
+            (KEPT + 1, 0, true),
+            (KEPT + 1, KEPT, false),
+            (KEPT + 1, KEPT, true),
+            (KEPT + 1, KEPT + 1, true),
+        ] {
+            let failed = (0..count)
+                .map(|i| fail(100 + i))
+                .collect::<Result<Vec<_>>>()?;
+            for (i, one) in (0..).zip(&failed[..read as usize]) {
+                assert_eq!(bad_index_once(one), 100 + i);
+            }
+            let later = later.then(|| fail(9999)).transpose()?;
+            let flushed = device.synchronize();
+            if read < KEPT {
+                assert!(
+                    matches!(flushed, Err(Error::IndexOutOfBounds { index, .. }) if index == 100 + read),
+                    "{device}, {count}, {read}: {flushed:?}"
+                );
+            } else {
+                assert!(
+                    is_overflow(&flushed),
+                    "{device}, {count}, {read}: {flushed:?}"
+                );
+            }
+            device.synchronize()?;
+            assert_eq!(bad_index_once(failed.last().unwrap()), 99 + count);
+            if let Some(later) = later {
+                assert_eq!(bad_index_once(&later), 9999);
+            }
+        }
+        // One public call is one failure, however many lookups it makes.
+        let logits = Tensor::ones([1, 2], DType::F32, device)?;
+        let weights = Tensor::ones([2], DType::F32, device)?;
+        let options = CrossEntropyOptions::new().with_class_weights(weights);
+        let losses = (0..KEPT)
+            .map(|i| logits.cross_entropy_with(&ids(&[7 + i], device), &options))
+            .collect::<Result<Vec<_>>>()?;
+        for (i, loss) in (0..KEPT - 1).zip(&losses) {
+            assert_eq!(bad_index_once(loss), 7 + i);
+        }
+        let flushed = device.synchronize();
+        assert!(
+            matches!(flushed, Err(Error::IndexOutOfBounds { index, .. }) if index == 6 + KEPT),
+            "{device}: {flushed:?}"
+        );
+        device.synchronize()
+    })
+}
+
+/// An expression that is yet to be realized is as invalid as what it will be
+/// computed from.
+#[test]
+fn a_step_refuses_an_expression_of_a_known_failure() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let mut model = Embedding::new(4, 3, device, &mut Rng::seed(1))?;
+        let mut optimizer = Sgd::new(0.1);
+        let loss = model.forward(&ids(&[9], device), Mode::TRAIN)?.sum_all()?;
+        let grads = loss.backward()?;
+        model.for_each_param(&mut |_, weight| {
+            assert!(grads.wrt(weight)?.realize().is_err());
+            Ok(())
+        })?;
+        let scaled = {
+            let _fusion = rstorch::lazy::set_fusion(true);
+            grads.scale(0.5)?.scale(0.5)?
+        };
+        let stepped = optimizer.step(&mut model, scaled);
+        assert!(
+            matches!(stepped, Err(Error::IndexOutOfBounds { index: 9, .. })),
+            "{device}: {stepped:?}"
+        );
+        assert_eq!(optimizer.steps(), 0);
+        Ok(())
+    })
+}
+
+/// A failure that another thread comes across while the step looks at its inputs
+/// is known by the time it changes the first of them.
+#[test]
+fn a_step_sees_what_is_found_out_while_it_looks() -> Result<()> {
+    on_each_device(|device| {
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let mut layer = Linear::new(3, 4, device, &mut Rng::seed(1))?;
+        let x = Tensor::ones([1, 3], DType::F32, device)?;
+        let grads = layer.forward(&x, Mode::TRAIN)?.sum_all()?.backward()?;
+        let dims = layer.state_dict()?.get("weight").unwrap().dims().to_vec();
+        let spoiled = table(device).index_select(0, &ids(&[0, 1, 2, 81], device))?;
+        layer.for_each_param_mut(&mut |path, param| match path {
+            "weight" => param.set(spoiled.reshape(dims.clone())?),
+            _ => Ok(()),
+        })?;
+        // The bias comes after the weight.
+        let there = *device;
+        let mut optimizer = Sgd::new(0.1).group(
+            move |path| {
+                if path == "bias" {
+                    let found = std::thread::spawn(move || there.synchronize()).join();
+                    assert!(found.unwrap().is_err());
+                }
+                false
+            },
+            |group| group,
+        );
+        let stepped = optimizer.step(&mut layer, grads);
+        assert!(
+            matches!(stepped, Err(Error::IndexOutOfBounds { index: 81, .. })),
+            "{device}: {stepped:?}"
+        );
+        assert_eq!(optimizer.steps(), 0);
+        Ok(())
     })
 }

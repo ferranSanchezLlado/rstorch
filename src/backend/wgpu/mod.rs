@@ -12,7 +12,7 @@ use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
     conv_geometry::Conv2dGeometry,
-    deferred::Deferred,
+    deferred::{Deferred, Publishing},
     validation::{self, merge_validations},
 };
 use crate::device::Device;
@@ -748,9 +748,7 @@ impl Context {
         workgroups: Option<u32>,
     ) -> Result<WgpuStorage> {
         self.check_device()?;
-        if validate_indices && self.ledger.is_full() {
-            self.read(&self.dummy, 0)?;
-        }
+        let slot = validate_indices.then(|| self.reserve_check()).transpose()?;
         let validation = validate_indices
             .then(|| {
                 // WebGPU zero-initializes buffers, and zero means "no bad index".
@@ -824,7 +822,7 @@ impl Context {
         }
         let sources: Vec<&Validations> = inputs.iter().map(|v| &v.validations).collect();
         let mut validations = merge_validations(&sources);
-        if let Some(buffer) = validation {
+        if let (Some(buffer), Some(slot)) = (validation, slot) {
             // The kernel's name without its dtype is the operation's.
             let op = entry
                 .strip_prefix("f16_")
@@ -832,7 +830,7 @@ impl Context {
                 .unwrap_or(entry);
             let (axis, bound) = (params[2] as usize, params[3] as usize);
             let own = Validation::new(buffer, op, axis, bound, &validations);
-            self.ledger.watch(&own);
+            slot.watch(&own);
             validations = merge_validations(&[&validations, &Arc::new(vec![own])]);
         }
         Ok(WgpuStorage {
@@ -842,6 +840,16 @@ impl Context {
             context: Arc::clone(self),
             validations,
         })
+    }
+
+    /// Room for one more bounds check, by reading back the others if need be.
+    fn reserve_check(&self) -> Result<validation::Slot<'_, ::wgpu::Buffer>> {
+        loop {
+            if let Some(slot) = self.ledger.reserve() {
+                return Ok(slot);
+            }
+            self.read(&self.dummy, 0)?;
+        }
     }
 
     /// Adds one dispatch to the open batch, submitting the batch once full and
@@ -971,7 +979,12 @@ impl Context {
             })?;
         let result = {
             let mapped = staging.slice(..requested).get_mapped_range();
-            for (validation, status) in unread.iter().zip(mapped.chunks_exact(STATUS_BYTES)) {
+            let statuses = mapped[..data_at].chunks_exact(STATUS_BYTES);
+            let failed = statuses
+                .clone()
+                .any(|status| status[..4].iter().any(|&byte| byte != 0));
+            let _publishing = failed.then(Publishing::begin);
+            for (validation, status) in unread.iter().zip(statuses) {
                 let word = |at: usize| u32::from_ne_bytes(status[at..at + 4].try_into().unwrap());
                 let index = (u64::from(word(4)) | (u64::from(word(8)) << 32)) as i64;
                 // Another reader may have settled it first, to the same value.
@@ -2347,6 +2360,12 @@ impl BackendOps for WgpuBackend {
             op: entry,
             msg: "fused row operation requires rank at least one".to_owned(),
         })?;
+        if width == 0 {
+            return Err(Error::InvalidArg {
+                op: entry,
+                msg: "last-axis width must be non-zero".to_owned(),
+            });
+        }
         let rows = x.layout().num_elements() / width;
         let context = context(self.ordinal)?;
         if context.serial_row_kernels {
