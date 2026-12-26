@@ -179,7 +179,8 @@ next. CPU results do not.
 Metal treats F32 subnormals (below about `1.2e-38`) as zero, and so does WGPU
 where its driver does. `1e-40` equals `0` there, `argmax` of `[0, 1e-40]` is `0`
 instead of `1`, and on Metal, but not on WGPU, casting `1e-40` to `Bool` gives
-`false`. Sorting on Metal orders them as the CPU does.
+`false`. Sorting on Metal orders them as the CPU does. CUDA keeps them, except
+that the gradients of `index_select`, `gather` and embeddings add them up as zero.
 
 The CPU adds F32 values in F64. The accelerators add them in F32, WGPU always and
 Metal and CUDA from 64 elements on as partial sums, so a `sum` or `mean` of
@@ -213,21 +214,27 @@ forward pass updates, such as `BatchNorm2d`'s, are affected even so.
 
 When a buffer cannot be allocated, the call that needed it returns an
 `Error::Backend` and the device can still be used. Before that, CUDA gives up the
-memory it keeps for reuse, which is a quarter of the device's at most. Metal can
-also run out of memory while it computes, which fails the results it was
-computing. On WGPU a lost device is permanent, and so is any other error that wgpu
-reports, including running out of memory anywhere else: every later call on that
-device fails. Waiting longer than a minute is an error that can be retried. wgpu
-does not report every failed command, so on this backend one can go unnoticed.
-With `panic = "abort"`, losing a WGPU device aborts the process, because wgpu
-itself panics.
+memory it keeps for reuse. Metal can also run out of memory while it computes,
+which fails the results it was computing. On WGPU a lost device is permanent, and
+so is any other error that wgpu reports, including running out of memory anywhere
+else: every later call on that device fails. Waiting longer than a minute is an
+error that can be retried. wgpu does not report every failed command, so on this
+backend one can go unnoticed. With `panic = "abort"`, losing a WGPU device aborts
+the process, because wgpu itself panics.
 
-Long loops are split into submissions, so that a driver does not kill them: of an
-estimated tenth of a second on an Apple M4 Pro, and on CUDA of up to two tenths on a
-GTX 1080. That is no guarantee on a slower device. A WGPU or CUDA
-convolution is split between output elements only: one whose single output sums over
-a very large image stays one submission. The gradient of a CUDA convolution's
-weight is split over the image too.
+On CUDA about an eighth of the device's memory stays with the process once it has
+used that much, so that a training step does not have to ask for it again. Other
+processes cannot use it until this one ends or runs out of memory itself, and there is
+no setting to turn that off.
+
+Long loops are split into submissions, so that a driver does not kill them
+(Windows does after two seconds): of an estimated tenth of a second on an Apple M4
+Pro, and of up to 0.17 seconds on a GTX 1080 under CUDA. That is no guarantee on a
+slower device. A single output element of a WGPU or CUDA convolution is not split,
+however much it sums over: on that GTX 1080 it takes 0.22 seconds for each million
+weights. Nor are, on CUDA, a single row of `softmax` or `LayerNorm`, at 4
+milliseconds for each million elements, and a floating-point `sum`, `mean`, `max`
+or `min` along one axis, at 1 millisecond.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU

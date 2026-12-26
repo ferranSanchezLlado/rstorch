@@ -47,7 +47,8 @@ The Windows commands made the file in the repository. The Linux ones have not be
 tried.
 
 With a CUDA 11.5 toolkit and a host compiler, `nvcc -ptx -arch=sm_60 -O3
---std=c++17` compiles the same source. Then add the first line by hand: the failing
-test prints it. Keep `kernels.cu` free of anything only one of the two accepts.
+--std=c++17` should compile the same source, which has not been tried either. Then
+add the first line by hand: the failing test prints it. Keep `kernels.cu` free of
+anything only one of the two accepts.
 
 Run the CUDA tests on a GPU afterwards. CI only checks that the backend compiles.

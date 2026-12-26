@@ -235,10 +235,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   keep the previous kernels.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
 - An operation on CUDA no longer copies its shapes to the device every time, and
-  buffers are reused without asking the driver: a small one costs 7 us instead of 40
-  on a GTX 1080, of which launching the kernel is 5. For that the process keeps up to
-  a quarter of the device's memory once it has used it, and gives it up before an
-  allocation fails.
+  buffers are reused without asking the driver: a small one costs 7 us instead of
+  40 on a GTX 1080, of which launching the kernel is 5. For that about an eighth
+  of the device's memory stays with the process once it has used that much. Other
+  processes cannot use it meanwhile, and it is given up before an allocation
+  fails.
 - The optimizer steps on CUDA no longer copy parameters, gradients and moments that
   are dense, a third of all launches of a training step. Broadcast and strided
   operands, softmax, `LayerNorm` and its gradient are faster too.
@@ -246,10 +247,19 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   TFLOP/s, and 2x to 10x from 256x256 up and for tall products. Every element is still
   the sum of its terms in order, each added with one rounding.
 - `conv2d` and its gradients on CUDA run as the same matrix products, on `F16` and
-  `F32`, without a buffer for the unfolded image: 20x and more faster from a few
-  channels up. On a GTX 1080, 64 filters of 3x3 over 32 images of 64x32x32 take 1 ms
-  instead of 123, and a training step of three convolutions 2.8 instead of 96. Results
-  differ from 1.0.0 in the last bits.
+  `F32`, without a buffer for the unfolded image. For 64 filters of 3x3 over 32
+  images of 64x32x32, a forward pass takes 0.91 ms instead of 91, with the
+  gradient of the input 1.8 instead of 98, and with that of the weight 2.1 instead
+  of 206. Results differ from 1.0.0 in the last bits.
+- Together, a training step on CUDA takes 2.0 ms instead of 63 for three
+  convolutions, 1.8 instead of 9.1 for a transformer of width 32 with one layer,
+  and 16 instead of 66 for one of width 128 with four. These and the other CUDA
+  times here were measured on one GTX 1080 under Windows 11 and will differ on
+  other cards.
+- The gradient of max and average pooling on CUDA takes time in proportion to the
+  window, no longer to its square: with a stride of one, 7x7 windows on 28x28
+  images take 0.03 to 0.07 ms instead of 1.3, and a 56x56 one 1 ms or less instead
+  of 9.
 - WGPU records operations into batches and submits them together, instead of
   one submission per operation. A chain of 600 small operations runs about
   thirteen times faster.
@@ -430,9 +440,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   kill (Windows does after two). One output of a WGPU convolution over a very
   large image is still a single loop. Results are unchanged to the last bit. `argmax`
   and `argmin` on WGPU are also about three times faster.
-- CUDA splits the same loops, reductions of I64, convolutions and all their
-  gradients into launches of a tenth to a fifth of a second at most on a GTX 1080.
-  One argmax or I64 product could keep the GPU busy for seconds.
+- CUDA splits the same loops, reductions of I64, convolutions, pooling and all
+  their gradients into launches of up to 0.17 seconds on a GTX 1080. One argmax or
+  I64 product could keep the GPU busy for seconds, and so could the gradient of
+  pooling with a window of 50x50 and a stride of one. A single output element of a
+  convolution, a single row of `softmax` or `LayerNorm`, and a floating-point sum
+  along one axis are not split; the README says how long they take.
 - On x86 with FMA, F32 and F64 products with at most five rows or columns fuse
   their multiply-adds, as larger ones do. A small product could differ in the last
   bit between a tensor and a dense copy of it, where ARM gives the same bits.
