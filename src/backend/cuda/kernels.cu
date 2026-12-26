@@ -501,11 +501,12 @@ CONV_GEMM_KERNEL(__half,float,f16_to_f32)
 #define FUSED_FLOAT(TYPE,NAME,TO,FROM) \
 extern "C" __global__ void softmax_##NAME(const TYPE* x,TYPE* out,const u64* d,const u64* s,u32 r,u64 off,u64 rows,u64 width){u64 row=global_id();if(row>=rows)return;u64 base=reduced_offset(row,d,s,r,r-1,off);float peak=-INFINITY;bool nan=false;for(u64 c=0;c<width;c++){float v=TO(x[base+c*s[r-1]]);nan|=isnan(v);peak=fmaxf(peak,v);}if(nan){for(u64 c=0;c<width;c++)out[row*width+c]=FROM(NAN);return;}if(peak==-INFINITY){for(u64 c=0;c<width;c++)out[row*width+c]=FROM(0);return;}float sum=0;for(u64 c=0;c<width;c++)sum+=expf(TO(x[base+c*s[r-1]])-peak);for(u64 c=0;c<width;c++)out[row*width+c]=FROM(expf(TO(x[base+c*s[r-1]])-peak)/sum);} \
 extern "C" __global__ void layer_norm_##NAME(const TYPE* x,const TYPE* w,const TYPE* b,TYPE* out,float* xhat,float* invout,const u64* xd,const u64* xs,u32 xr,u64 xo,const u64* ws,u64 woff,const u64* bs,u64 boff,u64 rows,u64 width,float eps,u32 save){u64 row=global_id();if(row>=rows)return;u64 base=reduced_offset(row,xd,xs,xr,xr-1,xo);float mean=0;for(u64 c=0;c<width;c++)mean+=TO(x[base+c*xs[xr-1]]);mean/=(float)width;float var=0;for(u64 c=0;c<width;c++){float z=TO(x[base+c*xs[xr-1]])-mean;var+=z*z;}float inv=rsqrtf(var/(float)width+eps);if(save)invout[row]=inv;for(u64 c=0;c<width;c++){float z=(TO(x[base+c*xs[xr-1]])-mean)*inv;if(save)xhat[row*width+c]=z;out[row*width+c]=FROM(z*TO(w[woff+c*ws[0]])+TO(b[boff+c*bs[0]]));}} \
-extern "C" __global__ void layer_norm_backward_##NAME(const TYPE* g,const float* xhat,const float* inv,const TYPE* w,TYPE* out,const u64* gd,const u64* gs,u32 gr,u64 go,const u64* hd,const u64* hs,u32 hr,u64 ho,const u64* id,const u64* is,u32 ir,u64 io,const u64* ws,u64 wo,u64 rows,u64 width){u64 row=global_id();if(row>=rows)return;float sum=0,sumh=0;for(u64 c=0;c<width;c++){float dy=TO(g[view_offset(row*width+c,gd,gs,gr,go)])*TO(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];sum+=dy;sumh+=dy*h;}float iv=inv[view_offset(row,id,is,ir,io)];for(u64 c=0;c<width;c++){float dy=TO(g[view_offset(row*width+c,gd,gs,gr,go)])*TO(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/(float)width));}}
+extern "C" __global__ void layer_norm_backward_##NAME(const TYPE* g,const float* xhat,const float* inv,const TYPE* w,TYPE* out,const u64* gd,const u64* gs,u32 gr,u64 go,const u64* hd,const u64* hs,u32 hr,u64 ho,const u64* id,const u64* is,u32 ir,u64 io,const u64* ws,u64 wo,u64 rows,u64 width){u64 row=global_id();if(row>=rows)return;u64 gb=reduced_offset(row,gd,gs,gr,gr-1,go),gc=gs[gr-1],hb=reduced_offset(row,hd,hs,hr,hr-1,ho),hc=hs[hr-1],wc=ws[0];float sum=0,sumh=0;for(u64 c=0;c<width;c++){float dy=TO(g[gb+c*gc])*TO(w[wo+c*wc]),h=xhat[hb+c*hc];sum+=dy;sumh+=dy*h;}float iv=inv[view_offset(row,id,is,ir,io)];for(u64 c=0;c<width;c++){float dy=TO(g[gb+c*gc])*TO(w[wo+c*wc]),h=xhat[hb+c*hc];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/(float)width));}}
 FUSED_FLOAT(__half,f16,to_f32,from_f16)
 FUSED_FLOAT(float,f32,to_f32,from_f32)
 
-// Every thread of a block gets the reduction of all of their values. The last
+// Every thread of a block, of up to eight whole warps, gets the reduction of all of
+// their values. The last
 // barrier keeps the next reduction, which reuses `warp`, from overwriting the
 // result before the slowest thread has read it.
 static __device__ __forceinline__ float block_sum(float value) {
@@ -513,7 +514,7 @@ static __device__ __forceinline__ float block_sum(float value) {
     for (u32 delta=16;delta>0;delta>>=1) value+=__shfl_down_sync(0xffffffffu,value,delta);
     if ((threadIdx.x&31)==0) warp[threadIdx.x>>5]=value;
     __syncthreads();
-    value=threadIdx.x<8?warp[threadIdx.x]:0.0f;
+    value=threadIdx.x<(blockDim.x>>5)?warp[threadIdx.x]:0.0f;
     if (threadIdx.x<32) for (u32 delta=16;delta>0;delta>>=1) value+=__shfl_down_sync(0xffffffffu,value,delta);
     if (threadIdx.x==0) warp[0]=value;
     __syncthreads();
@@ -526,7 +527,7 @@ static __device__ __forceinline__ float block_max(float value) {
     for (u32 delta=16;delta>0;delta>>=1) value=fmaxf(value,__shfl_down_sync(0xffffffffu,value,delta));
     if ((threadIdx.x&31)==0) warp[threadIdx.x>>5]=value;
     __syncthreads();
-    value=threadIdx.x<8?warp[threadIdx.x]:-INFINITY;
+    value=threadIdx.x<(blockDim.x>>5)?warp[threadIdx.x]:-INFINITY;
     if (threadIdx.x<32) for (u32 delta=16;delta>0;delta>>=1) value=fmaxf(value,__shfl_down_sync(0xffffffffu,value,delta));
     if (threadIdx.x==0) warp[0]=value;
     __syncthreads();
@@ -539,7 +540,7 @@ static __device__ __forceinline__ float block_min(float value) {
     for (u32 delta=16;delta>0;delta>>=1) value=fminf(value,__shfl_down_sync(0xffffffffu,value,delta));
     if ((threadIdx.x&31)==0) warp[threadIdx.x>>5]=value;
     __syncthreads();
-    value=threadIdx.x<8?warp[threadIdx.x]:INFINITY;
+    value=threadIdx.x<(blockDim.x>>5)?warp[threadIdx.x]:INFINITY;
     if (threadIdx.x<32) for (u32 delta=16;delta>0;delta>>=1) value=fminf(value,__shfl_down_sync(0xffffffffu,value,delta));
     if (threadIdx.x==0) warp[0]=value;
     __syncthreads();
@@ -552,7 +553,7 @@ static __device__ __forceinline__ float block_min(float value) {
 extern "C" __global__ void reduce_parallel_##NAME(const TYPE* x,TYPE* out,const u64* d,const u64* s,u32 r,u64 off,u64 out_len,u32 axis,u32 op){u64 row=blockIdx.x;if(row>=out_len)return;u64 n=d[axis],base=reduced_offset(row,d,s,r,axis,off);float acc=op<2?0.0f:(op==2?-INFINITY:INFINITY),nan=0.0f;for(u64 i=threadIdx.x;i<n;i+=blockDim.x){float v=TO(x[base+i*s[axis]]);nan+=isnan(v)?1.0f:0.0f;if(op<2)acc+=v;else if(op==2)acc=fmaxf(acc,v);else acc=fminf(acc,v);}nan=block_sum(nan);acc=op<2?block_sum(acc):(op==2?block_max(acc):block_min(acc));if(threadIdx.x==0){float v=nan>0.0f?NAN:acc;if(op==1)v/=(float)n;out[row]=FROM(v);}} \
 extern "C" __global__ void softmax_parallel_##NAME(const TYPE* x,TYPE* out,const u64* d,const u64* s,u32 r,u64 off,u64 rows,u64 width){u64 row=blockIdx.x;if(row>=rows)return;u64 base=reduced_offset(row,d,s,r,r-1,off);float peak=-INFINITY,nan=0.0f;for(u64 c=threadIdx.x;c<width;c+=blockDim.x){float v=TO(x[base+c*s[r-1]]);nan+=isnan(v)?1.0f:0.0f;peak=fmaxf(peak,v);}peak=block_max(peak);nan=block_sum(nan);float sum=0.0f;if(nan==0.0f&&peak!=-INFINITY)for(u64 c=threadIdx.x;c<width;c+=blockDim.x)sum+=expf(TO(x[base+c*s[r-1]])-peak);sum=block_sum(sum);for(u64 c=threadIdx.x;c<width;c+=blockDim.x)out[row*width+c]=nan>0.0f?FROM(NAN):(peak==-INFINITY?FROM(0.0f):FROM(expf(TO(x[base+c*s[r-1]])-peak)/sum));} \
 extern "C" __global__ void layer_norm_parallel_##NAME(const TYPE* x,const TYPE* w,const TYPE* b,TYPE* out,float* xhat,float* invout,const u64* xd,const u64* xs,u32 xr,u64 xo,const u64* ws,u64 woff,const u64* bs,u64 boff,u64 rows,u64 width,float eps,u32 save){u64 row=blockIdx.x;if(row>=rows)return;u64 base=reduced_offset(row,xd,xs,xr,xr-1,xo);float sum=0.0f;for(u64 c=threadIdx.x;c<width;c+=blockDim.x)sum+=TO(x[base+c*xs[xr-1]]);float mean=block_sum(sum)/(float)width,var=0.0f;for(u64 c=threadIdx.x;c<width;c+=blockDim.x){float z=TO(x[base+c*xs[xr-1]])-mean;var+=z*z;}float inv=rsqrtf(block_sum(var)/(float)width+eps);if(save&&threadIdx.x==0)invout[row]=inv;for(u64 c=threadIdx.x;c<width;c+=blockDim.x){float z=(TO(x[base+c*xs[xr-1]])-mean)*inv;if(save)xhat[row*width+c]=z;out[row*width+c]=FROM(z*TO(w[woff+c*ws[0]])+TO(b[boff+c*bs[0]]));}} \
-extern "C" __global__ void layer_norm_backward_parallel_##NAME(const TYPE* g,const float* xhat,const float* inv,const TYPE* w,TYPE* out,const u64* gd,const u64* gs,u32 gr,u64 go,const u64* hd,const u64* hs,u32 hr,u64 ho,const u64* id,const u64* is,u32 ir,u64 io,const u64* ws,u64 wo,u64 rows,u64 width){u64 row=blockIdx.x;if(row>=rows)return;float sum=0.0f,sumh=0.0f;for(u64 c=threadIdx.x;c<width;c+=blockDim.x){float dy=TO(g[view_offset(row*width+c,gd,gs,gr,go)])*TO(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];sum+=dy;sumh+=dy*h;}sum=block_sum(sum);sumh=block_sum(sumh);float iv=inv[view_offset(row,id,is,ir,io)];for(u64 c=threadIdx.x;c<width;c+=blockDim.x){float dy=TO(g[view_offset(row*width+c,gd,gs,gr,go)])*TO(w[wo+c*ws[0]]),h=xhat[view_offset(row*width+c,hd,hs,hr,ho)];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/(float)width));}}
+extern "C" __global__ void layer_norm_backward_parallel_##NAME(const TYPE* g,const float* xhat,const float* inv,const TYPE* w,TYPE* out,const u64* gd,const u64* gs,u32 gr,u64 go,const u64* hd,const u64* hs,u32 hr,u64 ho,const u64* id,const u64* is,u32 ir,u64 io,const u64* ws,u64 wo,u64 rows,u64 width){u64 row=blockIdx.x;if(row>=rows)return;u64 gb=reduced_offset(row,gd,gs,gr,gr-1,go),gc=gs[gr-1],hb=reduced_offset(row,hd,hs,hr,hr-1,ho),hc=hs[hr-1],wc=ws[0];float sum=0.0f,sumh=0.0f;for(u64 c=threadIdx.x;c<width;c+=blockDim.x){float dy=TO(g[gb+c*gc])*TO(w[wo+c*wc]),h=xhat[hb+c*hc];sum+=dy;sumh+=dy*h;}sum=block_sum(sum);sumh=block_sum(sumh);float iv=inv[view_offset(row,id,is,ir,io)];for(u64 c=threadIdx.x;c<width;c+=blockDim.x){float dy=TO(g[gb+c*gc])*TO(w[wo+c*wc]),h=xhat[hb+c*hc];out[row*width+c]=FROM(iv*(dy-(sum+h*sumh)/(float)width));}}
 PARALLEL_FLOAT(__half,f16,to_f32,from_f16)
 PARALLEL_FLOAT(float,f32,to_f32,from_f32)
 

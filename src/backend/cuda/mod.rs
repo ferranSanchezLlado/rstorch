@@ -486,7 +486,8 @@ fn launch_config(op: &'static str, len: usize) -> Result<LaunchConfig> {
     })
 }
 
-fn row_parallel_config(op: &'static str, rows: usize) -> Result<LaunchConfig> {
+/// A block for every row of `width` elements, with no more threads than those.
+fn row_parallel_config(op: &'static str, rows: usize, width: usize) -> Result<LaunchConfig> {
     let rows = u32::try_from(rows)
         .ok()
         .filter(|&value| value <= i32::MAX as u32)
@@ -494,9 +495,10 @@ fn row_parallel_config(op: &'static str, rows: usize) -> Result<LaunchConfig> {
             op,
             msg: format!("CUDA grid requires {rows} row blocks, exceeding the grid-x limit"),
         })?;
+    let threads = width.next_power_of_two().clamp(32, THREADS as usize) as u32;
     Ok(LaunchConfig {
         grid_dim: (rows, 1, 1),
-        block_dim: (THREADS, 1, 1),
+        block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     })
 }
@@ -989,7 +991,7 @@ impl CudaBackend {
         };
         if !runs_in_order(op, x.dtype()) && x.layout().dims()[axis] >= 64 && len != 0 {
             let kernel = typed_name("reduce_parallel", x.dtype());
-            launch_configured!(&context, kernel, row_parallel_config("cuda_launch", len)?;
+            launch_configured!(&context, kernel, row_parallel_config("cuda_launch", len, x.layout().dims()[axis])?;
                 input.buffer.as_ref(), output, &layout.dims, &layout.strides,
                 &layout.rank, &layout.offset, &len64, &axis32, &code
             )
@@ -1554,7 +1556,7 @@ impl CudaBackend {
                 grad.dtype(),
             );
             if parallel && rows != 0 {
-                launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows)?;
+                launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows, width)?;
                     g.buffer.as_ref(), h.buffer.as_ref(), i.buffer.as_ref(), w.buffer.as_ref(),
                     &mut output, &gl.dims, &gl.strides, &gl.rank, &gl.offset,
                     &hl.dims, &hl.strides, &hl.rank, &hl.offset,
@@ -1657,7 +1659,7 @@ impl CudaBackend {
             dtype,
         );
         if parallel && rows != 0 {
-            launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows)?;
+            launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows, width)?;
                 xv.buffer.as_ref(), wv.buffer.as_ref(), bv.buffer.as_ref(), &mut output,
                 &mut xhat, &mut invout, &xl.dims, &xl.strides, &xl.rank, &xl.offset,
                 &ws, &wo, &bs, &bo, &rows64, &width64, &eps, &save32
@@ -2630,7 +2632,7 @@ impl BackendOps for CudaBackend {
                     input.dtype(),
                 );
                 if parallel && rows != 0 {
-                    launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows)?;
+                    launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows, width)?;
                         x.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
                         &layout.rank, &layout.offset, &rows64, &width64
                     )?;
