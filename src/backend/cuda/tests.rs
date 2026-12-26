@@ -603,3 +603,40 @@ fn operands_of_many_axes_match_the_cpu() {
     };
     assert_eq!(run(&Device::Cpu), run(&CUDA));
 }
+
+/// A buffer goes to its next owner while work that reads it is still under way, and
+/// no more are kept than may be.
+#[test]
+fn idle_buffers_are_reused_in_order_and_bounded() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Cuda(PRIVATE_ORDINAL + 2);
+    let context = context(PRIVATE_ORDINAL + 2).unwrap();
+    let held = || {
+        let idle = lock_cache(&context.idle);
+        let held: usize = idle.by_size.values().flatten().map(|b| b.len()).sum();
+        assert_eq!(held, idle.bytes);
+        assert!(held <= idle.limit, "{held} bytes");
+        held
+    };
+    lock_cache(&context.idle).limit = 3 << 20;
+    // Every sum is computed in the buffer of the one before the last.
+    let n = 1 << 18;
+    let mut sum = Tensor::zeros([n], DType::F32, &device).unwrap();
+    let one = Tensor::ones([n], DType::F32, &device).unwrap();
+    for _ in 0..50 {
+        sum = sum.add(&one).unwrap();
+        held();
+    }
+    assert!(sum.to_vec::<f32>().unwrap().iter().all(|&v| v == 50.0));
+    let before = held();
+    assert_eq!(before, 4 * n);
+    let again = Tensor::ones([n], DType::F32, &device).unwrap();
+    assert_eq!(held(), 0);
+    drop((again, sum, one));
+    for size in 1..40 {
+        drop(Tensor::ones([size << 14], DType::F32, &device).unwrap());
+        held();
+    }
+    drop(Tensor::ones([1 << 20], DType::F32, &device).unwrap());
+    assert_eq!(held(), 0, "larger than all that may be kept");
+}

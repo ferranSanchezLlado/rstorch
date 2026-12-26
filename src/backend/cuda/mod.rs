@@ -1,6 +1,7 @@
 //! NVIDIA CUDA backend, backed by the precompiled kernels in `kernels.ptx`.
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cudarc::driver::{
@@ -60,8 +61,96 @@ struct Context {
     ledger: Ledger,
     /// The block that the next bounds check reports to, and its slot there.
     statuses: Mutex<Option<(Arc<CudaSlice<u64>>, usize)>>,
+    idle: Arc<Mutex<Idle>>,
     /// Shapes and strides that are on the device already.
     metadata: Mutex<HashMap<Vec<u64>, Metadata>>,
+}
+
+/// Memory of a tensor. Dropped, it goes to the [`Idle`] ones.
+struct Buffer {
+    /// Until it is dropped.
+    slice: Option<CudaSlice<u8>>,
+    idle: Arc<Mutex<Idle>>,
+}
+
+impl Deref for Buffer {
+    type Target = CudaSlice<u8>;
+
+    fn deref(&self) -> &CudaSlice<u8> {
+        self.slice.as_ref().expect("only `drop` takes it")
+    }
+}
+
+impl DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut CudaSlice<u8> {
+        self.slice.as_mut().expect("only `drop` takes it")
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Some(slice) = self.slice.take() {
+            lock_cache(&self.idle).put(slice);
+        }
+    }
+}
+
+// SAFETY: what the kernel gets is the slice.
+unsafe impl<'a, 'b: 'a> PushKernelArg<&'b Buffer> for LaunchArgs<'a> {
+    fn arg(&mut self, arg: &'b Buffer) -> &mut Self {
+        self.arg(&**arg)
+    }
+}
+
+// SAFETY: as above.
+unsafe impl<'a, 'b: 'a> PushKernelArg<&'b mut Buffer> for LaunchArgs<'a> {
+    fn arg(&mut self, arg: &'b mut Buffer) -> &mut Self {
+        self.arg(&mut **arg)
+    }
+}
+
+/// Buffers without an owner, by size. A program goes through the same sizes again
+/// and again, and the driver takes half as long to allocate and free one as to launch
+/// a kernel.
+///
+/// Work that was launched may still use them. That is no reason to wait: whatever the
+/// next owner launches comes after it on the only stream of the device.
+struct Idle {
+    by_size: HashMap<usize, Vec<CudaSlice<u8>>>,
+    bytes: usize,
+    /// Most bytes to keep.
+    limit: usize,
+}
+
+impl Idle {
+    /// The size of buffer to allocate for `bytes`, so that similar ones are shared.
+    fn class(bytes: usize) -> usize {
+        let step = if bytes <= 1 << 20 { 256 } else { 4096 };
+        bytes.checked_next_multiple_of(step).unwrap_or(bytes)
+    }
+
+    fn take(&mut self, class: usize) -> Option<CudaSlice<u8>> {
+        let slice = self.by_size.get_mut(&class)?.pop()?;
+        self.bytes -= class;
+        Some(slice)
+    }
+
+    fn put(&mut self, slice: CudaSlice<u8>) {
+        let bytes = slice.len();
+        if self.bytes + bytes > self.limit {
+            // The sizes of an earlier phase of the program would never leave.
+            self.clear();
+        }
+        if bytes <= self.limit {
+            self.bytes += bytes;
+            self.by_size.entry(bytes).or_default().push(slice);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_size.clear();
+        self.bytes = 0;
+    }
 }
 
 /// Dimensions, strides and the like, as a kernel argument.
@@ -101,7 +190,7 @@ struct Status {
     slot: usize,
     /// What was checked, until the verdict is known: the index itself is only
     /// looked up if it is bad.
-    indices: Mutex<Option<(Arc<CudaSlice<u8>>, Layout)>>,
+    indices: Mutex<Option<(Arc<Buffer>, Layout)>>,
 }
 
 const ALL_GOOD: u64 = u64::MAX;
@@ -214,7 +303,7 @@ pub(crate) struct CudaBackend {
 
 #[derive(Clone)]
 pub(crate) struct CudaStorage {
-    buffer: Arc<CudaSlice<u8>>,
+    buffer: Arc<Buffer>,
     dtype: DType,
     len: usize,
     context: Arc<Context>,
@@ -311,6 +400,13 @@ fn create_context(ordinal: usize) -> ContextResult {
         })?
         .map_err(|error| error.to_string())?;
     keep_memory(&raw).map_err(|error| error.to_string())?;
+    let total = raw.total_mem().map_err(|error| error.to_string())?;
+    let idle = Arc::new(Mutex::new(Idle {
+        by_size: HashMap::new(),
+        bytes: 0,
+        // Together with what the driver keeps, a quarter at most.
+        limit: total / KEPT_MEMORY,
+    }));
     let stream = raw.default_stream();
     let module = raw
         .load_module(Ptx::from_src(PTX))
@@ -323,6 +419,7 @@ fn create_context(ordinal: usize) -> ContextResult {
         functions: Mutex::new(HashMap::new()),
         ledger: Ledger::default(),
         statuses: Mutex::default(),
+        idle,
         metadata: Mutex::default(),
     }))
 }
@@ -368,13 +465,16 @@ fn byte_len(op: &'static str, dtype: DType, len: usize) -> Result<usize> {
         })
 }
 
-fn allocate_raw(context: &Context, dtype: DType, len: usize) -> Result<CudaSlice<u8>> {
-    let bytes = byte_len("cuda_allocate", dtype, len)?;
+fn allocate_raw(context: &Context, dtype: DType, len: usize) -> Result<Buffer> {
+    let class = Idle::class(byte_len("cuda_allocate", dtype, len)?);
+    let known = lock_cache(&context.idle).take(class);
     // SAFETY: every byte is initialized by a host copy or a kernel before it is read.
-    let allocate = || unsafe { context.stream.alloc(bytes) };
-    allocate()
+    let allocate = || unsafe { context.stream.alloc(class) };
+    let slice = known
+        .map_or_else(allocate, Ok)
         .or_else(|_| {
             // What was freed may be in pieces that are too small, or still in use.
+            lock_cache(&context.idle).clear();
             context.stream.synchronize()?;
             if let Some(pool) = memory_pool(&context.raw) {
                 // SAFETY: the pool belongs to the device for as long as the process runs.
@@ -382,7 +482,11 @@ fn allocate_raw(context: &Context, dtype: DType, len: usize) -> Result<CudaSlice
             }
             allocate()
         })
-        .map_err(|error| backend_error("cuda_allocate", error))
+        .map_err(|error| backend_error("cuda_allocate", error))?;
+    Ok(Buffer {
+        slice: Some(slice),
+        idle: Arc::clone(&context.idle),
+    })
 }
 
 /// Part of the memory of a device that stays with this process once it was used, as a
@@ -422,7 +526,7 @@ fn finish(
     inputs: &[View<'_>],
     dtype: DType,
     len: usize,
-    buffer: CudaSlice<u8>,
+    buffer: Buffer,
 ) -> Result<CudaStorage> {
     Ok(CudaStorage {
         buffer: Arc::new(buffer),
@@ -770,8 +874,8 @@ fn op_code_cmp(op: CmpOp) -> u32 {
 fn copy(
     context: &Context,
     dtype: DType,
-    (src, from): (&CudaSlice<u8>, &Layout),
-    (dst, to): (&CudaSlice<u8>, &Layout),
+    (src, from): (&Buffer, &Layout),
+    (dst, to): (&Buffer, &Layout),
 ) -> Result<()> {
     let len = from.num_elements();
     let Some((axes, [from, to])) = axes([from, to]) else {
@@ -1049,7 +1153,7 @@ impl CudaBackend {
         &self,
         op: &'static str,
         views: [View<'_>; N],
-        launch: impl FnOnce([&CudaSlice<u8>; N], &Axes, &[Operand; N], usize) -> Result<T>,
+        launch: impl FnOnce([&Buffer; N], &Axes, &[Operand; N], usize) -> Result<T>,
     ) -> Result<T> {
         check_context(op, &self.context()?, &views)?;
         let mut parts = views.map(Part::of);
@@ -1096,7 +1200,7 @@ impl CudaBackend {
         op: ReduceOp,
         x: View<'_>,
         axis: usize,
-        output: &mut CudaSlice<u8>,
+        output: &mut Buffer,
         resume: bool,
     ) -> Result<()> {
         let context = self.context()?;
@@ -1204,7 +1308,7 @@ impl CudaBackend {
         &self,
         lhs: View<'_>,
         rhs: View<'_>,
-        output: &mut CudaSlice<u8>,
+        output: &mut Buffer,
         resume: bool,
     ) -> Result<()> {
         let dtype = lhs.dtype();
@@ -1984,7 +2088,7 @@ impl BackendOps for CudaBackend {
                 }
                 CpuStorage::Bool(values) => {
                     let bytes: Vec<u8> = values.iter().map(|&value| u8::from(value)).collect();
-                    context.stream.memcpy_htod(&bytes, &mut raw)
+                    context.stream.memcpy_htod(&bytes, &mut *raw)
                 }
                 CpuStorage::BF16(_) | CpuStorage::F64(_) => unreachable!("dtype validated"),
             }
@@ -2042,7 +2146,7 @@ impl BackendOps for CudaBackend {
             DType::Bool => {
                 let bytes = context
                     .stream
-                    .clone_dtoh(value.buffer.as_ref())
+                    .clone_dtoh(&value.buffer.slice(..len.max(1)))
                     .map_err(|e| backend_error("transfer_out", e))?;
                 CpuStorage::Bool(Arc::new(
                     bytes[..len].iter().map(|&value| value != 0).collect(),
