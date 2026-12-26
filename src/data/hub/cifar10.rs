@@ -159,7 +159,11 @@ impl Cifar10 {
     /// The pixels of image `index`, or `None` past the end: three 32×32
     /// planes (red, green, blue), each row by row.
     pub fn image(&self, index: usize) -> Option<&[u8]> {
-        self.pixels.chunks_exact(PIXELS).nth(index)
+        self.pixels
+            .as_chunks::<PIXELS>()
+            .0
+            .get(index)
+            .map(|image| &image[..])
     }
 }
 
