@@ -240,6 +240,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - Matmul on CUDA is about 8x faster at 1024x1024 on a GTX 1080, where it reaches 3.4
   TFLOP/s, and 2x to 10x from 256x256 up and for tall products. Every element is still
   the sum of its terms in order, each added with one rounding.
+- `conv2d` and its gradients on CUDA run as the same matrix products, on `F16` and
+  `F32`, without a buffer for the unfolded image: 20x and more faster from a few
+  channels up. On a GTX 1080, 64 filters of 3x3 over 32 images of 64x32x32 take 1 ms
+  instead of 123, and a training step of three convolutions 2.8 instead of 96. Results
+  differ from 1.0.0 in the last bits.
 - WGPU records operations into batches and submits them together, instead of
   one submission per operation. A chain of 600 small operations runs about
   thirteen times faster.

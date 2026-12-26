@@ -742,8 +742,8 @@ fn arg_sort(g: &mut Gen, dtype: DType) -> (Call, Vec<Operand>) {
     (Call::ArgSort { axis, descending }, vec![x])
 }
 
-/// Channel counts: few, and either side of a 32-wide tile.
-const CHANNELS: [usize; 6] = [1, 2, 3, 5, 32, 33];
+/// Channel counts: few, and either side of a tile that is 32 or 64 wide.
+const CHANNELS: [usize; 7] = [1, 2, 3, 5, 32, 33, 65];
 
 /// A window, and an NCHW shape it fits in. Pooling caps the padding at half
 /// the window and ignores the dilation.

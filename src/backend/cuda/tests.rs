@@ -64,13 +64,25 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
     let declared = coverage::declared(PTX, ".entry", " ");
     let cuda = CudaBackend { ordinal: 0 };
     generated::check(CUDA, &declared, &excused, |seeds| {
-        let long = seeds.filter(|&seed| {
+        let long = seeds.clone().filter(|&seed| {
             matches!(
                 generated::generate(seed).call,
                 Call::Reduce(..) | Call::ArgReduce(..) | Call::Matmul | Call::Conv(..)
             )
         });
-        generated::run(CUDA, long, |call, views| {
+        let convs = seeds
+            .clone()
+            .filter(|&seed| matches!(generated::generate(seed).call, Call::Conv(..)));
+        let mut failures = Vec::new();
+        for product in [false, true] {
+            failures.extend(generated::run(CUDA, convs.clone(), |call, views| {
+                let Call::Conv(op, params) = call else {
+                    unreachable!()
+                };
+                Ok(vec![cuda.conv_with(*op, views, params, Some(product))?])
+            }));
+        }
+        failures.extend(generated::run(CUDA, long, |call, views| {
             let stored = views.iter().all(|view| {
                 matches!(view.dtype(), DType::F32 | DType::F16 | DType::I64)
                     && view.layout().num_elements() != 0
@@ -83,13 +95,14 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
                 (&Call::ArgReduce(op, axis), [x]) => cuda.arg_reduce_by(op, *x, axis, 3)?,
                 (Call::Matmul, [lhs, rhs]) => cuda.long_matmul(*lhs, *rhs, 16)?,
                 (Call::Conv(ConvOp::Conv2dWeightGrad, params), views) => {
-                    cuda.conv_weight_grad(views, params, 3)?
+                    cuda.conv_weight_grad(views, params, 3, None)?
                 }
-                (Call::Conv(op, params), views) => cuda.conv_by(*op, views, params, 300)?,
+                (Call::Conv(op, params), views) => cuda.conv_by(*op, views, params, 300, None)?,
                 _ => return call.apply(&cuda, views),
             };
             Ok(vec![storage])
-        })
+        }));
+        failures
     });
 }
 
@@ -482,7 +495,7 @@ fn long_loops_are_split_without_changing_them() {
             dilation: (1, 1),
         };
         let inputs = [grad.view(), x.view(), w.view()];
-        let by = |segment| bits(cuda.conv_weight_grad(&inputs, &params, segment));
+        let by = |segment| bits(cuda.conv_weight_grad(&inputs, &params, segment, None));
         for segment in [1, 5, 16, 31] {
             assert_eq!(by(segment), by(32), "weight gradient {dtype} by {segment}");
         }

@@ -75,6 +75,11 @@
 #[cfg(test)]
 pub(crate) mod conformance;
 pub(crate) mod conv_geometry;
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+))]
+mod conv_product;
 pub(crate) mod cpu;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub(crate) mod cuda;

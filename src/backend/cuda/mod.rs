@@ -4,14 +4,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError, LaunchArgs,
-    LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, DriverError,
+    LaunchArgs, LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
+    conv_geometry::Conv2dGeometry,
+    conv_product::ConvProduct,
     deferred::{Deferred, Publishing},
     validation::{self, MAX_PENDING_VALIDATIONS, merge_validations},
 };
@@ -37,6 +39,13 @@ const GEMM_WORK: usize = 1 << 33;
 /// Most steps over the output images for one element of a convolution's weight
 /// gradient. These take ten times as long as those of the other loops.
 const WEIGHT_GRAD_SEGMENT: usize = 1 << 17;
+/// Blocks a weight gradient is spread over. The weight alone may be a single block,
+/// whose sum over every output position would then run on one GPU core, so the depth is
+/// cut into partial products until there are about this many. It also bounds the
+/// memory they take to 5 MiB.
+const PARTIAL_BLOCKS: usize = 160;
+/// Least depth of a partial product.
+const PARTIAL_DEPTH: usize = 256;
 
 type ContextResult = std::result::Result<Arc<Context>, String>;
 
@@ -59,6 +68,9 @@ struct Context {
 /// a program goes through the same shapes again and again, so they stay there.
 #[derive(Clone)]
 struct Metadata(Arc<CudaSlice<u64>>);
+
+// SAFETY: it is plain numbers in the order the kernels declare them.
+unsafe impl DeviceRepr for ConvProduct {}
 
 /// Most different [`Metadata`] kept, a few hundred bytes each. A program that comes
 /// up with more starts over.
@@ -888,10 +900,7 @@ fn matmul_config(dtype: DType, plan: &MatmulPlan) -> Option<LaunchConfig> {
     gemm_config(m, n, plan.batches as u64)
 }
 
-fn conv_params(
-    geometry: &crate::backend::conv_geometry::Conv2dGeometry,
-    params: &Conv2dParams,
-) -> [u64; 15] {
+fn conv_params(geometry: &Conv2dGeometry, params: &Conv2dParams) -> [u64; 15] {
     let [n, ci, h, w] = geometry.input_dims();
     let [co, _, kh, kw] = geometry.weight_dims();
     let [_, _, oh, ow] = geometry.output_dims();
@@ -1121,14 +1130,173 @@ impl CudaBackend {
         Ok(Storage::Cuda(self.narrowed(result, lhs.dtype())?))
     }
 
+    /// `product` forces a convolution onto the `conv_gemm` kernels or off them, where
+    /// either can compute it, instead of picking the faster one.
+    fn conv_with(
+        &self,
+        op: ConvOp,
+        inputs: &[View<'_>],
+        params: &Conv2dParams,
+        product: Option<bool>,
+    ) -> Result<Storage> {
+        let Some(input) = inputs.first() else {
+            return Err(Error::InvalidArg {
+                op: "conv",
+                msg: "missing input".to_owned(),
+            });
+        };
+        let dtype = same_dtype("conv", inputs)?;
+        if dtype == DType::Bool {
+            return Err(unsupported("conv", *input));
+        }
+        let context = self.context()?;
+        check_context("conv", &context, inputs)?;
+        let plan = conv_plan(op, inputs, params)?;
+        let [n, ci, _, _] = plan.geometry.input_dims();
+        let [co, _, kh, kw] = plan.geometry.weight_dims();
+        let [_, _, oh, ow] = plan.geometry.output_dims();
+        let empty = inputs.iter().any(|view| view.layout().num_elements() == 0);
+        let wanted = || product.unwrap_or_else(|| product_pays_off(op, &plan.geometry, params));
+        let factors = match (op, plan.second) {
+            _ if empty || dtype == DType::I64 || !wanted() => None,
+            (ConvOp::Conv2d | ConvOp::Conv2dInputGrad, Some(weight)) => Some((weight, plan.first)),
+            (ConvOp::Conv2dWeightGrad, Some(input)) => Some((plan.first, input)),
+            _ => None,
+        };
+        let product = match factors {
+            Some((lhs, rhs)) => self.conv_product(op, lhs, rhs, &plan.geometry, params)?,
+            None => None,
+        };
+        // The product also multiplies by the zeros around the image, and so turns a
+        // non-finite factor into NaN where the definition skips it. Any element that is
+        // NaN is therefore computed again, from its own terms alone.
+        let whole = op != ConvOp::Conv2dInputGrad && params.padding == (0, 0);
+        let mut product = match product {
+            Some(mut product) if whole => {
+                product.validations = checks_behind(inputs);
+                return Ok(Storage::Cuda(product));
+            }
+            product => product,
+        };
+        if op == ConvOp::Conv2dWeightGrad {
+            let taps = (LOOP_WORK / plan.len.max(1)).min(WEIGHT_GRAD_SEGMENT);
+            let segment = (taps / ow.max(1)).max(1);
+            return self.conv_weight_grad(inputs, params, segment, product);
+        }
+        // What one element of the output looks at.
+        let work = match op {
+            ConvOp::Conv2d => ci * kh * kw,
+            ConvOp::Conv2dInputGrad => co * kh * kw,
+            ConvOp::Conv2dWeightGrad => n * oh * ow,
+            ConvOp::MaxPool2d | ConvOp::AvgPool2d => kh * kw,
+            ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward => {
+                kh * kw * kh.div_ceil(params.stride.0) * kw.div_ceil(params.stride.1)
+            }
+        };
+        let part = (LOOP_WORK / work.max(1)).max(1);
+        self.conv_by(op, inputs, params, part, product.take())
+    }
+
+    /// A convolution or one of its gradients as a [`ConvProduct`], or `None` if the
+    /// kernels cannot address it. `lhs` and `rhs` are the factors named there.
+    fn conv_product(
+        &self,
+        op: ConvOp,
+        lhs: View<'_>,
+        rhs: View<'_>,
+        geometry: &Conv2dGeometry,
+        params: &Conv2dParams,
+    ) -> Result<Option<CudaStorage>> {
+        // The kernels step through the last two axes of `lhs` as one.
+        let (dims, strides) = (lhs.layout().dims(), lhs.layout().strides());
+        if (dims[3] != 1 && strides[3] != 1) || (dims[2] != 1 && strides[2] != dims[3]) {
+            let (packed, dense) = (self.copy_strided(lhs)?, Layout::contiguous(dims)?);
+            return self.conv_product(op, View::new(&packed, &dense), rhs, geometry, params);
+        }
+        let Some(mut plan) = ConvProduct::new(op, geometry, params, lhs.layout(), rhs.layout())
+        else {
+            return Ok(None);
+        };
+        let (m, n) = (u64::from(plan.m), u64::from(plan.n));
+        let mut layers = geometry.batch;
+        if op == ConvOp::Conv2dWeightGrad {
+            let Some(config) = gemm_config(m, n, 1) else {
+                return Ok(None);
+            };
+            let tiles = config.grid_dim.0 as usize * config.grid_dim.1 as usize;
+            let parts = (PARTIAL_BLOCKS / tiles).min(plan.k as usize / PARTIAL_DEPTH);
+            // At most what one launch may compute, however few blocks there are.
+            let most = line_segment(GEMM_WORK, 1).min(i32::MAX as usize) as u32;
+            plan.split = plan
+                .k
+                .div_ceil(parts.max(1) as u32)
+                .next_multiple_of(16)
+                .min(most);
+            layers = plan.k.div_ceil(plan.split) as usize;
+        }
+        let Some(config) = gemm_config(m, n, layers as u64) else {
+            return Ok(None);
+        };
+        let context = self.context()?;
+        let a = storage("conv", self.ordinal, lhs)?;
+        let b = storage("conv", self.ordinal, rhs)?;
+        let dtype = lhs.dtype();
+        // Partial sums stay in F32, so that F16 is rounded once.
+        let summed = layers > 1 && op == ConvOp::Conv2dWeightGrad;
+        let (kernel, accumulated) = if summed && dtype == DType::F16 {
+            ("conv_gemm_f16_to_f32".to_owned(), DType::F32)
+        } else {
+            (typed_name("conv_gemm", dtype), dtype)
+        };
+        let len = plan.m as usize * plan.n as usize;
+        let total = checked_product("conv", [layers, len])?;
+        let mut output = allocate_raw(&context, accumulated, total)?;
+        // A launch takes as many layers as it may, or else a part of one.
+        let (columns, rows, layers) = config.grid_dim;
+        let (x, y, _) = config.block_dim;
+        let depth = if plan.split == 0 { plan.k } else { plan.split };
+        let block = (64 * x * y) as usize * depth as usize;
+        let column = block.saturating_mul(rows as usize);
+        let wide = (GEMM_WORK / column).clamp(1, columns as usize);
+        let deep = (GEMM_WORK / column.saturating_mul(columns as usize)).max(1);
+        for layer in (0..layers).step_by(deep) {
+            for first in (0..columns).step_by(wide) {
+                let part = LaunchConfig {
+                    grid_dim: (
+                        (columns - first).min(wide as u32),
+                        rows,
+                        (layers - layer).min(deep as u32),
+                    ),
+                    ..config
+                };
+                launch_configured!(&context, kernel, part;
+                    a.buffer.as_ref(), b.buffer.as_ref(), &mut output, &plan, &layer, &first
+                )?;
+            }
+        }
+        let output = finish(&context, &[], accumulated, total, output)?;
+        if !summed {
+            return Ok(Some(output));
+        }
+        let partials = Layout::contiguous([layers as usize, len])?;
+        let sum = self.reduce(
+            ReduceOp::Sum,
+            View::new(&Storage::Cuda(output), &partials),
+            0,
+        )?;
+        self.narrowed(into_cuda(sum), dtype).map(Some)
+    }
+
     /// A convolution or pooling, or their input gradient, with a launch for every
-    /// `part` elements of the output.
+    /// `part` elements of the output. Given the `product` for it, only the elements
+    /// that are NaN there are computed.
     fn conv_by(
         &self,
         op: ConvOp,
         inputs: &[View<'_>],
         params: &Conv2dParams,
         part: usize,
+        product: Option<CudaStorage>,
     ) -> Result<Storage> {
         let context = self.context()?;
         check_context("conv", &context, inputs)?;
@@ -1157,39 +1325,53 @@ impl CudaBackend {
             None => None,
         };
         let p = conv_params(&geometry, params);
-        let mut output = allocate_raw(&context, dtype, len)?;
+        let repair = u32::from(product.is_some());
+        let mut output = match product {
+            Some(product) => product,
+            None => finish(
+                &context,
+                &[],
+                dtype,
+                len,
+                allocate_raw(&context, dtype, len)?,
+            )?,
+        };
+        output.validations = checks_behind(inputs);
+        let target = output.buffer.as_ref();
         for start in (0..len).step_by(part) {
             let count = part.min(len - start);
             let (count64, start) = (count as u64, start as u64);
             match (&b, &code) {
                 (Some((b, bs, bo)), Some(code)) => launch!(&context, name, count;
-                    a.buffer.as_ref(), b.buffer.as_ref(), &mut output, &as_, &ao, bs, bo,
+                    a.buffer.as_ref(), b.buffer.as_ref(), target, &as_, &ao, bs, bo,
                     &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
                     &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start, code
                 )?,
                 (Some((b, bs, bo)), None) => launch!(&context, name, count;
-                    a.buffer.as_ref(), b.buffer.as_ref(), &mut output, &as_, &ao, bs, bo,
+                    a.buffer.as_ref(), b.buffer.as_ref(), target, &as_, &ao, bs, bo,
                     &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
-                    &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start
+                    &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start, &repair
                 )?,
                 (None, None) => unreachable!("a pooling has an op code"),
                 (None, Some(code)) => launch!(&context, name, count;
-                    a.buffer.as_ref(), &mut output, &as_, &ao,
+                    a.buffer.as_ref(), target, &as_, &ao,
                     &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
                     &p[10], &p[11], &p[12], &p[13], &p[14], &count64, &start, code
                 )?,
             }
         }
-        Ok(Storage::Cuda(finish(&context, inputs, dtype, len, output)?))
+        Ok(Storage::Cuda(output))
     }
 
     /// The gradient of a convolution's weight. Every element of it is a sum over all
-    /// output images, so a launch adds up `segment` rows of them.
+    /// output images, so a launch adds up `segment` rows of them. Given the `product`
+    /// for it, only the elements that are NaN there are computed.
     fn conv_weight_grad(
         &self,
         inputs: &[View<'_>],
         params: &Conv2dParams,
         segment: usize,
+        product: Option<CudaStorage>,
     ) -> Result<Storage> {
         let plan = conv_plan(ConvOp::Conv2dWeightGrad, inputs, params)?;
         let context = self.context()?;
@@ -1207,6 +1389,17 @@ impl CudaBackend {
         });
         let (grad, x) = (grad?, x?);
         let dtype = grad.storage.dtype();
+        // Its own buffer, because an element is not NaN any more after the first part.
+        let repair = u32::from(product.is_some());
+        let product = match product {
+            Some(product) if product.dtype != dtype => {
+                let dense = Layout::contiguous([len])?;
+                Some(into_cuda(
+                    self.cast(View::new(&Storage::Cuda(product), &dense), dtype)?,
+                ))
+            }
+            product => product,
+        };
         let a = storage("conv", self.ordinal, grad.view())?;
         let b = storage("conv", self.ordinal, x.view())?;
         let strides =
@@ -1215,6 +1408,9 @@ impl CudaBackend {
         let (go, xo) = (grad.layout.offset() as u64, x.layout.offset() as u64);
         let p = conv_params(&plan.geometry, params);
         let len64 = len as u64;
+        let known = product
+            .as_ref()
+            .map_or(a.buffer.as_ref(), |known| known.buffer.as_ref());
         let mut output = allocate_raw(&context, dtype, len)?;
         // Without rows it is still a launch, which writes zeros.
         for start in (0..rows.max(1)).step_by(segment) {
@@ -1223,7 +1419,8 @@ impl CudaBackend {
             launch!(&context, typed_name("conv_weight_grad", dtype), len;
                 a.buffer.as_ref(), b.buffer.as_ref(), &mut output, &gs, &go, &xs, &xo,
                 &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
-                &p[10], &p[11], &p[12], &p[13], &p[14], &len64, &first, &last, &resume
+                &p[10], &p[11], &p[12], &p[13], &p[14], &len64, &first, &last, &resume,
+                known, &repair
             )?;
         }
         let sum = finish(&context, inputs, dtype, len, output)?;
@@ -2370,35 +2567,7 @@ impl BackendOps for CudaBackend {
     }
 
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {
-        let Some(input) = inputs.first() else {
-            return Err(Error::InvalidArg {
-                op: "conv",
-                msg: "missing input".to_owned(),
-            });
-        };
-        let dtype = same_dtype("conv", inputs)?;
-        if dtype == DType::Bool {
-            return Err(unsupported("conv", *input));
-        }
-        let plan = conv_plan(op, inputs, params)?;
-        let [n, ci, _, _] = plan.geometry.input_dims();
-        let [co, _, kh, kw] = plan.geometry.weight_dims();
-        let [_, _, oh, ow] = plan.geometry.output_dims();
-        // What one element of the output looks at.
-        let work = match op {
-            ConvOp::Conv2d => ci * kh * kw,
-            ConvOp::Conv2dInputGrad => co * kh * kw,
-            ConvOp::Conv2dWeightGrad => n * oh * ow,
-            ConvOp::MaxPool2d | ConvOp::AvgPool2d => kh * kw,
-            ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward => {
-                kh * kw * kh.div_ceil(params.stride.0) * kw.div_ceil(params.stride.1)
-            }
-        };
-        if op == ConvOp::Conv2dWeightGrad {
-            let taps = (LOOP_WORK / plan.len.max(1)).min(WEIGHT_GRAD_SEGMENT);
-            return self.conv_weight_grad(inputs, params, (taps / ow.max(1)).max(1));
-        }
-        self.conv_by(op, inputs, params, (LOOP_WORK / work.max(1)).max(1))
+        self.conv_with(op, inputs, params, None)
     }
 
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
@@ -2545,8 +2714,21 @@ fn validate_scatter_shape(
     Ok(())
 }
 
+/// Whether a [`ConvProduct`] beats the loops that compute one output element per
+/// thread. It does for nearly every shape, from a few channels up by 20x and more.
+/// The exception is an input gradient of few channels, which are rows of a block of
+/// 64: its loops are the cheapest, and under a stride they also skip the taps that
+/// reach no output position, which the product multiplies as zeros. On a GTX 1080 the
+/// two broke even at about 4, 11, 32 and 90 channels when 1, 4, 16 and 64 positions
+/// lie between two that count.
+fn product_pays_off(op: ConvOp, geometry: &Conv2dGeometry, params: &Conv2dParams) -> bool {
+    let [_, channels, ..] = geometry.input_dims();
+    let skipped = params.stride.0.min(params.kernel.0) * params.stride.1.min(params.kernel.1);
+    op != ConvOp::Conv2dInputGrad || channels as f64 >= 4.0 * (skipped as f64).powf(0.75)
+}
+
 struct ConvPlan<'a> {
-    geometry: crate::backend::conv_geometry::Conv2dGeometry,
+    geometry: Conv2dGeometry,
     kernel: &'static str,
     len: usize,
     first: View<'a>,
@@ -2557,7 +2739,7 @@ struct ConvPlan<'a> {
 fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Result<ConvPlan<'a>> {
     match (op, inputs) {
         (ConvOp::Conv2d, [x, weight]) => {
-            let geometry = crate::backend::conv_geometry::Conv2dGeometry::conv2d(
+            let geometry = Conv2dGeometry::conv2d(
                 "conv2d",
                 x.layout().dims(),
                 weight.layout().dims(),
@@ -2574,11 +2756,7 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
             })
         }
         (ConvOp::MaxPool2d | ConvOp::AvgPool2d, [x]) => {
-            let geometry = crate::backend::conv_geometry::Conv2dGeometry::pool(
-                "pool2d",
-                x.layout().dims(),
-                params,
-            )?;
+            let geometry = Conv2dGeometry::pool("pool2d", x.layout().dims(), params)?;
             let len = checked_product("pool2d", geometry.output_dims())?;
             Ok(ConvPlan {
                 geometry,
@@ -2590,7 +2768,7 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
             })
         }
         (ConvOp::Conv2dInputGrad, [grad, weight, original]) => {
-            let geometry = crate::backend::conv_geometry::Conv2dGeometry::conv2d(
+            let geometry = Conv2dGeometry::conv2d(
                 "conv2d_backward_input",
                 original.layout().dims(),
                 weight.layout().dims(),
@@ -2615,7 +2793,7 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
             })
         }
         (ConvOp::Conv2dWeightGrad, [grad, original, weight]) => {
-            let geometry = crate::backend::conv_geometry::Conv2dGeometry::conv2d(
+            let geometry = Conv2dGeometry::conv2d(
                 "conv2d_backward_weight",
                 original.layout().dims(),
                 weight.layout().dims(),
@@ -2638,11 +2816,8 @@ fn conv_plan<'a>(op: ConvOp, inputs: &[View<'a>], params: &Conv2dParams) -> Resu
             })
         }
         (ConvOp::MaxPool2dBackward | ConvOp::AvgPool2dBackward, [grad, original]) => {
-            let geometry = crate::backend::conv_geometry::Conv2dGeometry::pool(
-                "pool2d_backward",
-                original.layout().dims(),
-                params,
-            )?;
+            let geometry =
+                Conv2dGeometry::pool("pool2d_backward", original.layout().dims(), params)?;
             if grad.layout().dims() != geometry.output_dims() {
                 return Err(Error::ShapeMismatch {
                     op: "pool2d_backward",

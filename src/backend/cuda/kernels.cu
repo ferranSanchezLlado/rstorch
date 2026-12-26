@@ -384,16 +384,119 @@ static __device__ __forceinline__ bool window_range(u64 pos,u64 stride,u64 pad,u
 #define CONV_INIT ConvParams p={pn,pci,ph,pw,pco,pkh,pkw,poh,pow,psh,psw,pph,ppw,pdh,pdw};
 // A launch computes `len` elements of the output from `start` on, and the weight
 // gradient of rows `first` to `last` of all output images, added on to what `out`
-// holds if `resume` is set.
+// holds if `resume` is set. With `repair` it only computes the elements that are NaN
+// in `out`, or in `product`, and leaves or copies the others.
 #define CONV_KERNELS(TYPE,ACC,NAME,TO,FROM,ADD,MUL,DIV) \
-extern "C" __global__ void conv2d_##NAME(const TYPE* x,const TYPE* w,TYPE* out,const u64* xs,u64 xo,const u64* ws,u64 wo,CONV_ARGS,u64 len,u64 start){CONV_INIT u64 gid=global_id();if(gid>=len)return;gid+=start;u64 ow=gid%p.ow,t=gid/p.ow,oh=t%p.oh;t/=p.oh;u64 oc=t%p.co,b=t/p.co;ACC acc=(ACC)0;for(u64 ic=0;ic<p.ci;ic++)for(u64 kh=0;kh<p.kh;kh++){u64 ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,&ih))continue;for(u64 kw=0;kw<p.kw;kw++){u64 iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,&iw))acc=ADD(acc,MUL(TO(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]]),TO(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]])));}}out[gid]=FROM(acc);} \
+extern "C" __global__ void conv2d_##NAME(const TYPE* x,const TYPE* w,TYPE* out,const u64* xs,u64 xo,const u64* ws,u64 wo,CONV_ARGS,u64 len,u64 start,u32 repair){CONV_INIT u64 gid=global_id();if(gid>=len)return;gid+=start;if(repair&&!value_nan(TO(out[gid])))return;u64 ow=gid%p.ow,t=gid/p.ow,oh=t%p.oh;t/=p.oh;u64 oc=t%p.co,b=t/p.co;ACC acc=(ACC)0;for(u64 ic=0;ic<p.ci;ic++)for(u64 kh=0;kh<p.kh;kh++){u64 ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,&ih))continue;for(u64 kw=0;kw<p.kw;kw++){u64 iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,&iw))acc=ADD(acc,MUL(TO(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]]),TO(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]])));}}out[gid]=FROM(acc);} \
 extern "C" __global__ void pool_##NAME(const TYPE* x,TYPE* out,const u64* xs,u64 xo,CONV_ARGS,u64 len,u64 start,u32 op){CONV_INIT u64 gid=global_id();if(gid>=len)return;gid+=start;u64 ow=gid%p.ow,t=gid/p.ow,oh=t%p.oh;t/=p.oh;u64 c=t%p.ci,b=t/p.ci;ACC acc=(ACC)0;bool first=true;for(u64 kh=0;kh<p.kh;kh++){u64 ih;if(!source_pos(oh,kh,p.sh,1,p.ph,p.h,&ih))continue;for(u64 kw=0;kw<p.kw;kw++){u64 iw;if(!source_pos(ow,kw,p.sw,1,p.pw,p.w,&iw))continue;ACC v=TO(x[xo+b*xs[0]+c*xs[1]+ih*xs[2]+iw*xs[3]]);if(op==0){if(first||(!value_nan(acc)&&(value_nan(v)||v>acc)))acc=v;}else acc=ADD(acc,v);first=false;}}if(op==1)acc=DIV(acc,(ACC)(p.kh*p.kw));out[gid]=FROM(acc);} \
-extern "C" __global__ void conv_input_grad_##NAME(const TYPE* g,const TYPE* w,TYPE* out,const u64* gs,u64 go,const u64* ws,u64 wo,CONV_ARGS,u64 len,u64 start){CONV_INIT u64 gid=global_id();if(gid>=len)return;gid+=start;u64 iw=gid%p.w,t=gid/p.w,ih=t%p.h;t/=p.h;u64 ic=t%p.ci,b=t/p.ci;ACC acc=(ACC)0;for(u64 kh=0;kh<p.kh;kh++){u64 oh;if(!window_pos(ih,kh,p.sh,p.dh,p.ph,p.oh,&oh))continue;for(u64 kw=0;kw<p.kw;kw++){u64 ow;if(!window_pos(iw,kw,p.sw,p.dw,p.pw,p.ow,&ow))continue;for(u64 oc=0;oc<p.co;oc++)acc=ADD(acc,MUL(TO(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]]),TO(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]])));}}out[gid]=FROM(acc);} \
-extern "C" __global__ void conv_weight_grad_##NAME(const TYPE* g,const TYPE* x,TYPE* out,const u64* gs,u64 go,const u64* xs,u64 xo,CONV_ARGS,u64 len,u64 first,u64 last,u32 resume){CONV_INIT u64 gid=global_id();if(gid>=len)return;u64 kw=gid%p.kw,t=gid/p.kw,kh=t%p.kh;t/=p.kh;u64 ic=t%p.ci,oc=t/p.ci;ACC acc=resume?TO(out[gid]):(ACC)0;for(u64 row=first;row<last;row++){u64 b=row/p.oh,oh=row%p.oh,ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,&ih))continue;for(u64 ow=0;ow<p.ow;ow++){u64 iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,&iw))acc=ADD(acc,MUL(TO(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]]),TO(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]])));}}out[gid]=FROM(acc);} \
+extern "C" __global__ void conv_input_grad_##NAME(const TYPE* g,const TYPE* w,TYPE* out,const u64* gs,u64 go,const u64* ws,u64 wo,CONV_ARGS,u64 len,u64 start,u32 repair){CONV_INIT u64 gid=global_id();if(gid>=len)return;gid+=start;if(repair&&!value_nan(TO(out[gid])))return;u64 iw=gid%p.w,t=gid/p.w,ih=t%p.h;t/=p.h;u64 ic=t%p.ci,b=t/p.ci;ACC acc=(ACC)0;for(u64 kh=0;kh<p.kh;kh++){u64 oh;if(!window_pos(ih,kh,p.sh,p.dh,p.ph,p.oh,&oh))continue;for(u64 kw=0;kw<p.kw;kw++){u64 ow;if(!window_pos(iw,kw,p.sw,p.dw,p.pw,p.ow,&ow))continue;for(u64 oc=0;oc<p.co;oc++)acc=ADD(acc,MUL(TO(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]]),TO(w[wo+oc*ws[0]+ic*ws[1]+kh*ws[2]+kw*ws[3]])));}}out[gid]=FROM(acc);} \
+extern "C" __global__ void conv_weight_grad_##NAME(const TYPE* g,const TYPE* x,TYPE* out,const u64* gs,u64 go,const u64* xs,u64 xo,CONV_ARGS,u64 len,u64 first,u64 last,u32 resume,const TYPE* product,u32 repair){CONV_INIT u64 gid=global_id();if(gid>=len)return;if(repair&&!value_nan(TO(product[gid]))){out[gid]=product[gid];return;}u64 kw=gid%p.kw,t=gid/p.kw,kh=t%p.kh;t/=p.kh;u64 ic=t%p.ci,oc=t/p.ci;ACC acc=resume?TO(out[gid]):(ACC)0;for(u64 row=first;row<last;row++){u64 b=row/p.oh,oh=row%p.oh,ih;if(!source_pos(oh,kh,p.sh,p.dh,p.ph,p.h,&ih))continue;for(u64 ow=0;ow<p.ow;ow++){u64 iw;if(source_pos(ow,kw,p.sw,p.dw,p.pw,p.w,&iw))acc=ADD(acc,MUL(TO(g[go+b*gs[0]+oc*gs[1]+oh*gs[2]+ow*gs[3]]),TO(x[xo+b*xs[0]+ic*xs[1]+ih*xs[2]+iw*xs[3]])));}}out[gid]=FROM(acc);} \
 extern "C" __global__ void pool_backward_##NAME(const TYPE* g,const TYPE* x,TYPE* out,const u64* gs,u64 go,const u64* xs,u64 xo,CONV_ARGS,u64 len,u64 start,u32 op){CONV_INIT u64 gid=global_id();if(gid>=len)return;gid+=start;u64 iw=gid%p.w,t=gid/p.w,ih=t%p.h;t/=p.h;u64 c=t%p.ci,b=t/p.ci;ACC acc=(ACC)0,peak;u64 ohlo,ohhi,owlo,owhi;if(!window_range(ih,p.sh,p.ph,p.kh,p.oh,&ohlo,&ohhi)||!window_range(iw,p.sw,p.pw,p.kw,p.ow,&owlo,&owhi)){out[gid]=FROM(acc);return;}for(u64 oh=ohlo;oh<=ohhi;oh++)for(u64 ow=owlo;ow<=owhi;ow++){bool owns=op==1,first=true;u64 besth=0,bestw=0;peak=(ACC)0;for(u64 kh=0;kh<p.kh;kh++){u64 sh;if(!source_pos(oh,kh,p.sh,1,p.ph,p.h,&sh))continue;for(u64 kw=0;kw<p.kw;kw++){u64 sw;if(!source_pos(ow,kw,p.sw,1,p.pw,p.w,&sw))continue;ACC v=TO(x[xo+b*xs[0]+c*xs[1]+sh*xs[2]+sw*xs[3]]);if(first||(!value_nan(peak)&&(value_nan(v)||v>peak))){peak=v;besth=sh;bestw=sw;}first=false;}}if(op==0)owns=besth==ih&&bestw==iw;else owns=owns&&ih+p.ph>=oh*p.sh&&ih+p.ph<oh*p.sh+p.kh&&iw+p.pw>=ow*p.sw&&iw+p.pw<ow*p.sw+p.kw;if(owns){ACC v=TO(g[go+b*gs[0]+c*gs[1]+oh*gs[2]+ow*gs[3]]);acc=ADD(acc,op==1?DIV(v,(ACC)(p.kh*p.kw)):v);}}out[gid]=FROM(acc);}
 CONV_KERNELS(__half,float,f16,to_f32,from_f16,FLOAT_ADD,FLOAT_MUL,FLOAT_DIV)
 CONV_KERNELS(float,float,f32,to_f32,from_f32,FLOAT_ADD,FLOAT_MUL,FLOAT_DIV)
 CONV_KERNELS(i64,i64,i64,to_i64,from_i64,INT_ADD,INT_MUL,INT_DIV)
+
+
+// Convolution and both of its gradients as the same product, with `rhs` unfolded
+// while it is packed rather than into a buffer of its own. See `ConvProduct` in
+// conv_product.rs for the three products.
+//
+// A row of the unfolded matrix is `(outer, y, x)` on `depth_grid`, a column
+// `(outer, y, x)` on `col_grid`, and together they read
+// `(origin + y * depth_step + y' * col_step) / divisor` of the image, or zero if
+// that is outside or not whole.
+struct ConvProduct {
+    u64 lhs_offset, rhs_offset, rhs_batch;
+    u32 lhs_row, lhs_outer, rhs_depth, rhs_col, rhs_y, rhs_x;
+    u32 m, k, n, split;
+    u32 depth_grid[2], col_grid[2];
+    int depth_step[2], col_step[2], origin[2], size[2], divisor[2];
+};
+
+// Taking an index apart is slow, so the threads share that as well: `cols` holds what
+// a column adds to the place in the image and to `y` and `x`, and `depths` the same
+// for a row of the tile, and in `w` its place in `lhs`. Without a divisor the place is
+// complete, and otherwise it lacks `y` and `x`.
+template <typename TYPE>
+struct Unfolded {
+    const TYPE *lhs, *rhs;
+    const ConvProduct& p;
+    int4 *cols, *depths;
+    u32 first, thread;
+    bool strided;
+    Share lhs_share, rhs_share;
+
+    __device__ __forceinline__ int4 place(u32 outer, int y, int x) const {
+        const u32 at = strided ? outer : outer + (u32)y * p.rhs_y + (u32)x * p.rhs_x;
+        return make_int4((int)at, y, x, 0);
+    }
+
+    // `next` is whether neighbours in depth are neighbours in the image, as they are
+    // for the weight gradient, and otherwise columns are.
+    __device__ __forceinline__ Unfolded(const TYPE* a, const TYPE* b, const ConvProduct& plan, int4* c, int4* d, u32 from, u32 col, bool next)
+        : lhs(a), rhs(b), p(plan), cols(c), depths(d), first(from), thread(threadIdx.y * blockDim.x + threadIdx.x),
+          strided(plan.divisor[0] != 1 || plan.divisor[1] != 1),
+          lhs_share(true, blockDim.y * GEMM_EDGE), rhs_share(next, blockDim.x * GEMM_EDGE) {
+        if (thread < blockDim.x * GEMM_EDGE) {
+            const u32 at = col + thread, area = p.col_grid[0] * p.col_grid[1], outer = at / area, rest = at - outer * area;
+            cols[thread] = place(outer * p.rhs_col, p.origin[0] + (int)(rest / p.col_grid[1]) * p.col_step[0],
+                                 p.origin[1] + (int)(rest % p.col_grid[1]) * p.col_step[1]);
+        }
+    }
+
+    __device__ __forceinline__ void pack_tiles(float* left, float* right, u32 row, u32 m, u32 q, u32 k, u32 col, u32 n) const {
+        if (thread < GEMM_DEPTH) {
+            const u32 at = first + q + thread, area = p.depth_grid[0] * p.depth_grid[1], outer = at / area, rest = at - outer * area;
+            int4 depth = place(outer * p.rhs_depth, (int)(rest / p.depth_grid[1]) * p.depth_step[0],
+                               (int)(rest % p.depth_grid[1]) * p.depth_step[1]);
+            depth.w = (int)(outer * p.lhs_outer + rest);
+            depths[thread] = depth;
+        }
+        __syncthreads();
+        pack(left, lhs_share, lhs, (row + lhs_share.line) * p.lhs_row + (u32)depths[lhs_share.depth].w,
+             lhs_share.line_step * p.lhs_row, inside(lhs_share, m - min(m, row), k - q));
+        const u32 count = inside(rhs_share, n - min(n, col), k - q);
+        u32 slot = rhs_share.depth * GEMM_SPAN + rhs_share.line;
+        const u32 slot_step = rhs_share.depth_step * GEMM_SPAN + rhs_share.line_step;
+        for (u32 done = 0; done < rhs_share.count; done += 8) {
+            float value[8];
+#pragma unroll
+            for (u32 i = 0; i < 8; ++i) {
+                const int4 c = cols[rhs_share.line + (done + i) * rhs_share.line_step];
+                const int4 d = depths[rhs_share.depth + (done + i) * rhs_share.depth_step];
+                int y = c.y + d.y, x = c.z + d.z;
+                u32 at = (u32)c.x + (u32)d.x;
+                bool in = done + i < count;
+                if (strided) {
+                    in = in && y >= 0 && x >= 0 && y % p.divisor[0] == 0 && x % p.divisor[1] == 0;
+                    y /= p.divisor[0];
+                    x /= p.divisor[1];
+                    at += (u32)y * p.rhs_y + (u32)x * p.rhs_x;
+                }
+                in = in && (u32)y < (u32)p.size[0] && (u32)x < (u32)p.size[1];
+                const float v = to_f32(rhs[in ? at : 0]);
+                value[i] = in ? v : 0.0f;
+            }
+#pragma unroll
+            for (u32 i = 0; i < 8; ++i) {
+                right[slot] = value[i];
+                slot += slot_step;
+            }
+        }
+    }
+};
+
+// Layers from `layer` on, and in each the columns from block `block` on.
+#define CONV_GEMM_KERNEL(TYPE, OUT, NAME) \
+extern "C" __global__ void conv_gemm_##NAME(const TYPE* lhs,const TYPE* rhs,OUT* out,const ConvProduct p,u32 layer,u32 block){ \
+ __shared__ int4 cols[GEMM_SPAN], depths[GEMM_DEPTH]; \
+ const u64 at=(u64)layer+blockIdx.z;const u32 col=(block+blockIdx.x)*blockDim.x*GEMM_EDGE,first=(u32)at*p.split; \
+ Unfolded<TYPE> factors(lhs+p.lhs_offset,rhs+p.rhs_offset+at*p.rhs_batch,p,cols,depths,first,col,p.split!=0); \
+ gemm(factors,out,p.m,p.split?min(p.split,p.k-first):p.k,p.n,col,at,false); \
+}
+CONV_GEMM_KERNEL(__half,__half,f16)
+CONV_GEMM_KERNEL(float,float,f32)
+CONV_GEMM_KERNEL(__half,float,f16_to_f32)
 
 #define FUSED_FLOAT(TYPE,NAME,TO,FROM) \
 extern "C" __global__ void softmax_##NAME(const TYPE* x,TYPE* out,const u64* d,const u64* s,u32 r,u64 off,u64 rows,u64 width){u64 row=global_id();if(row>=rows)return;u64 base=reduced_offset(row,d,s,r,r-1,off);float peak=-INFINITY;bool nan=false;for(u64 c=0;c<width;c++){float v=TO(x[base+c*s[r-1]]);nan|=isnan(v);peak=fmaxf(peak,v);}if(nan){for(u64 c=0;c<width;c++)out[row*width+c]=FROM(NAN);return;}if(peak==-INFINITY){for(u64 c=0;c<width;c++)out[row*width+c]=FROM(0);return;}float sum=0;for(u64 c=0;c<width;c++)sum+=expf(TO(x[base+c*s[r-1]])-peak);for(u64 c=0;c<width;c++)out[row*width+c]=FROM(expf(TO(x[base+c*s[r-1]])-peak)/sum);} \
