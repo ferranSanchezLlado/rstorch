@@ -1455,8 +1455,17 @@ impl CudaBackend {
         self.cast(x, accumulation(x.dtype())).map(into_cuda)
     }
 
+    /// The operands from their first element on, one after another: as they are if
+    /// they lie like that, and otherwise copied.
     fn dense_inputs(&self, inputs: &[View<'_>]) -> Result<Vec<Storage>> {
-        inputs.iter().map(|&view| self.copy_strided(view)).collect()
+        let dense = |&view: &View<'_>| {
+            if direct_contiguous(view.layout()) {
+                Ok(view.storage().clone())
+            } else {
+                self.copy_strided(view)
+            }
+        };
+        inputs.iter().map(dense).collect()
     }
 
     fn fused_layer_norm(&self, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
