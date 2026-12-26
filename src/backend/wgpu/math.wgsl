@@ -105,7 +105,8 @@ fn tanh_saturating(x: f32) -> f32 {
 fn expm1(x: f32) -> f32 {
     if (!(abs(x) < 0.4)) { return exp(x) - 1.0; }
     let tail = 0.5 + x * (0.16666667 + x * (0.041666668 + x * (0.008333334 + x * (0.0013888889 + x * (0.0001984127 + x * 0.0000248015876)))));
-    return x + x * x * tail;
+    // The sum loses the sign of a negative zero.
+    return select(x + x * x * tail, x, x == 0.0);
 }
 fn log1p(x: f32) -> f32 {
     if (!(abs(x) < 0.3)) { return log(1.0 + x); }
@@ -127,17 +128,18 @@ fn mul_wide(x: u32, y: u32) -> vec2<u32> {
 // The sine of `x`, or its cosine for a `turn` of 1, which is the sine a quarter
 // turn later.
 //
-// WGSL's own are only specified between -pi and pi. Further out drivers lose
-// accuracy, or return 0 from some angle on and for NaN. So the angle is first
-// reduced to what lies between it and the nearest quarter turn: in integers,
-// which no compiler rounds, multiplying the mantissa by those bits of
-// 2/pi that matter at the exponent of `x` (Payne and Hanek's method).
+// WGSL's own are no use: they are specified to an absolute error of 2^-11
+// between -pi and pi and not at all beyond, where drivers return 0 from some
+// angle on, and for NaN. So the angle is reduced to at most pi/4 away from a
+// quarter turn, and a polynomial gives the rest. The reduction is done in
+// integers, which no compiler rounds: it multiplies the mantissa by those bits
+// of 2/pi that matter at the exponent of `x` (Payne and Hanek's method).
 fn circular(x: f32, turn: u32) -> f32 {
     let magnitude = bitcast<u32>(x) & 0x7fffffffu;
     if (magnitude >= INFINITY_BITS) { return bitcast<f32>(NAN_BITS); }
     var quarter = turn;
     var angle = abs(x);
-    if (magnitude > bitcast<u32>(3.1415927)) {
+    if (magnitude > bitcast<u32>(0.7853981)) {
         // A zero word, and the first bits of 2/pi after the point.
         var table = array<u32, 8>(0u, 0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u, 0xfe5163abu);
         // |x| = mantissa * 2^(exponent - 150). The bits left out in front would
@@ -163,10 +165,18 @@ fn circular(x: f32, turn: u32) -> f32 {
             quarter += 1u;
             fraction = vec2<u32>(~fraction.x, ~fraction.y);
         }
-        angle = (f32(fraction.x) * 2.3283064e-10 + f32(fraction.y) * 5.421011e-20) * 1.5707964;
+        // Times pi/2 with the leading zeros shifted out, so that the angle is
+        // rounded once. No F32 is close enough to a quarter turn for more than
+        // 31 of them.
+        let zeros = countLeadingZeros(fraction.x) & 31u;
+        let leading = (fraction.x << zeros) | ((fraction.y >> 1u) >> (31u - zeros));
+        angle = f32(mul_wide(leading, 0xc90fdaa2u).y) * bitcast<f32>((96u - zeros) << 23u);
         if (beyond) { angle = -angle; }
     }
-    let value = select(sin(angle), cos(angle), (quarter & 1u) == 1u);
+    let z = angle * angle;
+    let sine = angle + angle * z * (-0.16666654611 + z * (0.0083321608736 + z * -0.00019515295891));
+    let cosine = 1.0 - 0.5 * z + z * z * (0.04166664568298827 + z * (-0.001388731625493765 + z * 0.00002443315711809948));
+    let value = select(sine, cosine, (quarter & 1u) == 1u);
     let mirrored = select(0u, bitcast<u32>(x) & 0x80000000u, turn == 0u);
     return bitcast<f32>(bitcast<u32>(value) ^ mirrored ^ ((quarter & 2u) << 30u));
 }

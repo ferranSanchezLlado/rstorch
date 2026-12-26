@@ -433,7 +433,8 @@ static float expm1_accurate(float x) {
     if (!(fabs(x) < 0.4f)) return exp(x) - 1.0f;
     float tail = 1.0f/2 + x * (1.0f/6 + x * (1.0f/24 + x * (1.0f/120
         + x * (1.0f/720 + x * (1.0f/5040 + x * (1.0f/40320))))));
-    return x + x * x * tail;
+    // The sum loses the sign of a negative zero.
+    return select(x + x * x * tail, x, x == 0.0f);
 }
 static float log1p_accurate(float x) {
     if (!(fabs(x) < 0.3f)) return log(1.0f + x);

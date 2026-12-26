@@ -951,9 +951,10 @@ fn integer_clamp_rounds_its_bounds_inwards() {
     }
 }
 
-/// Results of the elementary functions in `F32` are within four units in the
-/// last place, at any size of `x`, on every device. This is what the docs of
-/// [`Tensor::sin`] promise.
+/// Results of the elementary functions in `F32` are within a few units in the
+/// last place, at any size of `x`. For `sin` and `cos` the docs promise it on
+/// every device. The other two use the `exp` and `log` of the driver, for which
+/// WGSL allows more.
 fn elementary_functions_are_accurate(device: Device) {
     type Function = (
         &'static str,
@@ -970,6 +971,8 @@ fn elementary_functions_are_accurate(device: Device) {
         ("expm1", Tensor::expm1, f64::exp_m1, f64::MIN, 3.0),
         ("log1p", Tensor::log1p, f64::ln_1p, -1.0, f64::MAX),
     ];
+    // The variant only exists with the feature.
+    let wgpu = device.to_string().starts_with("wgpu");
     let ulp = |v: f64| 2f64.powi((v.abs().log2().floor() as i32).max(-126) - 23);
     let mut rng = crate::Rng::seed(5);
     for (lo, hi) in [
@@ -982,6 +985,11 @@ fn elementary_functions_are_accurate(device: Device) {
         let mut size = || rng.uniform(f64::ln(lo), f64::ln(hi)).exp() as f32;
         let data: Vec<f32> = (0..4000).flat_map(|_| [size(), -size()]).collect();
         for (name, function, exact, from, to) in functions {
+            let bound = match name {
+                "sin" | "cos" if wgpu => 2.0,
+                "expm1" | "log1p" if wgpu && !cfg!(target_os = "macos") => 64.0,
+                _ => 4.0,
+            };
             let inside = |x: &f32| (from..to).contains(&f64::from(*x));
             let data: Vec<f32> = data.iter().copied().filter(inside).collect();
             let x = t(&data, [data.len()]).to_device(&device).unwrap();
@@ -989,7 +997,7 @@ fn elementary_functions_are_accurate(device: Device) {
                 let want = exact(f64::from(*x));
                 let error = (f64::from(got) - want).abs() / ulp(want);
                 assert!(
-                    error <= 4.0,
+                    error <= bound,
                     "{name}({x:e}) on {device}: {error} ULP, {got:e}"
                 );
             }
@@ -1001,6 +1009,10 @@ fn elementary_functions_are_accurate(device: Device) {
     for circular in [ends.sin().unwrap(), ends.cos().unwrap()] {
         let nan: Vec<bool> = v(&circular).iter().map(|y| y.is_nan()).collect();
         assert_eq!(nan, [true, false, true, true], "{device}");
+    }
+    let zero = t(&[-0.0], [1]).to_device(&device).unwrap();
+    for odd in [zero.sin(), zero.expm1(), zero.log1p()] {
+        assert!(v(&odd.unwrap())[0].is_sign_negative(), "{device}");
     }
     let (expm1, log1p) = (v(&ends.expm1().unwrap()), v(&ends.log1p().unwrap()));
     assert_eq!((expm1[0], expm1[2]), (-1.0, f32::INFINITY), "{device}");

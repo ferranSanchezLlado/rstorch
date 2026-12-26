@@ -838,10 +838,10 @@ impl Tensor {
     /// Element-wise sine of an angle in radians: `torch.sin`. An infinity has
     /// the sine NaN.
     ///
-    /// The CPU rounds correctly, or nearly so, and Metal and WGPU stay within
-    /// four units in the last place of `F32`, for angles of any size. Mind that
-    /// the angle itself is rounded: next to `1e6` an `F32` is a multiple of
-    /// `1/16`.
+    /// The CPU rounds correctly, or nearly so. Metal is within four units in the
+    /// last place of `F32`, and WGPU within two on every driver. That holds for
+    /// angles of any size. Mind that the angle itself is rounded: next to `1e6` an
+    /// `F32` is a multiple of `1/16`.
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
@@ -886,6 +886,11 @@ impl Tensor {
 
     /// Element-wise `exp(x) - 1`: `torch.expm1`. It keeps the digits that the
     /// subtraction loses for a small `x`: `expm1(1e-10)` is `1e-10`, not `0`.
+    ///
+    /// On Metal and WGPU the result for an `|x|` above `0.4` is as accurate as
+    /// [`exp`](Tensor::exp) is there. On Apple GPUs that is within 4 units in
+    /// the last place of `F32` up to `x = 3`, and some 60 where it is about to
+    /// overflow.
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
