@@ -2,7 +2,7 @@
 //!
 //! This namespace is experimental and outside the dynamic 1.x stability
 //! guarantee. The engine is deliberately opt-in at runtime and defaults to
-//! eager execution. [`set_fusion`](crate::lazy::set_fusion) changes only the
+//! eager execution. [`set_fusion`] changes only the
 //! current thread and returns a guard that restores the previous setting.
 
 mod expr;

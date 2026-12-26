@@ -979,9 +979,9 @@ impl Context {
             })?;
         let result = {
             let mapped = staging.slice(..requested).get_mapped_range();
-            let statuses = mapped[..data_at].chunks_exact(STATUS_BYTES);
+            let (statuses, _) = mapped[..data_at].as_chunks::<STATUS_BYTES>();
             let failed = statuses
-                .clone()
+                .iter()
                 .any(|status| status[..4].iter().any(|&byte| byte != 0));
             let _publishing = failed.then(Publishing::begin);
             for (validation, status) in unread.iter().zip(statuses) {
