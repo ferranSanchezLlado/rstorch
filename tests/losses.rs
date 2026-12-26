@@ -173,9 +173,6 @@ fn matches_pytorch(device: Device, dtype: DType, tolerance: f64) -> Result<()> {
 
 /// Some devices only find out later that a label is no class, and tell whoever
 /// reads the result of the lookup. With smoothing no result comes from it.
-///
-/// Called from the one test of a device: a device may also report such an error
-/// to another thread that is using it.
 fn a_label_that_is_no_class_is_an_error(device: Device) -> Result<()> {
     let refused = |result: Result<Vec<f32>>, case: &str| {
         let error = result.expect_err(case);

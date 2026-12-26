@@ -26,13 +26,39 @@
 //! ordered after it by the backend. **Synchronization happens only at host
 //! boundaries** — [`transfer_out`](BackendOps::transfer_out) (and the
 //! `to_vec`/`to_scalar`/`item` tensor methods built on it) — and at the
-//! explicit flush, [`synchronize`](BackendOps::synchronize) (behind
+//! explicit flushes, [`synchronize`](BackendOps::synchronize) and
+//! [`settle`](BackendOps::settle) (behind
 //! [`Device::synchronize`](crate::Device::synchronize) and
-//! [`Tensor::realize`](crate::Tensor::realize)), which performs the same wait
+//! [`Tensor::realize`](crate::Tensor::realize)), which perform the same wait
 //! without the host copy. This is what
 //! lets a GPU backend batch command-buffer encoding and defer the sync that
 //! would otherwise make a GPU path train slower than CPU. The CPU backend is trivially
 //! synchronous and satisfies the contract vacuously.
+//!
+//! # Deferred failures
+//!
+//! What goes wrong on the device (an index out of range, a command buffer that
+//! could not run) is only known later, so the call that caused it succeeds. On
+//! every backend that does this, the failure belongs to the **result**:
+//!
+//! - It is attached to the storage of the result and to every storage computed
+//!   from it, and to those that take it over by
+//!   [`inherit_checks`](BackendOps::inherit_checks). No other storage is
+//!   affected.
+//! - Every [`transfer_out`](BackendOps::transfer_out) and
+//!   [`settle`](BackendOps::settle) of an affected storage returns it. Reporting
+//!   it does not clear it. The contents are never handed out.
+//! - Of several failures, a storage reports the one of its first failed operand,
+//!   in operand order, and only then one of its own.
+//! - [`synchronize`](BackendOps::synchronize) returns the first failure that no
+//!   call has returned yet, whether or not an affected storage is still alive,
+//!   and regards the others as reported with it. The storages keep theirs.
+//! - A bounds check that failed on operands that were already invalid is not a
+//!   failure of its own.
+//!
+//! What can be decided without waiting, such as a buffer that cannot be
+//! allocated, is an error of the call itself. A device that is lost fails every
+//! call from then on.
 
 // The table-driven op × dtype harness that validates any backend
 // against the CPU reference (`conformance::run_device`). Test-only: its callers
@@ -46,6 +72,11 @@ pub(crate) mod cpu;
 pub(crate) mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) mod metal;
+#[cfg(any(
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    all(feature = "wgpu", not(target_arch = "wasm32"))
+))]
+mod validation;
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub(crate) mod wgpu;
 // The parallelism switch. Always compiled — the `rayon` feature is
@@ -336,29 +367,39 @@ pub(crate) trait BackendOps: Send + Sync {
     fn transfer_out(&self, x: View<'_>) -> Result<CpuStorage>;
 
     /// Block until every operation previously submitted on this device has
-    /// completed, then report anything the drained work turned up — a command
-    /// buffer that failed, or a deferred bounds check that fired.
+    /// completed, then report the first deferred failure that no call has
+    /// returned yet, and only once.
     ///
-    /// This is the wait half of [`transfer_out`](BackendOps::transfer_out)
-    /// without its host copy, and it is the seam behind
-    /// [`Device::synchronize`](crate::Device::synchronize) and
-    /// [`Tensor::realize`](crate::Tensor::realize). A backend that executes
-    /// synchronously has nothing in flight, so `Ok(())` is the honest
+    /// This is the seam behind
+    /// [`Device::synchronize`](crate::Device::synchronize). A backend that
+    /// executes synchronously has nothing in flight, so `Ok(())` is the honest
     /// implementation there — but a backend that batches must actually drain.
     fn synchronize(&self) -> Result<()>;
+
+    /// Wait as [`synchronize`](BackendOps::synchronize) does, then report what
+    /// reading `x` would report. This is
+    /// [`transfer_out`](BackendOps::transfer_out) without its host copy, and the
+    /// seam behind [`Tensor::realize`](crate::Tensor::realize).
+    fn settle(&self, _x: &Storage) -> Result<()> {
+        self.synchronize()
+    }
 
     /// Materialize `x` into a fresh contiguous device buffer of the same
     /// dtype and shape (the public `contiguous()` and the copy branch of
     /// `reshape`).
     fn copy_strided(&self, x: View<'_>) -> Result<Storage>;
 
-    /// `value` such that reading it also reports any deferred bounds check that
+    /// What reading `x` would report, as far as that is known already. Never
+    /// waits, so `Ok` does not mean that `x` is valid.
+    fn known_failure(&self, _x: &Storage) -> Result<()> {
+        Ok(())
+    }
+
+    /// `value` such that reading it also reports any deferred failure that
     /// reading `source` would, or `None` if it already does. For a value whose
     /// validity depends on `source` although it is not computed from it.
     ///
-    /// Only a backend that attaches pending checks to storages has anything to
-    /// do; elsewhere a check is reported at once or by the next
-    /// synchronization, whatever is read.
+    /// Only a backend that defers failures has anything to do.
     fn inherit_checks(&self, _value: &Storage, _source: &Storage) -> Result<Option<Storage>> {
         Ok(None)
     }
@@ -642,6 +683,83 @@ pub(crate) fn for_each_test_device(test: impl Fn(Device)) {
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
     if wgpu::tests::adapter_available() {
         test(Device::Wgpu(0));
+    }
+}
+
+thread_local! {
+    static PUBLIC_OP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f`, which computes the public operation `op` from others, so that a
+/// bounds check it leaves for later will name `op`. An error it returns has to be
+/// renamed as well.
+pub(crate) fn on_behalf_of<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
+    let outer = PUBLIC_OP.replace(Some(op));
+    let value = f();
+    PUBLIC_OP.set(outer);
+    value
+}
+
+/// The operation a bounds check of the kernel `op` is reported as.
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    all(feature = "wgpu", not(target_arch = "wasm32"))
+))]
+fn public_op(op: &'static str) -> &'static str {
+    PUBLIC_OP.get().unwrap_or(op)
+}
+
+/// Failures for a test to inject into an accelerator's context, which has to be
+/// one of its own.
+#[cfg(all(
+    test,
+    any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "wgpu", not(target_arch = "wasm32"))
+    )
+))]
+pub(crate) mod faults {
+    use std::sync::Mutex;
+
+    /// The first of 100 ordinals that stand for device 0 with a context of their
+    /// own, so that a test can break it without disturbing the others.
+    pub(crate) const PRIVATE_ORDINAL: usize = 1000;
+
+    pub(crate) fn physical_ordinal(ordinal: usize) -> usize {
+        if (PRIVATE_ORDINAL..PRIVATE_ORDINAL + 100).contains(&ordinal) {
+            0
+        } else {
+            ordinal
+        }
+    }
+
+    /// Lets some events of one kind fail: `(passes, failures)` still to come.
+    #[derive(Default)]
+    pub(crate) struct Fault(Mutex<(usize, usize)>);
+
+    impl Fault {
+        /// Let `passes` events pass and the `failures` after them fail.
+        pub(crate) fn arm(&self, passes: usize, failures: usize) {
+            *self.0.lock().unwrap() = (passes, failures);
+        }
+
+        /// Let all further events pass. Returns whether any was still to fail.
+        pub(crate) fn disarm(&self) -> bool {
+            std::mem::take(&mut *self.0.lock().unwrap()).1 != 0
+        }
+
+        /// Whether this event fails.
+        pub(crate) fn strikes(&self) -> bool {
+            let mut left = self.0.lock().unwrap();
+            if left.0 > 0 {
+                left.0 -= 1;
+                return false;
+            }
+            let fails = left.1 > 0;
+            left.1 = left.1.saturating_sub(1);
+            fails
+        }
     }
 }
 

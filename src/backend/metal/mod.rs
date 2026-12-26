@@ -5,10 +5,11 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -19,6 +20,8 @@ use objc2_metal::{
     MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
+#[cfg(test)]
+use crate::backend::faults::Fault;
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View, conv_geometry::Conv2dGeometry,
@@ -35,10 +38,15 @@ const COMMIT_THRESHOLD: usize = 64;
 const TARGET_THREADS_PER_GROUP: usize = 256;
 const PARALLEL_REDUCTION_WIDTH: usize = 256;
 const MAX_GRID_SIZE: usize = u32::MAX as usize;
-/// Most factors of one product a command buffer multiplies. They go in order on
-/// a single thread, so this many take about a tenth of a second on an M4 Pro,
-/// and a command buffer that runs for seconds may be killed.
-const PRODUCT_SEGMENT: usize = 1 << 20;
+/// Most steps of an in-order loop a command buffer runs for one output element.
+/// They wait for each other on a single thread, or a single threadgroup, so this
+/// many take about a tenth of a second on an M4 Pro, and a command buffer that
+/// runs for seconds may be killed. A multiple of every block a matmul works on.
+const LINE_SEGMENT: usize = 1 << 20;
+/// Most multiply-adds of one matmul command buffer, which take about a tenth of a
+/// second on an M4 Pro: with the `gemm` shader, and with the others in I64.
+const GEMM_WORK: usize = 1 << 36;
+const MATMUL_WORK: usize = 1 << 31;
 type ContextResult = std::result::Result<Arc<Context>, String>;
 type ContextRegistry = Mutex<HashMap<usize, ContextResult>>;
 struct MetalObject<P: ?Sized>(Retained<ProtocolObject<P>>);
@@ -142,6 +150,70 @@ pub(crate) struct MetalStorage {
     dtype: DType,
     len: usize,
     context: Arc<Context>,
+    health: Health,
+}
+
+/// Why a storage is invalid: set once the command buffers behind it have
+/// finished and one of them failed, or found an index out of range. It is never
+/// cleared, so every read of the storage reports the same failure.
+///
+/// Whoever reads it must first have [`drain`]ed the queue, because until then
+/// an unset one only means that nothing is known yet.
+type Health = Arc<OnceLock<Failure>>;
+
+/// A deferred error, shared by all the storages it spoiled.
+type Failure = Arc<Cause>;
+
+struct Cause {
+    reason: Reason,
+    /// Whether a caller has been given it, which leaves nothing for
+    /// `Device::synchronize` to say.
+    reported: AtomicBool,
+}
+
+enum Reason {
+    Index {
+        op: &'static str,
+        index: i64,
+        axis: usize,
+        size: usize,
+    },
+    Command(String),
+}
+
+impl Cause {
+    fn new(reason: Reason) -> Failure {
+        Arc::new(Cause {
+            reason,
+            reported: AtomicBool::new(false),
+        })
+    }
+
+    fn is_reported(&self) -> bool {
+        self.reported.load(Ordering::Relaxed)
+    }
+
+    /// The error to return to the caller.
+    fn report(&self) -> Error {
+        self.reported.store(true, Ordering::Relaxed);
+        match self.reason {
+            Reason::Index {
+                op,
+                index,
+                axis,
+                size,
+            } => Error::IndexOutOfBounds {
+                op,
+                index,
+                axis,
+                size,
+            },
+            Reason::Command(ref msg) => Error::Backend {
+                op: "metal_command",
+                msg: msg.clone(),
+            },
+        }
+    }
 }
 
 struct Context {
@@ -155,47 +227,74 @@ struct Context {
     pipelines: Mutex<HashMap<PipelineKey, Arc<MetalPipeline>>>,
     submission: Mutex<Submission>,
     pool: Mutex<BufferPool>,
-    validation: Mutex<Validation>,
+    #[cfg(test)]
+    allocation_fault: Fault,
+    /// Creating a command buffer.
+    #[cfg(test)]
+    creation_fault: Fault,
+    /// Running one.
+    #[cfg(test)]
+    command_fault: Fault,
 }
 
-/// Index bounds checks that have been **encoded but not yet read back**.
+/// Work on its way to the GPU, and what is to be learned from it.
 ///
-/// # Why this is deferred
+/// # Why failures are deferred
 ///
-/// Every indexed op — `index_select`, `gather`, `index_add`, `scatter_add` —
-/// runs a validation kernel first. Reading its verdict immediately meant
-/// committing the open command buffer and waiting for the whole queue to
-/// drain, in the middle of encoding. An embedding lookup therefore forced a
-/// full GPU round trip, and a transformer step paid several: removing those
-/// waits measured −69% on forward and −36% on a full `AdamW` step.
+/// Every indexed op (`index_select`, `gather`, `index_add`, `scatter_add`) runs
+/// a bounds check of its own first. Reading the verdict there and then would
+/// wait for the whole queue in the middle of encoding: an embedding lookup would
+/// cost a round trip, and a transformer step several. Removing those waits
+/// measured -69% on forward and -36% on a full `AdamW` step. A command buffer
+/// that fails is only known to have failed once it is done, too.
 ///
-/// So the verdict is now collected at the next host boundary instead, which is
-/// exactly where the backend already synchronizes (see the module-level
-/// asynchronous-result contract). An out-of-range index still produces the same
-/// [`Error::IndexOutOfBounds`] naming the same op, index, axis, and size — but
-/// it surfaces from the next operation that reads device memory back to the
-/// host (`to_vec`, `to_scalar`, `item`) rather than from the indexing call
-/// itself. This is the same bargain CUDA makes with asynchronous launches, and
-/// no incorrect value can be observed in the meantime: the host cannot see any
-/// result without passing through the check.
+/// So each command buffer keeps a journal of its bounds checks and of which
+/// result was computed from which. When it has completed, [`settle`] marks the
+/// results that are invalid and whatever was computed from them. Command buffers
+/// are settled in submission order, so a failure reaches later ones through the
+/// journal of each. That costs no synchronization: completed buffers are settled
+/// while the next ones are encoded, and the rest at the next host boundary.
 ///
-/// The shader's own per-thread guards refuse a bad index as well, so a
-/// bad index is never a memory-safety question — only a reporting one.
-struct Validation {
-    /// One `u32` per slot: the first failing position, or [`NO_FAILURE`].
-    /// Fixed capacity so it is never reallocated while a command buffer still
-    /// references it.
-    ///
-    /// Every slot not in `pending` holds [`NO_FAILURE`]. The kernel only ever
-    /// lowers a slot, so [`collect_validations`] restores that before releasing
-    /// one, while the queue is drained and nothing on the GPU can be using it.
-    status: Arc<MetalBuffer>,
-    /// Host-side descriptors, one per encoded slot, in program order.
-    pending: Vec<PendingValidation>,
+/// The shaders skip a bad index themselves, so this is never a memory-safety
+/// question, only a reporting one.
+#[derive(Default)]
+struct Submission {
+    open: Option<OpenBuffer>,
+    pending: VecDeque<PendingBuffer>,
+    /// What `Device::synchronize` has to report: the failures that spoiled a
+    /// result, whether or not that is still alive, in the order they were found.
+    failures: Vec<Failure>,
 }
 
-/// What an encoded-but-unread bounds check would report if it failed.
-struct PendingValidation {
+struct OpenBuffer {
+    command: MetalCommandBuffer,
+    encoder: MetalComputeCommandEncoder,
+    resources: Vec<Arc<MetalBuffer>>,
+    journal: Journal,
+    dispatches: usize,
+}
+
+struct PendingBuffer {
+    command: MetalCommandBuffer,
+    _resources: Vec<Arc<MetalBuffer>>,
+    journal: Journal,
+    #[cfg(test)]
+    fail: bool,
+}
+
+#[derive(Default)]
+struct Journal {
+    /// One `u32` for each of `checks`: the first failing position, or
+    /// [`NO_FAILURE`].
+    status: Option<Arc<MetalBuffer>>,
+    checks: Vec<Check>,
+    /// `(source, result)` for every operand of every dispatch, in program
+    /// order. The first failure to reach a result is the one it keeps.
+    edges: Vec<(Health, Health)>,
+}
+
+/// An encoded bounds check.
+struct Check {
     op: &'static str,
     axis: usize,
     bound: usize,
@@ -203,40 +302,29 @@ struct PendingValidation {
     /// recycling it before a failing position is turned back into its value.
     indices: Arc<MetalBuffer>,
     layout: Layout,
+    verdict: Health,
 }
 
-/// Slots in the validation status buffer. Reaching this many un-read checks
-/// forces an early drain, which simply restores the old synchronous cost for
-/// that one op rather than losing a verdict.
-const VALIDATION_SLOTS: usize = 256;
-/// The value of a slot whose check has not failed. Never a position: a dispatch
-/// is capped at [`MAX_GRID_SIZE`] threads.
+/// Unreported failures to remember. More only add up in a program that asks for
+/// none of them, and it is told about the first.
+const MAX_FAILURES: usize = 64;
+/// Edges an open command buffer may hold before it is committed whatever it
+/// computes: results without elements add some, but no dispatch.
+const MAX_EDGES: usize = 64 * COMMIT_THRESHOLD;
+
+/// The value of a status slot whose check has not failed. Never a position: a
+/// dispatch is capped at [`MAX_GRID_SIZE`] threads.
 const NO_FAILURE: u32 = u32::MAX;
 
-struct Submission {
-    open: Option<OpenBuffer>,
-    pending: VecDeque<PendingBuffer>,
-}
-
-struct OpenBuffer {
-    command: MetalCommandBuffer,
-    encoder: MetalComputeCommandEncoder,
-    resources: Vec<Arc<MetalBuffer>>,
-    dispatches: usize,
-}
-
-struct PendingBuffer {
-    command: MetalCommandBuffer,
-    _resources: Vec<Arc<MetalBuffer>>,
+/// Locks state that a panic elsewhere may have poisoned. Whatever is behind
+/// these locks is only changed by complete steps, so it is always usable.
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn backend(ordinal: usize) -> &'static dyn BackendOps {
     static BACKENDS: OnceLock<Mutex<HashMap<usize, &'static MetalBackend>>> = OnceLock::new();
-    let mut backends = BACKENDS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("Metal backend registry poisoned");
-    *backends
+    *lock(BACKENDS.get_or_init(|| Mutex::new(HashMap::new())))
         .entry(ordinal)
         .or_insert_with(|| Box::leak(Box::new(MetalBackend { ordinal })))
 }
@@ -244,18 +332,14 @@ pub(crate) fn backend(ordinal: usize) -> &'static dyn BackendOps {
 /// Whether `ordinal` can initialize the complete Metal context used by real
 /// backend operations. This deliberately goes through [`context`] so the
 /// result is cached with normal backend initialization, including runtime
-/// shader compilation, command-queue creation, and validation-buffer
-/// allocation.
+/// shader compilation and command-queue creation.
 pub(crate) fn is_available(ordinal: usize) -> bool {
     context(ordinal).is_ok()
 }
 
 fn context(ordinal: usize) -> Result<Arc<Context>> {
     static CONTEXTS: OnceLock<ContextRegistry> = OnceLock::new();
-    let value = CONTEXTS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("Metal context registry poisoned")
+    let value = lock(CONTEXTS.get_or_init(|| Mutex::new(HashMap::new())))
         .entry(ordinal)
         .or_insert_with(|| create_context(ordinal))
         .clone();
@@ -268,8 +352,12 @@ fn context(ordinal: usize) -> Result<Arc<Context>> {
 fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
     autoreleasepool(|_| {
         let devices = MTLCopyAllDevices();
-        let raw: MetalDevice = (ordinal < devices.len())
-            .then(|| devices.objectAtIndex(ordinal))
+        #[cfg(test)]
+        let index = crate::backend::faults::physical_ordinal(ordinal);
+        #[cfg(not(test))]
+        let index = ordinal;
+        let raw: MetalDevice = (index < devices.len())
+            .then(|| devices.objectAtIndex(index))
             .ok_or_else(|| {
                 format!("invalid Metal device ordinal {ordinal}; no such device is available")
             })?
@@ -291,22 +379,6 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             .newCommandQueue()
             .ok_or_else(|| "Metal failed to create a command queue".to_owned())?
             .into();
-        let status: MetalBuffer = raw
-            .newBufferWithLength_options(
-                VALIDATION_SLOTS * size_of::<u32>(),
-                MTLResourceOptions::StorageModeShared,
-            )
-            .ok_or_else(|| "Metal failed to allocate the validation buffer".to_owned())?
-            .into();
-        // SAFETY: a shared buffer of exactly this many `u32`s that no command
-        // buffer has seen yet.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                status.contents().cast::<u32>().as_ptr(),
-                VALIDATION_SLOTS,
-            )
-        }
-        .fill(NO_FAILURE);
         Ok(Arc::new(Context {
             ordinal,
             raw,
@@ -314,15 +386,14 @@ fn create_context(ordinal: usize) -> std::result::Result<Arc<Context>, String> {
             library,
             simdgroup_matrix: apple7,
             pipelines: Mutex::new(HashMap::new()),
-            submission: Mutex::new(Submission {
-                open: None,
-                pending: VecDeque::new(),
-            }),
+            submission: Mutex::new(Submission::default()),
             pool: Mutex::new(BufferPool::default()),
-            validation: Mutex::new(Validation {
-                status: Arc::new(status),
-                pending: Vec::new(),
-            }),
+            #[cfg(test)]
+            allocation_fault: Fault::default(),
+            #[cfg(test)]
+            creation_fault: Fault::default(),
+            #[cfg(test)]
+            command_fault: Fault::default(),
         }))
     })
 }
@@ -338,6 +409,14 @@ impl MetalStorage {
 
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// The failure this storage is invalid for, if any. Only conclusive once the
+    /// queue is [`drain`]ed.
+    fn check(&self) -> Result<()> {
+        self.health
+            .get()
+            .map_or(Ok(()), |failure| Err(failure.report()))
     }
 }
 
@@ -425,42 +504,138 @@ struct BufferPool {
 }
 
 impl BufferPool {
-    /// A size-classed buffer at least `bytes` long, recycled if one is idle.
-    fn take(&mut self, device: &ProtocolObject<dyn MTLDevice>, bytes: u64) -> Arc<MetalBuffer> {
-        let alignment = if bytes <= 1 << 20 { 256 } else { 4096 };
-        let class = bytes
-            .checked_add(alignment - 1)
-            .map_or(bytes, |rounded| rounded / alignment * alignment);
-        let slots = self.by_size.entry(class).or_default();
-        if let Some(idle) = slots
-            .iter()
-            .find(|buffer| Arc::strong_count(buffer) == 1)
-            .map(Arc::clone)
-        {
-            return idle;
+    /// A size-classed buffer at least `bytes` long, recycled if one is idle, or
+    /// `None` if the device is out of memory.
+    fn take(&mut self, context: &Context, bytes: u64) -> Result<Option<Arc<MetalBuffer>>> {
+        let limit = context.raw.maxBufferLength() as u64;
+        if bytes > limit {
+            return Err(Error::InvalidArg {
+                op: "metal_allocate",
+                msg: format!(
+                    "a buffer of {bytes} bytes exceeds this device's maxBufferLength of {limit}"
+                ),
+            });
         }
-        let buffer = Arc::new(MetalBuffer::from(
-            device
-                .newBufferWithLength_options(class as usize, MTLResourceOptions::StorageModeShared)
-                .expect("Metal failed to allocate a shared buffer"),
-        ));
-        slots.push(Arc::clone(&buffer));
-        buffer
+        let alignment = if bytes <= 1 << 20 { 256 } else { 4096 };
+        let class = bytes.next_multiple_of(alignment).min(limit);
+        let slots = self.by_size.entry(class).or_default();
+        if let Some(idle) = slots.iter().find(|buffer| Arc::strong_count(buffer) == 1) {
+            return Ok(Some(Arc::clone(idle)));
+        }
+        let buffer = context.new_buffer(class).map(Arc::new);
+        slots.extend(buffer.clone());
+        Ok(buffer)
+    }
+
+    /// Give up what is cached but idle.
+    fn release_idle(&mut self) {
+        for slots in self.by_size.values_mut() {
+            slots.retain(|buffer| Arc::strong_count(buffer) > 1);
+        }
+    }
+}
+
+fn out_of_memory(bytes: u64) -> Error {
+    Error::Backend {
+        op: "metal_allocate",
+        msg: format!("the device could not allocate a buffer of {bytes} bytes"),
+    }
+}
+
+impl Context {
+    /// `None` if the device is out of memory.
+    fn new_buffer(&self, bytes: u64) -> Option<MetalBuffer> {
+        #[cfg(test)]
+        if self.allocation_fault.strikes() {
+            return None;
+        }
+        self.raw
+            .newBufferWithLength_options(bytes as usize, MTLResourceOptions::StorageModeShared)
+            .map(MetalBuffer::from)
+    }
+
+    /// Whether one of the latest dispatches computed `result` from `source`. A
+    /// `false` may only mean that it was longer ago.
+    fn just_linked(&self, source: &Health, result: &Health) -> bool {
+        const LATEST: usize = 8;
+        let submission = lock(&self.submission);
+        submission.open.as_ref().is_some_and(|open| {
+            let edges = open.journal.edges.iter().rev().take(LATEST);
+            edges
+                .into_iter()
+                .any(|(from, to)| Arc::ptr_eq(from, source) && Arc::ptr_eq(to, result))
+        })
+    }
+
+    /// Record that each `result` is only as valid as its `source`, where that
+    /// does not follow from the operands of a dispatch.
+    ///
+    /// Everything encoded so far is in the newest command buffer or an earlier
+    /// one, so its journal settles the pairs late enough. If that one command
+    /// buffer fails, so do they, needed or not.
+    fn link<const N: usize>(&self, pairs: [(&Health, &Health); N]) {
+        let mut submission = lock(&self.submission);
+        let Submission {
+            open,
+            pending,
+            failures,
+        } = &mut *submission;
+        let journal = match open {
+            Some(open) => Some(&mut open.journal),
+            None => pending.back_mut().map(|pending| &mut pending.journal),
+        };
+        if let Some(journal) = journal {
+            let pairs = pairs.map(|(source, result)| (Arc::clone(source), Arc::clone(result)));
+            journal.edges.extend(pairs);
+            if journal.edges.len() >= MAX_EDGES {
+                autoreleasepool(|_| {
+                    commit_open(self, &mut submission);
+                    reap(&mut submission);
+                });
+            }
+        } else {
+            for (source, result) in pairs {
+                pass_on(source.get(), result, failures);
+            }
+        }
+    }
+}
+
+/// Mark `result` as spoiled by `failure`, unless it already is by another. The
+/// first result a failure spoils is what makes it one to report: a bounds check
+/// that only failed because its operands had is not.
+fn pass_on(failure: Option<&Failure>, result: &Health, failures: &mut Vec<Failure>) {
+    let Some(failure) = failure else {
+        return;
+    };
+    let spoiled = result.set(Arc::clone(failure)).is_ok();
+    if !spoiled || failure.is_reported() || failures.iter().any(|f| Arc::ptr_eq(f, failure)) {
+        return;
+    }
+    failures.retain(|failure| !failure.is_reported());
+    if failures.len() < MAX_FAILURES {
+        failures.push(Arc::clone(failure));
     }
 }
 
 fn allocate(context: &Arc<Context>, dtype: DType, len: usize) -> Result<MetalStorage> {
     let bytes = byte_len(dtype, len)?;
-    let buffer = context
-        .pool
-        .lock()
-        .expect("Metal buffer pool poisoned")
-        .take(&context.raw, bytes);
+    let mut buffer = lock(&context.pool).take(context, bytes)?;
+    if buffer.is_none() {
+        // What work in flight still uses becomes idle once it is done, and what
+        // is idle may be all that is missing.
+        drop(drain(context));
+        let mut pool = lock(&context.pool);
+        pool.release_idle();
+        buffer = pool.take(context, bytes)?;
+    }
+    let buffer = buffer.ok_or_else(|| out_of_memory(bytes))?;
     Ok(MetalStorage {
         buffer,
         dtype,
         len,
         context: Arc::clone(context),
+        health: Health::default(),
     })
 }
 
@@ -504,10 +679,7 @@ fn pipeline_typed(
 }
 
 fn pipeline(context: &Context, key: PipelineKey) -> Result<Arc<MetalPipeline>> {
-    let mut pipelines = context
-        .pipelines
-        .lock()
-        .expect("Metal pipeline cache poisoned");
+    let mut pipelines = lock(&context.pipelines);
     if let Some(pipeline) = pipelines.get(&key) {
         return Ok(Arc::clone(pipeline));
     }
@@ -536,27 +708,129 @@ fn pipeline(context: &Context, key: PipelineKey) -> Result<Arc<MetalPipeline>> {
     Ok(pipeline)
 }
 
-fn reap(submission: &mut Submission) -> Result<()> {
-    let mut first_error = None;
-    while let Some(pending) = submission.pending.front() {
-        match pending.command.status() {
-            MTLCommandBufferStatus::Completed => {
-                submission.pending.pop_front();
-            }
-            MTLCommandBufferStatus::Error => {
-                first_error = Some(Error::Backend {
-                    op: "metal_command",
-                    msg: "Metal command buffer completed with an error".to_owned(),
-                });
-                submission.pending.pop_front();
-            }
-            _ => break,
+/// Settle the command buffers that have completed, without waiting for others.
+fn reap(submission: &mut Submission) {
+    while let Some(next) = submission.pending.front() {
+        let status = next.command.status();
+        if status != MTLCommandBufferStatus::Completed && status != MTLCommandBufferStatus::Error {
+            break;
         }
+        settle(submission);
     }
-    first_error.map_or(Ok(()), Err)
 }
 
-fn commit_open(submission: &mut Submission) {
+/// Take the oldest pending command buffer, which has completed, and mark every
+/// result that it shows to be invalid.
+fn settle(submission: &mut Submission) {
+    let Some(done) = submission.pending.pop_front() else {
+        return;
+    };
+    let failure = command_failure(&done);
+    if failure.is_none() {
+        for (slot, check) in done.journal.checks.iter().enumerate() {
+            if let Some(failure) = check.failure(done.journal.status.as_ref(), slot) {
+                let _ = check.verdict.set(failure);
+            }
+        }
+    }
+    for (source, result) in &done.journal.edges {
+        let failure = source.get().or(failure.as_ref());
+        pass_on(failure, result, &mut submission.failures);
+    }
+}
+
+/// Why a completed command buffer did not do its work. Metal reports running out
+/// of memory here as well, since it backs a buffer with memory only when used.
+fn command_failure(done: &PendingBuffer) -> Option<Failure> {
+    #[cfg(test)]
+    if done.fail {
+        return Some(Cause::new(Reason::Command("injected".to_owned())));
+    }
+    if done.command.status() != MTLCommandBufferStatus::Error {
+        return None;
+    }
+    let reason = done.command.error().map_or_else(
+        || "no reason given".to_owned(),
+        |error| error.localizedDescription().to_string(),
+    );
+    let msg = format!("a Metal command buffer failed: {reason}");
+    Some(Cause::new(Reason::Command(msg)))
+}
+
+impl Check {
+    /// What this check, in `slot` of a completed command buffer, found.
+    fn failure(&self, status: Option<&Arc<MetalBuffer>>, slot: usize) -> Option<Failure> {
+        // SAFETY: a check is given a slot of its command buffer's status buffer,
+        // which has one for each of them. The command buffer has completed and
+        // was the only one to use it.
+        let position = unsafe { status?.contents().cast::<u32>().add(slot).read() };
+        if position == NO_FAILURE {
+            return None;
+        }
+        let at = storage_index(&self.layout, position as usize);
+        // SAFETY: `position` is a logical index the kernel read through this
+        // same layout, so `at` is in bounds of the retained `i64` buffer, which
+        // no completed or future command writes.
+        let index = unsafe { self.indices.contents().cast::<i64>().add(at).read() };
+        Some(Cause::new(Reason::Index {
+            op: self.op,
+            index,
+            axis: self.axis,
+            size: self.bound,
+        }))
+    }
+}
+
+impl OpenBuffer {
+    fn new(context: &Context) -> Result<OpenBuffer> {
+        let refused = |what: &str| Error::Backend {
+            op: "metal_command",
+            msg: format!("Metal could not create a {what}"),
+        };
+        #[cfg(test)]
+        if context.creation_fault.strikes() {
+            return Err(refused("command buffer"));
+        }
+        let command = context.queue.commandBuffer();
+        let command = command.ok_or_else(|| refused("command buffer"))?;
+        let encoder = command.computeCommandEncoder();
+        let encoder = encoder.ok_or_else(|| refused("compute command encoder"))?;
+        Ok(OpenBuffer {
+            command: command.into(),
+            encoder: encoder.into(),
+            resources: Vec::with_capacity(4 * COMMIT_THRESHOLD),
+            journal: Journal {
+                edges: Vec::with_capacity(4 * COMMIT_THRESHOLD),
+                ..Journal::default()
+            },
+            dispatches: 0,
+        })
+    }
+}
+
+/// Add dispatches to the open command buffer, starting one if there is none, and
+/// commit it once it is full. This also settles what has completed since.
+fn with_open(context: &Context, record: impl FnOnce(&mut OpenBuffer) -> Result<()>) -> Result<()> {
+    autoreleasepool(|_| {
+        // The lock must stay held for the whole encode-and-maybe-commit
+        // sequence below, not just the first use; there is nothing to tighten.
+        #[allow(clippy::significant_drop_tightening)]
+        let mut submission = lock(&context.submission);
+        reap(&mut submission);
+        let open = match &mut submission.open {
+            Some(open) => open,
+            none => none.insert(OpenBuffer::new(context)?),
+        };
+        record(open)?;
+        if open.dispatches >= COMMIT_THRESHOLD {
+            commit_open(context, &mut submission);
+        }
+        Ok(())
+    })
+}
+
+#[cfg_attr(not(test), allow(unused_variables))]
+fn commit_open(context: &Context, submission: &mut Submission) {
     if let Some(open) = submission.open.take() {
         #[cfg(test)]
         {
@@ -568,98 +842,104 @@ fn commit_open(submission: &mut Submission) {
         submission.pending.push_back(PendingBuffer {
             command: open.command,
             _resources: open.resources,
+            journal: open.journal,
+            #[cfg(test)]
+            fail: context.command_fault.strikes(),
         });
         #[cfg(test)]
         observe_max(&INSTRUMENTATION.max_pending, submission.pending.len());
     }
 }
 
-fn new_open(context: &Context) -> OpenBuffer {
-    let command = context
-        .queue
-        .commandBuffer()
-        .expect("Metal failed to create a command buffer");
-    let encoder = command
-        .computeCommandEncoder()
-        .expect("Metal failed to create a compute command encoder");
-    OpenBuffer {
-        command: command.into(),
-        encoder: encoder.into(),
-        resources: Vec::new(),
-        dispatches: 0,
-    }
-}
-
+/// Encode one thread for each of `len` elements. See [`encode_threadgroups`].
 fn encode(
-    context: &Arc<Context>,
+    context: &Context,
     pipeline: &MetalPipelineRef,
     len: usize,
-    resources: &[&Arc<MetalBuffer>],
+    reads: &[&MetalStorage],
+    writes: &[&MetalStorage],
     set_args: impl FnOnce(&MetalEncoderRef),
 ) -> Result<()> {
     if len == 0 {
+        // The result is still only as good as what it would be computed from.
+        for write in writes {
+            for read in reads {
+                context.link([(&read.health, &write.health)]);
+            }
+        }
         return Ok(());
     }
+    let (groups, threads) = line_of_threads(pipeline, len)?;
+    encode_threadgroups(context, pipeline, groups, threads, reads, writes, set_args)
+}
+
+/// The threadgroups that hold `len` threads.
+fn line_of_threads(pipeline: &MetalPipelineRef, len: usize) -> Result<(MTLSize, MTLSize)> {
     if len > MAX_GRID_SIZE {
         return Err(Error::InvalidArg {
             op: "metal_dispatch",
             msg: format!("grid size {len} exceeds u32::MAX"),
         });
     }
+    let line = |width| MTLSize {
+        width,
+        height: 1,
+        depth: 1,
+    };
     let group = threads_per_group(pipeline);
-    encode_threadgroups(
-        context,
-        pipeline,
-        MTLSize {
-            width: len.div_ceil(group),
-            height: 1,
-            depth: 1,
-        },
-        MTLSize {
-            width: group,
-            height: 1,
-            depth: 1,
-        },
-        resources,
-        set_args,
-    )
+    Ok((line(len.div_ceil(group)), line(group)))
 }
 
+/// Encode one dispatch. `reads` and `writes` are the storages the shader uses,
+/// both to keep them alive until it has run and because a failure behind any of
+/// `reads` invalidates all of `writes`. The first failed one is what they report,
+/// so `reads` is in operand order.
 fn encode_threadgroups(
-    context: &Arc<Context>,
+    context: &Context,
     pipeline: &MetalPipelineRef,
     groups: MTLSize,
     threads: MTLSize,
-    resources: &[&Arc<MetalBuffer>],
+    reads: &[&MetalStorage],
+    writes: &[&MetalStorage],
     set_args: impl FnOnce(&MetalEncoderRef),
 ) -> Result<()> {
-    autoreleasepool(|_| {
-        // The lock must stay held for the whole encode-and-maybe-commit
-        // sequence below, not just the first use; there is nothing to tighten.
-        #[allow(clippy::significant_drop_tightening)]
-        let mut submission = context
-            .submission
-            .lock()
-            .expect("Metal submission state poisoned");
-        reap(&mut submission)?;
-        let open = submission.open.get_or_insert_with(|| new_open(context));
-        open.encoder.setComputePipelineState(pipeline);
-        set_args(&open.encoder);
-        open.encoder
-            .dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
+    with_open(context, |open| {
+        open.dispatch(context, pipeline, groups, threads, set_args);
+        let used = reads.iter().chain(writes);
         open.resources
-            .extend(resources.iter().map(|buffer| Arc::clone(buffer)));
-        open.dispatches += 1;
+            .extend(used.map(|storage| Arc::clone(&storage.buffer)));
+        for write in writes {
+            open.journal.edges.extend(
+                reads
+                    .iter()
+                    .map(|read| (Arc::clone(&read.health), Arc::clone(&write.health))),
+            );
+        }
+        Ok(())
+    })
+}
+
+impl OpenBuffer {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn dispatch(
+        &mut self,
+        context: &Context,
+        pipeline: &MetalPipelineRef,
+        groups: MTLSize,
+        threads: MTLSize,
+        set_args: impl FnOnce(&MetalEncoderRef),
+    ) {
+        self.encoder.setComputePipelineState(pipeline);
+        set_args(&self.encoder);
+        self.encoder
+            .dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
+        self.dispatches += 1;
         #[cfg(test)]
         {
             INSTRUMENTATION.dispatches.fetch_add(1, Ordering::Relaxed);
             crate::backend::conformance::coverage::note(|| tests::kernel_name(context, pipeline));
         }
-        if open.dispatches >= COMMIT_THRESHOLD {
-            commit_open(&mut submission);
-        }
-        Ok(())
-    })
+    }
 }
 
 /// Threads per threadgroup this shader should be dispatched with.
@@ -682,71 +962,24 @@ fn threads_per_group(pipeline: &MetalPipelineRef) -> usize {
     (target / width).max(1) * width
 }
 
-/// Drain the queue, then report any bounds check that failed while it ran.
-///
-/// This is the host boundary, and — reached through
-/// [`BackendOps::synchronize`] — the explicit flush behind
-/// [`Device::synchronize`](crate::Device::synchronize) and
-/// [`Tensor::realize`](crate::Tensor::realize). Deferred [`Validation`]
-/// verdicts are collected here — after the wait, so the status buffer is
-/// complete — which is what lets the indexed ops encode without a round trip of
-/// their own. A drain failure is reported ahead of a bounds failure: a command
-/// buffer that errored may be why a verdict never landed.
-///
-/// `op` names the caller for a drain failure only; a collected bounds failure
-/// keeps the name of the indexing op that encoded it, which is the one worth
-/// reporting.
-fn synchronize(context: &Arc<Context>, op: &'static str) -> Result<()> {
+/// Commit the open command buffer, wait for every submitted one, and settle them
+/// all. This is the host boundary: afterwards the [`Health`] of every storage
+/// that existed before the call is final.
+fn drain(context: &Context) -> MutexGuard<'_, Submission> {
+    // Keep submission serialization through the wait. Otherwise another host
+    // reader can take this reader's pending buffers and return before the
+    // commands producing its storage have completed.
+    let mut submission = lock(&context.submission);
     autoreleasepool(|_| {
-        // Validation reservations are held through encoding and publication of
-        // their descriptor. Take this lock before submission so a concurrent
-        // validator cannot deadlock between the two locks.
-        let mut validation = context
-            .validation
-            .lock()
-            .expect("Metal validation state poisoned");
-        // Keep submission serialization through the wait. Otherwise another
-        // host reader can take this reader's pending buffers and return before
-        // the commands producing its storage have completed.
-        let result = {
-            let mut submission = context
-                .submission
-                .lock()
-                .expect("Metal submission state poisoned");
-            commit_open(&mut submission);
-            drain_results(
-                std::mem::take(&mut submission.pending)
-                    .into_iter()
-                    .map(|pending| {
-                        #[cfg(test)]
-                        INSTRUMENTATION.waits.fetch_add(1, Ordering::Relaxed);
-                        pending.command.waitUntilCompleted();
-                        if pending.command.status() == MTLCommandBufferStatus::Error {
-                            Err(Error::Backend {
-                                op,
-                                msg: "Metal command buffer completed with an error".to_owned(),
-                            })
-                        } else {
-                            Ok(())
-                        }
-                    }),
-            )
-        };
-        result?;
-        collect_validations(&mut validation)
-    })
-}
-
-fn drain_results(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
-    let mut first_error = None;
-    for result in results {
-        if let Err(error) = result
-            && first_error.is_none()
-        {
-            first_error = Some(error);
+        commit_open(context, &mut submission);
+        while let Some(next) = submission.pending.front() {
+            #[cfg(test)]
+            INSTRUMENTATION.waits.fetch_add(1, Ordering::Relaxed);
+            next.command.waitUntilCompleted();
+            settle(&mut submission);
         }
-    }
-    first_error.map_or(Ok(()), Err)
+    });
+    submission
 }
 
 fn checked_product(op: &'static str, values: impl IntoIterator<Item = usize>) -> Result<usize> {
@@ -973,103 +1206,74 @@ fn validate_fused_optimizer_views(
     Ok(())
 }
 
-/// `ordinal` names the Metal device the caller is dispatching on. Every caller
-/// has already run `check_context` against that same device, so `indices` is
-/// known to live there and the lookup cannot disagree with the dispatch.
+/// Encode the bounds check of `indices` against an axis of `bound` elements and
+/// return where its verdict will be, for [`Context::link`] to pass on to whatever
+/// is computed through them. The caller has run `check_context`.
 fn validate_indices(
     op: &'static str,
     ordinal: usize,
     indices: View<'_>,
     axis: usize,
     bound: usize,
-) -> Result<()> {
+) -> Result<Health> {
+    let verdict = Health::default();
+    let len = indices.layout().num_elements();
+    if len == 0 {
+        return Ok(verdict);
+    }
     let context = context(ordinal)?;
     let input = metal_storage(op, ordinal, indices)?;
-
     let pipe = pipeline(&context, PipelineKey::Named("validate_indices"))?;
-    loop {
-        // Keep the reservation lock through encoding and descriptor
-        // publication. This prevents concurrent validators from reusing a
-        // status slot, and prevents a host read from collecting before its
-        // descriptor is visible.
-        #[allow(clippy::significant_drop_tightening)]
-        let mut validation = context
-            .validation
-            .lock()
-            .expect("Metal validation state poisoned");
-        if validation.pending.len() >= VALIDATION_SLOTS {
-            drop(validation);
-            // A full slot table means the verdicts must be collected before
-            // this check can claim a slot. Draining here costs what every
-            // check used to cost, and only after 256 un-read checks.
-            synchronize(&context, op)?;
-            continue;
-        }
-
-        let status = Arc::clone(&validation.status);
-        let offset = (validation.pending.len() * size_of::<u32>()) as u64;
-        let len = indices.layout().num_elements();
-        let resources = [&input.buffer, &status];
-        let result = encode(&context, &pipe, len, &resources, |encoder| {
+    let (groups, threads) = line_of_threads(&pipe, len)?;
+    with_open(&context, |open| {
+        let slot = open.journal.checks.len();
+        let status = match &open.journal.status {
+            Some(status) => Arc::clone(status),
+            None => new_status(&context)?,
+        };
+        open.dispatch(&context, &pipe, groups, threads, |encoder| {
             encoder.set_buffer(0, Some(&input.buffer), 0);
-            encoder.set_buffer(1, Some(&status), offset);
+            encoder.set_buffer(1, Some(&status), (slot * size_of::<u32>()) as u64);
             layout_args(encoder, 2, indices.layout());
             set_bytes(encoder, 6, &[len as u64]);
             set_bytes(encoder, 7, &[bound as u64]);
         });
-        if result.is_ok() {
-            validation.pending.push(PendingValidation {
-                op,
-                axis,
-                bound,
-                indices: Arc::clone(&input.buffer),
-                layout: indices.layout().clone(),
-            });
-        }
-        return result;
-    }
+        open.journal.status = Some(status);
+        open.journal.checks.push(Check {
+            op: crate::backend::public_op(op),
+            axis,
+            bound,
+            indices: Arc::clone(&input.buffer),
+            layout: indices.layout().clone(),
+            verdict: Arc::clone(&verdict),
+        });
+        Ok(())
+    })?;
+    Ok(verdict)
 }
 
-/// Collect every encoded bounds check and report the first failure in program
-/// order.
-///
-/// Called from [`synchronize`] once the queue has drained, so the status buffer
-/// is complete. Clears the queue either way: a reported failure is reported
-/// once, and the slots are reused from zero.
-fn collect_validations(validation: &mut Validation) -> Result<()> {
-    if validation.pending.is_empty() {
-        return Ok(());
-    }
-    let pending = std::mem::take(&mut validation.pending);
-    // SAFETY: `status` is a `StorageModeShared` buffer of `VALIDATION_SLOTS`
-    // `u32`s, and `pending` never outgrows it. The caller has waited for every
-    // command buffer to complete and still holds the validation lock, without
-    // which no new check can be encoded, so nothing else touches the slots.
-    let slots = unsafe {
-        std::slice::from_raw_parts_mut(
-            validation.status.contents().cast::<u32>().as_ptr(),
-            pending.len(),
-        )
+/// Status slots for the checks of one command buffer. Each is a dispatch, so
+/// there is one for every dispatch the command buffer may hold.
+fn new_status(context: &Context) -> Result<Arc<MetalBuffer>> {
+    let bytes = (COMMIT_THRESHOLD * size_of::<u32>()) as u64;
+    let mut pool = lock(&context.pool);
+    // The caller is encoding, so there is no waiting for work in flight.
+    let status = match pool.take(context, bytes)? {
+        Some(status) => status,
+        None => {
+            pool.release_idle();
+            pool.take(context, bytes)?
+                .ok_or_else(|| out_of_memory(bytes))?
+        }
     };
-    let failure = pending
-        .iter()
-        .zip(&*slots)
-        .find(|&(_, &position)| position != NO_FAILURE)
-        .map(|(check, &position)| {
-            let at = storage_index(&check.layout, position as usize);
-            // SAFETY: `position` is a logical index the kernel read through this
-            // same layout, so `at` is in bounds of the retained `i64` buffer,
-            // which no completed or future command writes.
-            let index = unsafe { check.indices.contents().cast::<i64>().add(at).read() };
-            Error::IndexOutOfBounds {
-                op: check.op,
-                index,
-                axis: check.axis,
-                size: check.bound,
-            }
-        });
-    slots.fill(NO_FAILURE);
-    failure.map_or(Ok(()), Err)
+    drop(pool);
+    // SAFETY: a shared buffer of at least this many `u32`s that no command
+    // buffer is using, or the pool would not have handed it out.
+    unsafe {
+        std::slice::from_raw_parts_mut(status.contents().cast::<u32>().as_ptr(), COMMIT_THRESHOLD)
+    }
+    .fill(NO_FAILURE);
+    Ok(status)
 }
 
 fn output_for(context: &Arc<Context>, dtype: DType, len: usize) -> Result<MetalStorage> {
@@ -1113,7 +1317,8 @@ fn encode_binary(
         &context,
         &pipe,
         output.len,
-        &[&a.buffer, &b.buffer, &output.buffer],
+        &[a, b],
+        &[&output],
         |encoder| {
             encoder.set_buffer(0, Some(&a.buffer), 0);
             encoder.set_buffer(1, Some(&b.buffer), 0);
@@ -1132,6 +1337,28 @@ fn encode_binary(
         },
     )?;
     Ok(Storage::Metal(output))
+}
+
+/// Whether one thread computes a whole line of this reduction, one element after
+/// the other, however long it is. Threads share the lines of the others from 64
+/// elements on.
+///
+/// A product always is: regrouped factors can overflow in one part and underflow
+/// in another, turning a finite answer into `inf * 0`.
+fn runs_in_order(op: ReduceOp, dtype: DType) -> bool {
+    op == ReduceOp::Prod || !matches!(dtype, DType::F16 | DType::F32)
+}
+
+/// A piece of an operand, with the layout to read it through.
+struct Part {
+    storage: Storage,
+    layout: Layout,
+}
+
+impl Part {
+    fn view(&self) -> View<'_> {
+        View::new(&self.storage, &self.layout)
+    }
 }
 
 struct MatmulPlan {
@@ -1483,7 +1710,7 @@ impl MetalBackend {
                 },
                 grad.dtype(),
             )?;
-            let resources = [&g.buffer, &h.buffer, &i.buffer, &w.buffer, &output.buffer];
+            let (reads, writes) = ([g, h, i, w], [&output]);
             let set_args = |encoder: &MetalEncoderRef| {
                 encoder.set_buffer(0, Some(&g.buffer), 0);
                 encoder.set_buffer(1, Some(&h.buffer), 0);
@@ -1531,11 +1758,12 @@ impl MetalBackend {
                         height: 1,
                         depth: 1,
                     },
-                    &resources,
+                    &reads,
+                    &writes,
                     set_args,
                 )?;
             } else {
-                encode(&context, &pipe, rows, &resources, set_args)?;
+                encode(&context, &pipe, rows, &reads, &writes, set_args)?;
             }
             return Ok(vec![Storage::Metal(output)]);
         }
@@ -1578,14 +1806,7 @@ impl MetalBackend {
             },
             dtype,
         )?;
-        let resources = [
-            &xv.buffer,
-            &wv.buffer,
-            &bv.buffer,
-            &output.buffer,
-            &xhat.buffer,
-            &inv.buffer,
-        ];
+        let (reads, writes) = ([xv, wv, bv], [&output, &xhat, &inv]);
         let set_args = |encoder: &MetalEncoderRef| {
             encoder.set_buffer(0, Some(&xv.buffer), 0);
             encoder.set_buffer(1, Some(&wv.buffer), 0);
@@ -1635,11 +1856,12 @@ impl MetalBackend {
                     height: 1,
                     depth: 1,
                 },
-                &resources,
+                &reads,
+                &writes,
                 set_args,
             )?;
         } else {
-            encode(&context, &pipe, rows, &resources, set_args)?;
+            encode(&context, &pipe, rows, &reads, &writes, set_args)?;
         }
         let mut outputs = vec![Storage::Metal(output)];
         if save {
@@ -1718,23 +1940,26 @@ impl MetalBackend {
             output_for(&context, DType::F32, if *momentum != 0.0 { len } else { 1 })?;
         let pipe = pipeline_typed(&context, "sgd", dtype)?;
         let hp = [*lr as f32, *momentum as f32, *decay as f32];
-        let mut resources = vec![&p.buffer, &g.buffer, &next.buffer, &next_velocity.buffer];
-        if let Some(value) = velocity {
-            resources.push(&value.buffer);
-        }
         let use_momentum = *momentum != 0.0;
-        encode(&context, &pipe, len, &resources, |encoder| {
-            encoder.set_buffer(0, Some(&p.buffer), 0);
-            encoder.set_buffer(1, Some(&g.buffer), 0);
-            // Every argument must be bound, though the first step reads no velocity.
-            encoder.set_buffer(2, Some(&velocity.unwrap_or(p).buffer), 0);
-            encoder.set_buffer(3, Some(&next.buffer), 0);
-            encoder.set_buffer(4, Some(&next_velocity.buffer), 0);
-            set_bytes(encoder, 5, &[len as u64]);
-            set_bytes(encoder, 6, &hp);
-            set_bytes(encoder, 7, &[u32::from(velocity.is_some())]);
-            set_bytes(encoder, 8, &[u32::from(use_momentum)]);
-        })?;
+        encode(
+            &context,
+            &pipe,
+            len,
+            &values,
+            &[&next, &next_velocity],
+            |encoder| {
+                encoder.set_buffer(0, Some(&p.buffer), 0);
+                encoder.set_buffer(1, Some(&g.buffer), 0);
+                // Every argument must be bound, though the first step reads no velocity.
+                encoder.set_buffer(2, Some(&velocity.unwrap_or(p).buffer), 0);
+                encoder.set_buffer(3, Some(&next.buffer), 0);
+                encoder.set_buffer(4, Some(&next_velocity.buffer), 0);
+                set_bytes(encoder, 5, &[len as u64]);
+                set_bytes(encoder, 6, &hp);
+                set_bytes(encoder, 7, &[u32::from(velocity.is_some())]);
+                set_bytes(encoder, 8, &[u32::from(use_momentum)]);
+            },
+        )?;
         let mut outputs = vec![Storage::Metal(next)];
         if use_momentum {
             outputs.push(Storage::Metal(next_velocity));
@@ -1796,15 +2021,8 @@ impl MetalBackend {
             &context,
             &pipe,
             len,
-            &[
-                &p.buffer,
-                &g.buffer,
-                &m.buffer,
-                &v.buffer,
-                &next.buffer,
-                &next_m.buffer,
-                &next_v.buffer,
-            ],
+            &values,
+            &[&next, &next_m, &next_v],
             |encoder| {
                 encoder.set_buffer(0, Some(&p.buffer), 0);
                 encoder.set_buffer(1, Some(&g.buffer), 0);
@@ -1824,8 +2042,8 @@ impl MetalBackend {
         ])
     }
 
-    /// One reduction dispatch. With `resume`, a product carries on from what
-    /// `output` holds.
+    /// One reduction dispatch. With `resume`, one that is not split over threads
+    /// carries on from what `output` holds.
     fn reduce_into(
         &self,
         op: ReduceOp,
@@ -1838,11 +2056,7 @@ impl MetalBackend {
         check_context("reduce", &context, &[x])?;
         let input = metal_storage("reduce", self.ordinal, x)?;
         let len = output.len;
-        // A product is never parallel: regrouped factors can overflow in one
-        // part and underflow in another, turning a finite answer into `inf * 0`.
-        let parallel = !matches!(op, ReduceOp::Prod)
-            && matches!(x.dtype(), DType::F16 | DType::F32)
-            && x.layout().dims()[axis] >= 64;
+        let parallel = !runs_in_order(op, x.dtype()) && x.layout().dims()[axis] >= 64;
         let pipe = pipeline_typed(
             &context,
             if parallel {
@@ -1859,7 +2073,6 @@ impl MetalBackend {
             ReduceOp::Min => 3,
             ReduceOp::Prod => 4,
         };
-        let resources = [&input.buffer, &output.buffer];
         let set_args = |encoder: &MetalEncoderRef| {
             encoder.set_buffer(0, Some(&input.buffer), 0);
             encoder.set_buffer(1, Some(&output.buffer), 0);
@@ -1883,46 +2096,142 @@ impl MetalBackend {
                     height: 1,
                     depth: 1,
                 },
-                &resources,
+                &[input],
+                &[output],
                 set_args,
             )?;
         } else {
-            encode(&context, &pipe, len, &resources, set_args)?;
+            encode(&context, &pipe, len, &[input], &[output], set_args)?;
         }
         Ok(())
     }
 
-    /// `prod` along an axis too long for one command buffer: every `segment`
-    /// elements get their own, which multiplies on from the last one's result.
-    /// The factors keep their order, so the result has the bits a single
-    /// dispatch would give.
-    fn long_product(&self, x: View<'_>, axis: usize, segment: usize) -> Result<Storage> {
+    /// A reduction that [`runs_in_order`], along an axis too long for one command
+    /// buffer: every `segment` elements get their own, which goes on from the last
+    /// one's result. The elements keep their order, so the result has the bits a
+    /// single dispatch would give.
+    fn long_reduce(
+        &self,
+        op: ReduceOp,
+        x: View<'_>,
+        axis: usize,
+        segment: usize,
+    ) -> Result<Storage> {
         let context = context(self.ordinal)?;
-        let (layout, count) = (x.layout(), x.layout().dims()[axis]);
-        // F16 products run in F32 and are rounded once, at the end.
+        let count = x.layout().dims()[axis];
         let half = x.dtype() == DType::F16;
         let dtype = if half { DType::F32 } else { x.dtype() };
-        let len = reduced_len(layout, axis);
-        let output = output_for(&context, dtype, len)?;
+        let output = output_for(&context, dtype, reduced_len(x.layout(), axis))?;
+        // Only the whole sum can be divided.
+        let step = if op == ReduceOp::Mean {
+            ReduceOp::Sum
+        } else {
+            op
+        };
         for start in (0..count).step_by(segment) {
-            let part = layout.narrow(axis, start, segment.min(count - start))?;
-            let part = View::new(x.storage(), &part);
-            let wide = half.then(|| self.cast(part, dtype)).transpose()?;
-            let dense = Layout::contiguous(part.layout().dims())?;
-            let part = wide.as_ref().map_or(part, |wide| View::new(wide, &dense));
-            self.reduce_into(ReduceOp::Prod, part, axis, &output, start != 0)?;
-            commit_open(
-                &mut context
-                    .submission
-                    .lock()
-                    .expect("Metal submission state poisoned"),
-            );
+            let part = self.part(x, axis, start, segment.min(count - start), half)?;
+            self.reduce_into(step, part.view(), axis, &output, start != 0)?;
+            commit_open(&context, &mut lock(&context.submission));
         }
-        let product = Storage::Metal(output);
+        let result = self.narrowed(output, half)?;
+        if op == ReduceOp::Mean {
+            let dense = Layout::contiguous([result.len()])?;
+            return self.binary_scalar(BinaryOp::Div, View::new(&result, &dense), count as f64);
+        }
+        Ok(result)
+    }
+
+    /// `argmax` or `argmin`, with a command buffer for every `segment` positions
+    /// if there are more. Each goes on from the best position of those before.
+    fn arg_reduce_by(
+        &self,
+        op: ArgReduceOp,
+        x: View<'_>,
+        axis: usize,
+        segment: usize,
+    ) -> Result<Storage> {
+        let context = context(self.ordinal)?;
+        check_context("arg_reduce", &context, &[x])?;
+        let input = metal_storage("arg_reduce", self.ordinal, x)?;
+        let (len, count) = (reduced_len(x.layout(), axis), x.layout().dims()[axis]);
+        let output = output_for(&context, DType::I64, len)?;
+        let pipe = pipeline_typed(&context, "arg_reduce", x.dtype())?;
+        for start in (0..count).step_by(segment) {
+            let end = count.min(start + segment);
+            encode(&context, &pipe, len, &[input], &[&output], |encoder| {
+                encoder.set_buffer(0, Some(&input.buffer), 0);
+                encoder.set_buffer(1, Some(&output.buffer), 0);
+                layout_args(encoder, 2, x.layout());
+                set_bytes(encoder, 6, &[len as u64]);
+                set_bytes(encoder, 7, &[axis as u32]);
+                set_bytes(encoder, 8, &[u32::from(matches!(op, ArgReduceOp::ArgMin))]);
+                set_words(encoder, 9, &[start, end]);
+            })?;
+            if count > segment {
+                commit_open(&context, &mut lock(&context.submission));
+            }
+        }
+        Ok(Storage::Metal(output))
+    }
+
+    /// `x` narrowed along `axis`. A result that takes several command buffers is
+    /// accumulated in F32 and rounded once, so its F16 operands are `widen`ed.
+    fn part(
+        &self,
+        x: View<'_>,
+        axis: usize,
+        start: usize,
+        len: usize,
+        widen: bool,
+    ) -> Result<Part> {
+        let layout = x.layout().narrow(axis, start, len)?;
+        if !widen {
+            let storage = x.storage().clone();
+            return Ok(Part { storage, layout });
+        }
+        let storage = self.cast(View::new(x.storage(), &layout), DType::F32)?;
+        let layout = Layout::contiguous(layout.dims())?;
+        Ok(Part { storage, layout })
+    }
+
+    /// The dense `x`, rounded to F16 if the operands had been.
+    fn narrowed(&self, x: MetalStorage, half: bool) -> Result<Storage> {
+        let (dense, x) = (Layout::contiguous([x.len])?, Storage::Metal(x));
         if half {
-            return self.cast(View::new(&product, &Layout::contiguous([len])?), DType::F16);
+            self.cast(View::new(&x, &dense), DType::F16)
+        } else {
+            Ok(x)
         }
-        Ok(product)
+    }
+
+    /// A matrix product too deep for one command buffer: every `segment` columns
+    /// of `lhs` and rows of `rhs` get their own, which adds on to the sums so far.
+    /// The segment is a multiple of 16, so the shaders see the blocks they would
+    /// in a single dispatch, and the result has its bits.
+    fn long_matmul(
+        &self,
+        lhs: View<'_>,
+        rhs: View<'_>,
+        simdgroup_matrix: bool,
+        segment: usize,
+    ) -> Result<Storage> {
+        debug_assert_eq!(segment % 16, 0);
+        let context = context(self.ordinal)?;
+        let half = lhs.dtype() == DType::F16;
+        let dtype = if half { DType::F32 } else { lhs.dtype() };
+        let len = matmul_plan(lhs.layout(), rhs.layout())?.len;
+        let output = output_for(&context, dtype, len)?;
+        let (left, right) = (lhs.layout().rank() - 1, rhs.layout().rank() - 2);
+        let depth = lhs.layout().dims()[left];
+        for start in (0..depth).step_by(segment) {
+            let part = segment.min(depth - start);
+            let lhs = self.part(lhs, left, start, part, half)?;
+            let rhs = self.part(rhs, right, start, part, half)?;
+            let sum = (&output, start != 0);
+            self.matmul_into(lhs.view(), rhs.view(), simdgroup_matrix, depth, sum)?;
+            commit_open(&context, &mut lock(&context.submission));
+        }
+        self.narrowed(output, half)
     }
 
     /// `simdgroup_matrix` allows the `gemm` shader, which needs GPU support.
@@ -1934,11 +2243,36 @@ impl MetalBackend {
         let plan = matmul_plan(lhs.layout(), rhs.layout())?;
         let context = context(self.ordinal)?;
         check_context("matmul", &context, &[lhs, rhs])?;
+        let depth = plan.params[1] as usize;
+        let gemm = simdgroup_matrix && dtype != DType::I64;
+        let work = if gemm { GEMM_WORK } else { MATMUL_WORK };
+        let segment = (work / plan.len.max(1) / 16 * 16).clamp(16, LINE_SEGMENT);
+        if depth > segment {
+            return self.long_matmul(lhs, rhs, simdgroup_matrix, segment);
+        }
+        let output = output_for(&context, dtype, plan.len)?;
+        self.matmul_into(lhs, rhs, simdgroup_matrix, depth, (&output, false))?;
+        Ok(Storage::Metal(output))
+    }
+
+    /// One dispatch of a matrix product that is `depth` deep in all, into `output`
+    /// or, if the flag with it is set, added on to what that holds.
+    fn matmul_into(
+        &self,
+        lhs: View<'_>,
+        rhs: View<'_>,
+        simdgroup_matrix: bool,
+        depth: usize,
+        (output, resume): (&MetalStorage, bool),
+    ) -> Result<()> {
+        let dtype = lhs.dtype();
+        let plan = matmul_plan(lhs.layout(), rhs.layout())?;
+        let context = context(self.ordinal)?;
         let a = metal_storage("matmul", self.ordinal, lhs)?;
         let b = metal_storage("matmul", self.ordinal, rhs)?;
-        let output = output_for(&context, dtype, plan.len)?;
         let float = matches!(dtype, DType::F16 | DType::F32);
-        let sizes = &plan.params[..3];
+        // Every segment of a deep product has to pick the same shader.
+        let sizes = [plan.params[0], depth as u64, plan.params[2]];
         // The blocked shaders, with the square of output and the threads one
         // group works on. `gemm` counts rows, columns, and depth in 32 bits;
         // the tiled one costs more than it saves on a partial tile.
@@ -1961,8 +2295,8 @@ impl MetalBackend {
             set_bytes(encoder, 6, &[plan.batch.len() as u32]);
             set_bytes(encoder, 7, &plan.params);
             set_bytes(encoder, 8, &[plan.len as u64]);
+            set_bytes(encoder, 9, &[u32::from(resume)]);
         };
-        let resources = [&a.buffer, &b.buffer, &output.buffer];
         if let Some((name, block, [width, height])) = blocked {
             encode_threadgroups(
                 &context,
@@ -1977,14 +2311,15 @@ impl MetalBackend {
                     height,
                     depth: 1,
                 },
-                &resources,
+                &[a, b],
+                &[output],
                 set_args,
             )?;
         } else {
             let pipe = pipeline_typed(&context, "matmul", dtype)?;
-            encode(&context, &pipe, plan.len, &resources, set_args)?;
+            encode(&context, &pipe, plan.len, &[a, b], &[output], set_args)?;
         }
-        Ok(Storage::Metal(output))
+        Ok(())
     }
 
     /// `product` forces a convolution onto the `conv_gemm` shader or off it,
@@ -2136,11 +2471,8 @@ impl MetalBackend {
         }
         let pipe = pipeline_typed(&context, kernel_name, dtype)?;
         let packed = conv_params(&geometry, params);
-        let mut resources = vec![&a.buffer, &output.buffer];
-        if let Some(value) = &b {
-            resources.push(&value.buffer);
-        }
-        encode(&context, &pipe, output_len, &resources, |encoder| {
+        let reads: Vec<_> = std::iter::once(a).chain(b).collect();
+        encode(&context, &pipe, output_len, &reads, &[&output], |encoder| {
             encoder.set_buffer(0, Some(&a.buffer), 0);
             if let Some(value) = b {
                 encoder.set_buffer(1, Some(&value.buffer), 0);
@@ -2250,7 +2582,8 @@ impl MetalBackend {
                 height: 1,
                 depth: 1,
             },
-            &[&a.buffer, &b.buffer, &output.buffer],
+            &[a, b],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&a.buffer), 0);
                 encoder.set_buffer(1, Some(&b.buffer), 0);
@@ -2315,12 +2648,14 @@ impl MetalBackend {
         let output = metal_storage(op, self.ordinal, View::new(&wide, &dense))?;
         let index = metal_storage(op, self.ordinal, indices)?;
         let source = metal_storage(op, self.ordinal, src)?;
+        let verdict = validate_indices(op, self.ordinal, indices, axis, x.layout().dims()[axis])?;
         let len = checked_product(op, dims.iter().copied())?;
         encode(
             &context,
             &*pipeline_typed(&context, "scatter_add", dtype)?,
             len,
-            &[&index.buffer, &source.buffer, &output.buffer],
+            &[index, source],
+            &[output],
             |encoder| {
                 encoder.set_buffer(0, Some(&index.buffer), 0);
                 encoder.set_buffer(1, Some(&source.buffer), 0);
@@ -2343,6 +2678,7 @@ impl MetalBackend {
                 );
             },
         )?;
+        context.link([(&verdict, &output.health)]);
         if dtype == DType::F16 {
             self.cast(View::new(&wide, &dense), DType::F16)
         } else {
@@ -2405,7 +2741,6 @@ impl BackendOps for MetalBackend {
         } else {
             Some(self.copy_strided(x)?)
         };
-        synchronize(&context, "transfer_out")?;
         let storage = match &dense {
             Some(Storage::Metal(storage)) => storage,
             Some(Storage::Cpu(_)) | Some(Storage::Pending(_)) => unreachable!(),
@@ -2413,11 +2748,13 @@ impl BackendOps for MetalBackend {
             Some(Storage::Wgpu(_)) => unreachable!(),
             None => metal_storage("transfer_out", self.ordinal, x)?,
         };
+        drop(drain(&context));
+        storage.check()?;
         let len = x.layout().num_elements();
         // SAFETY: `storage` is either the contiguous input or the dense copy
         // produced above, so its first `len` elements are initialized values of
         // `storage.dtype` in a `StorageModeShared` buffer. The matched arm casts
-        // to that same element type. `synchronize` completed, so the GPU is no
+        // to that same element type. `drain` returned, so the GPU is no
         // longer writing, and each slice is copied before `storage` is dropped.
         unsafe {
             Ok(match storage.dtype {
@@ -2458,11 +2795,59 @@ impl BackendOps for MetalBackend {
 
     /// Commit the open command buffer and wait for every submitted one, which
     /// is the only way to observe work this backend has batched up to
-    /// [`COMMIT_THRESHOLD`] dispatches deep. Deferred bounds verdicts are
-    /// collected here too, so an out-of-range index surfaces from the flush
-    /// rather than waiting for the next host read.
+    /// [`COMMIT_THRESHOLD`] dispatches deep.
     fn synchronize(&self) -> Result<()> {
-        synchronize(&context(self.ordinal)?, "synchronize")
+        let context = context(self.ordinal)?;
+        let failures = std::mem::take(&mut drain(&context).failures);
+        let mut unreported = failures.iter().filter(|failure| !failure.is_reported());
+        let Some(first) = unreported.next() else {
+            return Ok(());
+        };
+        // The caller has to start over from here, so the others are settled too.
+        unreported.for_each(|failure| failure.reported.store(true, Ordering::Relaxed));
+        Err(first.report())
+    }
+
+    fn settle(&self, x: &Storage) -> Result<()> {
+        let Storage::Metal(x) = x else {
+            return self.synchronize();
+        };
+        drop(drain(&x.context));
+        x.check()
+    }
+
+    fn known_failure(&self, x: &Storage) -> Result<()> {
+        match x {
+            Storage::Metal(x) => x.check(),
+            _ => Ok(()),
+        }
+    }
+
+    fn inherit_checks(&self, value: &Storage, source: &Storage) -> Result<Option<Storage>> {
+        let (Storage::Metal(source), Storage::Metal(value)) = (source.ready()?, value.ready()?)
+        else {
+            return Ok(None);
+        };
+        // What another device got wrong was reported when the data left it.
+        if Arc::ptr_eq(&value.health, &source.health)
+            || !Arc::ptr_eq(&value.context, &source.context)
+        {
+            return Ok(None);
+        }
+        // Most gradients were computed from the cotangent just now, and so
+        // depend on it already.
+        if value.context.just_linked(&source.health, &value.health) {
+            return Ok(None);
+        }
+        // A handle of its own: others may hold `value` for what it is.
+        let health = Health::default();
+        value
+            .context
+            .link([(&source.health, &health), (&value.health, &health)]);
+        Ok(Some(Storage::Metal(MetalStorage {
+            health,
+            ..value.clone()
+        })))
     }
 
     fn copy_strided(&self, x: View<'_>) -> Result<Storage> {
@@ -2476,7 +2861,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             output.len,
-            &[&input.buffer, &output.buffer],
+            &[input],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&input.buffer), 0);
                 encoder.set_buffer(1, Some(&output.buffer), 0);
@@ -2530,7 +2916,8 @@ impl BackendOps for MetalBackend {
             &input.context,
             &pipe,
             src.layout().num_elements(),
-            &[&input.buffer, &output.buffer],
+            &[input],
+            &[output],
             |encoder| {
                 encoder.set_buffer(0, Some(&input.buffer), 0);
                 encoder.set_buffer(1, Some(&output.buffer), 0);
@@ -2600,7 +2987,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             output.len,
-            &[&input.buffer, &output.buffer],
+            &[input],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&input.buffer), 0);
                 encoder.set_buffer(1, Some(&output.buffer), 0);
@@ -2640,7 +3028,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             output.len,
-            &[&input.buffer, &output.buffer],
+            &[input],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&input.buffer), 0);
                 encoder.set_buffer(1, Some(&output.buffer), 0);
@@ -2675,7 +3064,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             output.len,
-            &[&input.buffer, &output.buffer],
+            &[input],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&input.buffer), 0);
                 encoder.set_buffer(1, Some(&output.buffer), 0);
@@ -2710,7 +3100,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             output.len,
-            &[&c.buffer, &t.buffer, &f.buffer, &output.buffer],
+            &[c, t, f],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&c.buffer), 0);
                 encoder.set_buffer(1, Some(&t.buffer), 0);
@@ -2752,7 +3143,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             output.len,
-            &[&input.buffer, &mask_storage.buffer, &output.buffer],
+            &[input, mask_storage],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&input.buffer), 0);
                 encoder.set_buffer(1, Some(&mask_storage.buffer), 0);
@@ -2783,8 +3175,8 @@ impl BackendOps for MetalBackend {
         if x.dtype() == DType::Bool {
             return Err(unsupported("reduce", x));
         }
-        if op == ReduceOp::Prod && x.layout().dims()[axis] > PRODUCT_SEGMENT {
-            return self.long_product(x, axis, PRODUCT_SEGMENT);
+        if runs_in_order(op, x.dtype()) && x.layout().dims()[axis] > LINE_SEGMENT {
+            return self.long_reduce(op, x, axis, LINE_SEGMENT);
         }
         let len = reduced_len(x.layout(), axis);
         let output = output_for(&context(self.ordinal)?, x.dtype(), len)?;
@@ -2796,27 +3188,7 @@ impl BackendOps for MetalBackend {
         if x.dtype() == DType::Bool {
             return Err(unsupported("arg_reduce", x));
         }
-        let context = context(self.ordinal)?;
-        check_context("arg_reduce", &context, &[x])?;
-        let input = metal_storage("arg_reduce", self.ordinal, x)?;
-        let len = reduced_len(x.layout(), axis);
-        let output = output_for(&context, DType::I64, len)?;
-        let pipe = pipeline_typed(&context, "arg_reduce", x.dtype())?;
-        encode(
-            &context,
-            &pipe,
-            len,
-            &[&input.buffer, &output.buffer],
-            |encoder| {
-                encoder.set_buffer(0, Some(&input.buffer), 0);
-                encoder.set_buffer(1, Some(&output.buffer), 0);
-                layout_args(encoder, 2, x.layout());
-                set_bytes(encoder, 6, &[len as u64]);
-                set_bytes(encoder, 7, &[axis as u32]);
-                set_bytes(encoder, 8, &[u32::from(matches!(op, ArgReduceOp::ArgMin))]);
-            },
-        )?;
-        Ok(Storage::Metal(output))
+        self.arg_reduce_by(op, x, axis, LINE_SEGMENT)
     }
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         let gemm = context(self.ordinal)?.simdgroup_matrix;
@@ -2841,7 +3213,7 @@ impl BackendOps for MetalBackend {
         }
         let context = context(self.ordinal)?;
         check_context("index_select", &context, &[x, indices])?;
-        validate_indices(
+        let verdict = validate_indices(
             "index_select",
             self.ordinal,
             indices,
@@ -2870,7 +3242,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             len,
-            &[&input.buffer, &index.buffer, &output.buffer],
+            &[input, index],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&input.buffer), 0);
                 encoder.set_buffer(1, Some(&index.buffer), 0);
@@ -2889,6 +3262,7 @@ impl BackendOps for MetalBackend {
                 }
             },
         )?;
+        context.link([(&verdict, &output.health)]);
         Ok(Storage::Metal(output))
     }
     fn index_add(
@@ -2928,13 +3302,6 @@ impl BackendOps for MetalBackend {
         }
         let context = context(self.ordinal)?;
         check_context("index_add", &context, &[x, indices, src])?;
-        validate_indices(
-            "index_add",
-            self.ordinal,
-            indices,
-            axis,
-            x.layout().dims()[axis],
-        )?;
         let mut idx_strides = vec![0; x.layout().rank()];
         idx_strides[axis] = indices.layout().strides()[0];
         self.accumulate(
@@ -2981,7 +3348,7 @@ impl BackendOps for MetalBackend {
         }
         let context = context(self.ordinal)?;
         check_context("gather", &context, &[x, indices])?;
-        validate_indices(
+        let verdict = validate_indices(
             "gather",
             self.ordinal,
             indices,
@@ -3013,7 +3380,8 @@ impl BackendOps for MetalBackend {
             &context,
             &pipe,
             output.len,
-            &[&xv.buffer, &iv.buffer, &output.buffer],
+            &[xv, iv],
+            &[&output],
             |encoder| {
                 encoder.set_buffer(0, Some(&xv.buffer), 0);
                 encoder.set_buffer(1, Some(&iv.buffer), 0);
@@ -3030,6 +3398,7 @@ impl BackendOps for MetalBackend {
                 }
             },
         )?;
+        context.link([(&verdict, &output.health)]);
         Ok(Storage::Metal(output))
     }
     fn scatter_add(
@@ -3091,13 +3460,6 @@ impl BackendOps for MetalBackend {
         }
         let context = context(self.ordinal)?;
         check_context("scatter_add", &context, &[x, indices, src])?;
-        validate_indices(
-            "scatter_add",
-            self.ordinal,
-            indices,
-            axis,
-            x.layout().dims()[axis],
-        )?;
         self.accumulate(
             "scatter_add",
             x,
@@ -3139,40 +3501,34 @@ impl BackendOps for MetalBackend {
         for pass in 0..passes {
             // Alternate buffers so that the last pass lands in `output`.
             let (from, to) = if (passes - pass) % 2 == 1 {
-                (&scratch.buffer, &output.buffer)
+                (&scratch, &output)
             } else {
-                (&output.buffer, &scratch.buffer)
+                (&output, &scratch)
             };
-            encode(
-                &context,
-                &pipe,
-                len,
-                &[&input.buffer, from, to],
-                |encoder| {
-                    encoder.set_buffer(0, Some(&input.buffer), 0);
-                    encoder.set_buffer(1, Some(from), 0);
-                    encoder.set_buffer(2, Some(to), 0);
-                    set_words(encoder, 3, dims);
-                    set_words(encoder, 4, x.layout().strides());
-                    // `encode` has refused any `len` past `u32::MAX` by now,
-                    // and every other count divides it.
-                    set_bytes(
-                        encoder,
-                        5,
-                        &[SortParams {
-                            offset: x.layout().offset() as u64,
-                            stride: x.layout().strides()[axis] as u64,
-                            len: len as u32,
-                            axis_len: dims[axis] as u32,
-                            out_stride: dims[axis + 1..].iter().product::<usize>() as u32,
-                            rank: dims.len() as u32,
-                            axis: axis as u32,
-                            width: 1 << pass,
-                            descending: u32::from(descending),
-                        }],
-                    );
-                },
-            )?;
+            encode(&context, &pipe, len, &[input, from], &[to], |encoder| {
+                encoder.set_buffer(0, Some(&input.buffer), 0);
+                encoder.set_buffer(1, Some(&from.buffer), 0);
+                encoder.set_buffer(2, Some(&to.buffer), 0);
+                set_words(encoder, 3, dims);
+                set_words(encoder, 4, x.layout().strides());
+                // `encode` has refused any `len` past `u32::MAX` by now,
+                // and every other count divides it.
+                set_bytes(
+                    encoder,
+                    5,
+                    &[SortParams {
+                        offset: x.layout().offset() as u64,
+                        stride: x.layout().strides()[axis] as u64,
+                        len: len as u32,
+                        axis_len: dims[axis] as u32,
+                        out_stride: dims[axis + 1..].iter().product::<usize>() as u32,
+                        rank: dims.len() as u32,
+                        axis: axis as u32,
+                        width: 1 << pass,
+                        descending: u32::from(descending),
+                    }],
+                );
+            })?;
         }
         Ok(Storage::Metal(output))
     }
@@ -3221,7 +3577,6 @@ impl BackendOps for MetalBackend {
                     },
                     dtype,
                 )?;
-                let resources = [&x.buffer, &output.buffer];
                 let set_args = |encoder: &MetalEncoderRef| {
                     encoder.set_buffer(0, Some(&x.buffer), 0);
                     encoder.set_buffer(1, Some(&output.buffer), 0);
@@ -3243,11 +3598,12 @@ impl BackendOps for MetalBackend {
                             height: 1,
                             depth: 1,
                         },
-                        &resources,
+                        &[x],
+                        &[&output],
                         set_args,
                     )?;
                 } else {
-                    encode(&context, &pipe, rows, &resources, set_args)?;
+                    encode(&context, &pipe, rows, &[x], &[&output], set_args)?;
                 }
                 Ok(vec![Storage::Metal(output)])
             }

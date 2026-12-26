@@ -428,21 +428,21 @@ fn reduce(
 fn arg_reduce(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oi = invocation(gid);
     if (oi >= p[0]) { return; }
-    let axis = p[3];
-    let count = p[4];
-    var best = bitcast<f32>(a[address_reduced(oi, 8u, axis, 0u)]);
+    let start = address_reduced(oi, 8u, p[3], 0u);
+    let step = p[18u + p[3]];
+    // A long line takes several dispatches. This one looks at positions `p[6]`
+    // to `p[4]`, starting from the best one before them.
     var best_i = 0u;
-    var k = 1u;
-    loop {
-        if (k >= count) { break; }
-        let x = bitcast<f32>(a[address_reduced(oi, 8u, axis, k)]);
+    if (p[6] != 0u) { best_i = out[oi * 2u]; }
+    var best = bitcast<f32>(a[start + best_i * step]);
+    for (var k = p[6]; k < p[4]; k += 1u) {
+        let x = bitcast<f32>(a[start + k * step]);
         var take = false;
         if (!is_nan(best)) {
             take = is_nan(x);
             if (!take) { take = select(x < best, x > best, p[2] == 0u); }
         }
         if (take) { best = x; best_i = k; }
-        k += 1u;
     }
     out[oi * 2u] = best_i;
     out[oi * 2u + 1u] = 0u;
@@ -678,7 +678,9 @@ fn matmul(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ar = p[9]; let br = p[27];
     let abase = batch_address(batch, 8u) + m * p[18u + ar - 2u];
     let bbase = batch_address(batch, 26u) + n * p[36u + br - 1u];
+    // A deep product takes several dispatches, each adding on to `out`.
     var sum = 0.0; var k = 0u;
+    if (p[6] != 0u) { sum = bitcast<f32>(out[oi]); }
     loop {
         if (k >= k_size) { break; }
         sum += bitcast<f32>(a[abase + k * p[18u + ar - 1u]]) * bitcast<f32>(b[bbase + k * p[36u + br - 2u]]);
@@ -789,10 +791,11 @@ fn addr4(base: u32, n: u32, ch: u32, y: u32, x: u32) -> u32 {
     return p[base] + n*p[base+10u] + ch*p[base+11u] + y*p[base+12u] + x*p[base+13u];
 }
 
-// Geometry occupies descriptor slots unused by rank-4 operands.
+// Geometry occupies descriptor slots unused by rank-4 operands. The dispatch
+// computes elements `p[1]` to `p[0]` of the output.
 @compute @workgroup_size(256)
 fn conv(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let oi = invocation(gid); if (oi >= p[0]) { return; }
+    let oi = invocation(gid) + p[1]; if (oi >= p[0]) { return; }
     let op=p[2]; let n_size=p[3]; let ic=p[4]; let ih=p[5]; let iw=p[6]; let oc=p[7];
     let kh_size=p[14]; let kw_size=p[15]; let oh_size=p[16]; let ow_size=p[17];
     let sh=p[22]; let sw=p[23]; let ph=p[24]; let pw=p[25]; let dh=p[32]; let dw=p[33];

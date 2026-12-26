@@ -1368,7 +1368,7 @@ impl Grads {
                 got: accumulated.value.device(),
             });
         }
-        Ok(())
+        accumulated.value.known_failure()
     }
 
     /// Number of gradient entries.

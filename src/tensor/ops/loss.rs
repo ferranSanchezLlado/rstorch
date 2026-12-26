@@ -445,13 +445,13 @@ fn class_loss(
     // An out-of-range class label surfaces from `gather`; the offending value
     // came from `targets`, not from an index the user handed to `gather`, so
     // the error is re-labelled with the loss method the caller used.
+    let pick = |values: &Tensor, targets: &Tensor| {
+        crate::backend::on_behalf_of(op, || values.gather(1, targets)).map_err(|e| e.with_op(op))
+    };
     let label_weights = match &weights {
-        Some(weights) if has_labels => Some(
-            weights
-                .broadcast_to([rows, classes])?
-                .gather(1, &targets_d)
-                .map_err(|e| e.with_op(op))?,
-        ),
+        Some(weights) if has_labels => {
+            Some(pick(&weights.broadcast_to([rows, classes])?, &targets_d)?)
+        }
         _ => None,
     };
     let losses = |logp: &Tensor, start, len| -> Result<Tensor> {
@@ -464,7 +464,7 @@ fn class_loss(
         if !has_labels {
             return spread_out();
         }
-        let picked = logp.gather(1, &targets).map_err(|e| e.with_op(op))?;
+        let picked = pick(logp, &targets)?;
         if smoothing != 0.0 {
             // No index is read here: a label that is no class would be a row
             // without a target. What `gather` finds wrong with it can be known
@@ -690,7 +690,8 @@ impl Tensor {
     ///   on another device.
     /// - [`InvalidArg`](crate::Error::InvalidArg) if there are no classes,
     ///   and [`IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a
-    ///   negative label or one at/past `classes`.
+    ///   negative label or one at/past `classes`, on an accelerator when the
+    ///   loss is [read](crate::Device::synchronize).
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};

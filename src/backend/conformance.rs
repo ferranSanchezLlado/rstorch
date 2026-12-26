@@ -64,8 +64,8 @@
 //! - Operands above 257 x 5 x 5 x 5 elements, which would make the suite slow.
 //!   Limits on dispatch and buffer sizes have tests of their own per backend.
 //! - Empty index lists, which the table covers, and indices that are negative
-//!   or out of range. Those are errors, deferred differently by each backend,
-//!   and tested there.
+//!   or out of range. Those are errors, and `tests/device_failures.rs` holds
+//!   every backend to the same ones.
 //! - F32 subnormals. The GPUs treat them as zero in arithmetic, comparisons and
 //!   arg-reductions, and the CPU does not. That difference is documented in the
 //!   README and pinned through [`treats_subnormals_as_zero`].
@@ -216,7 +216,11 @@ impl Call {
     /// produce one, two, or three depending on the variant. The runner
     /// compares the lists element-wise, so an output *count* divergence is a
     /// reported failure rather than a silently ignored one.
-    fn apply(&self, backend: &dyn BackendOps, views: &[View<'_>]) -> Result<Vec<Storage>> {
+    pub(crate) fn apply(
+        &self,
+        backend: &dyn BackendOps,
+        views: &[View<'_>],
+    ) -> Result<Vec<Storage>> {
         let arity = |want: usize| Error::InvalidArg {
             op: "conformance",
             msg: format!("expected {want} operand view(s), got {}", views.len()),

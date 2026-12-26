@@ -1,7 +1,7 @@
 //! NVIDIA CUDA backend, backed by the precompiled kernels in `kernels.ptx`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -11,6 +11,7 @@ use cudarc::nvrtc::Ptx;
 use crate::backend::{
     ArgReduceOp, BackendOps, BinaryOp, CmpOp, Conv2dParams, ConvOp, FusedOp, ReduceOp, UnaryOp,
     View,
+    validation::{self, merge_validations},
 };
 use crate::device::Device;
 use crate::dtype::DType;
@@ -20,7 +21,6 @@ use crate::storage::{CpuStorage, Storage};
 
 const PTX: &str = include_str!("kernels.ptx");
 const THREADS: u32 = 256;
-const VALIDATION_SLOTS: usize = 256;
 
 type ContextResult = std::result::Result<Arc<Context>, String>;
 
@@ -30,28 +30,25 @@ struct Context {
     stream: Arc<CudaStream>,
     module: Arc<CudaModule>,
     functions: Mutex<HashMap<String, CudaFunction>>,
-    validation: Mutex<Validation>,
+    ledger: Ledger,
 }
 
-struct Validation {
-    status: CudaSlice<i64>,
-    pending: Vec<PendingValidation>,
-}
+/// The status is a flag that an index was out of range, and that index.
+type Validation = validation::Validation<CudaSlice<i64>>;
+type Validations = validation::Validations<CudaSlice<i64>>;
+type Ledger = validation::Ledger<CudaSlice<i64>>;
 
-struct PendingValidation {
-    op: &'static str,
-    axis: usize,
-    bound: usize,
+/// Locks a cache even if a panic poisoned it: entries are added only once
+/// complete, so what it holds is always usable.
+fn lock_cache<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Context {
     fn function(&self, name: &str) -> Result<CudaFunction> {
         #[cfg(test)]
         crate::backend::conformance::coverage::note(|| name.to_owned());
-        let mut functions = self.functions.lock().map_err(|_| Error::Backend {
-            op: "cuda_kernel",
-            msg: "CUDA function cache poisoned".to_owned(),
-        })?;
+        let mut functions = lock_cache(&self.functions);
         if let Some(function) = functions.get(name) {
             return Ok(function.clone());
         }
@@ -61,6 +58,36 @@ impl Context {
             .map_err(|error| backend_error("cuda_kernel", error))?;
         functions.insert(name.to_owned(), function.clone());
         Ok(function)
+    }
+
+    /// The checks behind a result of `sources`.
+    fn depend_on(&self, sources: &[&Validations]) -> Result<Validations> {
+        merge_validations(sources, || self.read_verdicts())
+    }
+
+    /// Wait for the stream to drain and settle every bounds check.
+    fn wait(&self) -> Result<()> {
+        self.stream
+            .synchronize()
+            .map_err(|error| backend_error("synchronize", error))?;
+        self.read_verdicts()
+    }
+
+    /// Read the outcome of every check that is still unknown. The copies are
+    /// ordered after the kernels that write them.
+    fn read_verdicts(&self) -> Result<()> {
+        for validation in self.ledger.unread() {
+            let status = self
+                .stream
+                .clone_dtoh(&validation.status)
+                .map_err(|error| backend_error(validation.op, error))?;
+            // Another reader may have settled it first, to the same value.
+            let _ = validation
+                .verdict
+                .set((status[0] != 0).then_some(status[1]));
+        }
+        self.ledger.settle();
+        Ok(())
     }
 }
 
@@ -74,6 +101,7 @@ pub(crate) struct CudaStorage {
     dtype: DType,
     len: usize,
     context: Arc<Context>,
+    validations: Validations,
 }
 
 impl CudaStorage {
@@ -88,15 +116,43 @@ impl CudaStorage {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
+
+    /// Report the first bounds check behind this storage that is known to have
+    /// failed.
+    fn check(&self) -> Result<()> {
+        validation::report(&self.validations)
+    }
+
+    /// This result of an indexing kernel, with the check of its own indices.
+    fn checked_by(mut self, own: IndexCheck) -> Result<CudaStorage> {
+        let IndexCheck {
+            status,
+            op,
+            axis,
+            bound,
+        } = own;
+        let context = Arc::clone(&self.context);
+        let own = Validation::new(status, op, axis, bound, &self.validations);
+        let due = context.ledger.watch(&own);
+        self.validations = context.depend_on(&[&self.validations, &Arc::new(vec![own])])?;
+        if due {
+            context.read_verdicts()?;
+        }
+        Ok(self)
+    }
+}
+
+/// A launched bounds check, on its way to the result it is about.
+struct IndexCheck {
+    status: CudaSlice<i64>,
+    op: &'static str,
+    axis: usize,
+    bound: usize,
 }
 
 pub(crate) fn backend(ordinal: usize) -> &'static dyn BackendOps {
     static BACKENDS: OnceLock<Mutex<HashMap<usize, &'static CudaBackend>>> = OnceLock::new();
-    let mut backends = BACKENDS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("CUDA backend registry poisoned");
-    *backends
+    *lock_cache(BACKENDS.get_or_init(|| Mutex::new(HashMap::new())))
         .entry(ordinal)
         .or_insert_with(|| Box::leak(Box::new(CudaBackend { ordinal })))
 }
@@ -107,10 +163,7 @@ pub(crate) fn is_available(ordinal: usize) -> bool {
 
 fn context(ordinal: usize) -> Result<Arc<Context>> {
     static CONTEXTS: OnceLock<Mutex<HashMap<usize, ContextResult>>> = OnceLock::new();
-    let result = CONTEXTS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("CUDA context registry poisoned")
+    let result = lock_cache(CONTEXTS.get_or_init(|| Mutex::new(HashMap::new())))
         .entry(ordinal)
         .or_insert_with(|| create_context(ordinal))
         .clone();
@@ -138,19 +191,13 @@ fn create_context(ordinal: usize) -> ContextResult {
     let module = raw
         .load_module(Ptx::from_src(PTX))
         .map_err(|error| format!("failed to load kernels.ptx: {error}"))?;
-    let status = stream
-        .alloc_zeros::<i64>(VALIDATION_SLOTS * 2)
-        .map_err(|error| format!("failed to allocate validation status table: {error}"))?;
     Ok(Arc::new(Context {
         ordinal,
         _raw: raw,
         stream,
         module,
         functions: Mutex::new(HashMap::new()),
-        validation: Mutex::new(Validation {
-            status,
-            pending: Vec::new(),
-        }),
+        ledger: Ledger::default(),
     }))
 }
 
@@ -201,13 +248,28 @@ fn allocate_raw(context: &Context, dtype: DType, len: usize) -> Result<CudaSlice
     unsafe { context.stream.alloc(bytes) }.map_err(|error| backend_error("cuda_allocate", error))
 }
 
-fn finish(context: &Arc<Context>, dtype: DType, len: usize, buffer: CudaSlice<u8>) -> CudaStorage {
-    CudaStorage {
+/// The storage of a result computed from `inputs`, in operand order.
+fn finish(
+    context: &Arc<Context>,
+    inputs: &[View<'_>],
+    dtype: DType,
+    len: usize,
+    buffer: CudaSlice<u8>,
+) -> Result<CudaStorage> {
+    let sources: Vec<&Validations> = inputs
+        .iter()
+        .filter_map(|view| match view.storage() {
+            Storage::Cuda(storage) => Some(&storage.validations),
+            _ => None,
+        })
+        .collect();
+    Ok(CudaStorage {
         buffer: Arc::new(buffer),
         dtype,
         len,
         context: Arc::clone(context),
-    }
+        validations: context.depend_on(&sources)?,
+    })
 }
 
 /// `ordinal` is the CUDA device the caller is running on, and is what a
@@ -477,77 +539,31 @@ fn copy_name(dtype: DType, into: bool) -> String {
     typed_name(if into { "copy_into" } else { "copy" }, dtype)
 }
 
+/// Launch the bounds check of `indices` against an axis of `bound` elements. Its
+/// verdict is read when a result that depends on it is.
 fn validate_indices(
     context: &Arc<Context>,
     op: &'static str,
     indices: View<'_>,
     axis: usize,
     bound: usize,
-) -> Result<()> {
+) -> Result<IndexCheck> {
     let input = storage(op, context.ordinal, indices)?;
     let layout = device_layout(context, indices.layout())?;
-    let len = indices.layout().num_elements() as u64;
-    let bound64 = bound as u64;
-    loop {
-        // Keep reservation, launch, and descriptor publication atomic with
-        // respect to collection so a slot cannot be read or reused early.
-        let mut validation = context.validation.lock().map_err(|_| Error::Backend {
-            op,
-            msg: "CUDA validation state poisoned".to_owned(),
-        })?;
-        if validation.pending.len() >= VALIDATION_SLOTS {
-            drop(validation);
-            collect_validations(context, op)?;
-            continue;
-        }
-
-        let slot = validation.pending.len();
-        let slot64 = slot as u64;
-        let status = &mut validation.status;
-        launch!(context, "validate_indices", 1;
-            input.buffer.as_ref(), status, &layout.dims, &layout.strides,
-            &layout.rank, &layout.offset, &len, &bound64, &slot64
-        )?;
-        validation
-            .pending
-            .push(PendingValidation { op, axis, bound });
-        return Ok(());
-    }
-}
-
-/// Read the status table and report the first bounds check that failed, in
-/// program order.
-///
-/// `op` names the caller for a failure of the read itself; a collected verdict
-/// keeps the name of the indexing op that launched it.
-fn collect_validations(context: &Arc<Context>, op: &'static str) -> Result<()> {
-    let mut validation = context.validation.lock().map_err(|_| Error::Backend {
+    let (len, bound64, slot) = (indices.layout().num_elements() as u64, bound as u64, 0u64);
+    // SAFETY: the kernel writes both words before anything reads them.
+    let mut status =
+        unsafe { context.stream.alloc::<i64>(2) }.map_err(|error| backend_error(op, error))?;
+    launch!(context, "validate_indices", 1;
+        input.buffer.as_ref(), &mut status, &layout.dims, &layout.strides,
+        &layout.rank, &layout.offset, &len, &bound64, &slot
+    )?;
+    Ok(IndexCheck {
+        status,
         op,
-        msg: "CUDA validation state poisoned".to_owned(),
-    })?;
-    if validation.pending.is_empty() {
-        return Ok(());
-    }
-
-    // This ordered DtoH also waits for validation kernels that a concurrent
-    // host read may not have preceded when it copied its tensor output.
-    let words = context
-        .stream
-        .clone_dtoh(&validation.status)
-        .map_err(|error| backend_error(op, error))?;
-    let failure = validation
-        .pending
-        .iter()
-        .enumerate()
-        .find(|(slot, _)| words[slot * 2] != 0)
-        .map(|(slot, check)| Error::IndexOutOfBounds {
-            op: check.op,
-            index: words[slot * 2 + 1],
-            axis: check.axis,
-            size: check.bound,
-        });
-    validation.pending.clear();
-    failure.map_or(Ok(()), Err)
+        axis,
+        bound,
+    })
 }
 
 struct MatmulPlan {
@@ -715,7 +731,13 @@ impl CudaBackend {
             &rl.dims, &rl.strides, &rl.rank, &rl.offset,
             &len64, &code, &contiguous
         )?;
-        Ok(Storage::Cuda(finish(&context, output_dtype, len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[lhs, rhs],
+            output_dtype,
+            len,
+            output,
+        )?))
     }
 
     fn dense_inputs(&self, inputs: &[View<'_>]) -> Result<Vec<Storage>> {
@@ -824,10 +846,11 @@ impl CudaBackend {
             }
             return Ok(vec![Storage::Cuda(finish(
                 &context,
+                inputs,
                 grad.dtype(),
                 grad.layout().num_elements(),
                 output,
-            ))]);
+            )?)]);
         }
         if inputs.len() != 3 || !(scalars.len() == 1 || scalars.len() == 2) {
             return Err(Error::InvalidArg {
@@ -922,10 +945,22 @@ impl CudaBackend {
                 &ws, &wo, &bs, &bo, &rows64, &width64, &eps, &save32
             )?;
         }
-        let mut values = vec![Storage::Cuda(finish(&context, dtype, len, output))];
+        let mut values = vec![Storage::Cuda(finish(&context, inputs, dtype, len, output)?)];
         if save {
-            values.push(Storage::Cuda(finish(&context, DType::F32, len, xhat)));
-            values.push(Storage::Cuda(finish(&context, DType::F32, rows, invout)));
+            values.push(Storage::Cuda(finish(
+                &context,
+                inputs,
+                DType::F32,
+                len,
+                xhat,
+            )?));
+            values.push(Storage::Cuda(finish(
+                &context,
+                inputs,
+                DType::F32,
+                rows,
+                invout,
+            )?));
         }
         Ok(values)
     }
@@ -985,14 +1020,15 @@ impl CudaBackend {
             values[0].buffer.as_ref(), values[1].buffer.as_ref(), velocity,
             &mut next, &mut next_velocity, &len64, &hp_dev, &hasv, &usem
         )?;
-        let mut output = vec![Storage::Cuda(finish(&context, dtype, len, next))];
+        let mut output = vec![Storage::Cuda(finish(&context, inputs, dtype, len, next)?)];
         if use_momentum {
             output.push(Storage::Cuda(finish(
                 &context,
+                inputs,
                 DType::F32,
                 len,
                 next_velocity,
-            )));
+            )?));
         }
         Ok(output)
     }
@@ -1039,9 +1075,9 @@ impl CudaBackend {
             &mut next, &mut next_m, &mut next_v, &len64, &hp_dev
         )?;
         Ok(vec![
-            Storage::Cuda(finish(&context, dtype, len, next)),
-            Storage::Cuda(finish(&context, DType::F32, len, next_m)),
-            Storage::Cuda(finish(&context, DType::F32, len, next_v)),
+            Storage::Cuda(finish(&context, inputs, dtype, len, next)?),
+            Storage::Cuda(finish(&context, inputs, DType::F32, len, next_m)?),
+            Storage::Cuda(finish(&context, inputs, DType::F32, len, next_v)?),
         ])
     }
 }
@@ -1110,7 +1146,7 @@ impl BackendOps for CudaBackend {
             }
             .map_err(|error| backend_error("from_vec", error))?;
         }
-        Ok(Storage::Cuda(finish(&context, dtype, len, raw)))
+        Ok(Storage::Cuda(finish(&context, &[], dtype, len, raw)?))
     }
 
     fn transfer_out(&self, x: View<'_>) -> Result<CpuStorage> {
@@ -1170,23 +1206,58 @@ impl BackendOps for CudaBackend {
             }
             DType::BF16 | DType::F64 => unreachable!("unsupported CUDA storage"),
         };
-        collect_validations(&context, "transfer_out")?;
+        context.read_verdicts()?;
+        value.check()?;
         Ok(result)
     }
 
-    /// Wait for the stream to drain, then read the deferred bounds verdicts.
+    /// Wait for the stream to drain.
     ///
     /// Kernel launches on this backend are asynchronous — a launch returns as
     /// soon as the driver has queued it — so this stream synchronize is what
     /// turns "submitted" into "completed", and the only point at which a launch
-    /// failure or an out-of-range index can be observed without a host copy.
+    /// failure can be observed without a host copy.
     fn synchronize(&self) -> Result<()> {
         let context = self.context()?;
-        context
-            .stream
-            .synchronize()
-            .map_err(|error| backend_error("synchronize", error))?;
-        collect_validations(&context, "synchronize")
+        context.wait()?;
+        context.ledger.report()
+    }
+
+    fn settle(&self, x: &Storage) -> Result<()> {
+        self.context()?.wait()?;
+        self.known_failure(x)
+    }
+
+    fn known_failure(&self, x: &Storage) -> Result<()> {
+        match x {
+            Storage::Cuda(x) => x.check(),
+            _ => Ok(()),
+        }
+    }
+
+    fn inherit_checks(&self, value: &Storage, source: &Storage) -> Result<Option<Storage>> {
+        // Nothing fuses on this backend, so running a deferred `source` now costs
+        // what it would later.
+        let Storage::Cuda(source) = source.ready()? else {
+            return Ok(None);
+        };
+        if source.validations.is_empty() {
+            return Ok(None);
+        }
+        let Storage::Cuda(value) = value.ready()? else {
+            return Ok(None);
+        };
+        // Another device's checks were settled when the data left it.
+        if Arc::ptr_eq(&value.validations, &source.validations)
+            || !Arc::ptr_eq(&value.context, &source.context)
+        {
+            return Ok(None);
+        }
+        let checks = [&source.validations, &value.validations];
+        Ok(Some(Storage::Cuda(CudaStorage {
+            validations: value.context.depend_on(&checks)?,
+            ..value.clone()
+        })))
     }
 
     fn copy_strided(&self, x: View<'_>) -> Result<Storage> {
@@ -1203,7 +1274,13 @@ impl BackendOps for CudaBackend {
             input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
             &layout.rank, &layout.offset, &len64, &contiguous
         )?;
-        Ok(Storage::Cuda(finish(&context, x.dtype(), len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[x],
+            x.dtype(),
+            len,
+            output,
+        )?))
     }
 
     fn copy_into(&self, src: View<'_>, dst: &mut Storage, dst_layout: &Layout) -> Result<()> {
@@ -1254,7 +1331,12 @@ impl BackendOps for CudaBackend {
             &source_layout.dims, &source_layout.strides, &source_layout.rank, &source_layout.offset,
             &target_layout.dims, &target_layout.strides, &target_layout.rank, &target_layout.offset,
             &len64, &contiguous
-        )
+        )?;
+        // The rest of the destination still depends on what was written before.
+        output.validations = input
+            .context
+            .depend_on(&[&output.validations, &input.validations])?;
+        Ok(())
     }
 
     fn full(&self, len: usize, dtype: DType, value: f64) -> Result<Storage> {
@@ -1281,7 +1363,7 @@ impl BackendOps for CudaBackend {
             }
             DType::BF16 | DType::F64 => unreachable!("dtype validated"),
         }
-        Ok(Storage::Cuda(finish(&context, dtype, len, output)))
+        Ok(Storage::Cuda(finish(&context, &[], dtype, len, output)?))
     }
 
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage> {
@@ -1303,7 +1385,7 @@ impl BackendOps for CudaBackend {
             input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
             &layout.rank, &layout.offset, &len64, &contiguous
         )?;
-        Ok(Storage::Cuda(finish(&context, to, len, output)))
+        Ok(Storage::Cuda(finish(&context, &[x], to, len, output)?))
     }
 
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
@@ -1342,7 +1424,13 @@ impl BackendOps for CudaBackend {
                 &layout.rank, &layout.offset, &len64, &scalar, &code, &contiguous
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, x.dtype(), len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[x],
+            x.dtype(),
+            len,
+            output,
+        )?))
     }
 
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
@@ -1381,7 +1469,13 @@ impl BackendOps for CudaBackend {
             input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
             &layout.rank, &layout.offset, &len64, &code, &contiguous
         )?;
-        Ok(Storage::Cuda(finish(&context, x.dtype(), len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[x],
+            x.dtype(),
+            len,
+            output,
+        )?))
     }
 
     fn compare(&self, op: CmpOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
@@ -1419,7 +1513,13 @@ impl BackendOps for CudaBackend {
             &tl.dims, &tl.strides, &tl.rank, &tl.offset,
             &fl.dims, &fl.strides, &fl.rank, &fl.offset, &len64, &contiguous
         )?;
-        Ok(Storage::Cuda(finish(&context, dtype, len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[cond, on_true, on_false],
+            dtype,
+            len,
+            output,
+        )?))
     }
 
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f64) -> Result<Storage> {
@@ -1461,7 +1561,13 @@ impl BackendOps for CudaBackend {
                 &ml.dims, &ml.strides, &ml.rank, &ml.offset, &len64, &fill, &contiguous
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, x.dtype(), len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[x, mask],
+            x.dtype(),
+            len,
+            output,
+        )?))
     }
 
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
@@ -1507,7 +1613,13 @@ impl BackendOps for CudaBackend {
                 &layout.rank, &layout.offset, &len64, &axis32, &code
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, x.dtype(), len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[x],
+            x.dtype(),
+            len,
+            output,
+        )?))
     }
 
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
@@ -1529,7 +1641,13 @@ impl BackendOps for CudaBackend {
             input.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
             &layout.rank, &layout.offset, &len64, &axis32, &code
         )?;
-        Ok(Storage::Cuda(finish(&context, DType::I64, len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[x],
+            DType::I64,
+            len,
+            output,
+        )?))
     }
 
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
@@ -1563,7 +1681,13 @@ impl BackendOps for CudaBackend {
                 &bd, &lbs, &rbs, &rank, &p, &len64
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, dtype, plan.len, output)))
+        Ok(Storage::Cuda(finish(
+            &context,
+            &[lhs, rhs],
+            dtype,
+            plan.len,
+            output,
+        )?))
     }
 
     fn index_select(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
@@ -1585,7 +1709,7 @@ impl BackendOps for CudaBackend {
         }
         let context = self.context()?;
         check_context("index_select", &context, &[x, indices])?;
-        validate_indices(
+        let verdict = validate_indices(
             &context,
             "index_select",
             indices,
@@ -1622,7 +1746,9 @@ impl BackendOps for CudaBackend {
                 &il.dims, &il.strides, &il.rank, &il.offset, &od, &axis32, &len64
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, x.dtype(), len, output)))
+        Ok(Storage::Cuda(
+            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict)?,
+        ))
     }
 
     fn index_add(
@@ -1662,7 +1788,7 @@ impl BackendOps for CudaBackend {
         }
         let context = self.context()?;
         check_context("index_add", &context, &[x, indices, src])?;
-        validate_indices(
+        let verdict = validate_indices(
             &context,
             "index_add",
             indices,
@@ -1725,7 +1851,9 @@ impl BackendOps for CudaBackend {
                 &axis32, &len64, &src_len
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, dtype, len, output)))
+        Ok(Storage::Cuda(
+            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict)?,
+        ))
     }
 
     fn gather(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
@@ -1734,7 +1862,7 @@ impl BackendOps for CudaBackend {
         validate_gather_shape("gather", x, axis, indices)?;
         let context = self.context()?;
         check_context("gather", &context, &[x, indices])?;
-        validate_indices(&context, "gather", indices, axis, x.layout().dims()[axis])?;
+        let verdict = validate_indices(&context, "gather", indices, axis, x.layout().dims()[axis])?;
         let xv = storage("gather", self.ordinal, x)?;
         let iv = storage("gather", self.ordinal, indices)?;
         let len = indices.layout().num_elements();
@@ -1768,7 +1896,9 @@ impl BackendOps for CudaBackend {
                 &il.dims, &il.strides, &il.rank, &il.offset, &axis32, &len64
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, x.dtype(), len, output)))
+        Ok(Storage::Cuda(
+            finish(&context, &[x, indices], x.dtype(), len, output)?.checked_by(verdict)?,
+        ))
     }
 
     fn scatter_add(
@@ -1786,7 +1916,7 @@ impl BackendOps for CudaBackend {
         validate_scatter_shape(x, axis, indices, src)?;
         let context = self.context()?;
         check_context("scatter_add", &context, &[x, indices, src])?;
-        validate_indices(
+        let verdict = validate_indices(
             &context,
             "scatter_add",
             indices,
@@ -1858,7 +1988,9 @@ impl BackendOps for CudaBackend {
                 &axis32, &len64, &index_len
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, dtype, len, output)))
+        Ok(Storage::Cuda(
+            finish(&context, &[x, indices, src], dtype, len, output)?.checked_by(verdict)?,
+        ))
     }
 
     /// No device sort kernel yet: loud
@@ -1923,7 +2055,7 @@ impl BackendOps for CudaBackend {
                 &len64, &code
             )?;
         }
-        Ok(Storage::Cuda(finish(&context, dtype, len, output)))
+        Ok(Storage::Cuda(finish(&context, inputs, dtype, len, output)?))
     }
 
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
@@ -1989,10 +2121,11 @@ impl BackendOps for CudaBackend {
                 }
                 Ok(vec![Storage::Cuda(finish(
                     &context,
+                    inputs,
                     input.dtype(),
                     input.layout().num_elements(),
                     output,
-                ))])
+                )?)])
             }
             FusedOp::LayerNorm => self.fused_layer_norm(inputs, scalars),
             FusedOp::SgdStep => self.fused_sgd(inputs, scalars),
@@ -2272,49 +2405,5 @@ mod tests {
         }
         let failures = generated::run_wide_rows(Device::Cuda(0), 64, 20);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    #[test]
-    fn invalid_indices_are_reported_at_the_next_host_read_if_device_exists() {
-        let _lane = HARDWARE_LANE.lock().unwrap();
-        if !hardware_available() {
-            return;
-        }
-        let device = Device::Cuda(0);
-        let x = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &device).unwrap();
-        let indices = crate::Tensor::from_vec(vec![3i64], [1], &device).unwrap();
-
-        x.index_select(0, &indices)
-            .expect("index_select must defer device index-value errors");
-        assert!(matches!(
-            x.to_vec::<f32>(),
-            Err(Error::IndexOutOfBounds {
-                op: "index_select",
-                index: 3,
-                axis: 0,
-                size: 3,
-            })
-        ));
-        assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
-    }
-
-    #[test]
-    fn deferred_index_errors_follow_program_order_if_device_exists() {
-        let _lane = HARDWARE_LANE.lock().unwrap();
-        if !hardware_available() {
-            return;
-        }
-        let device = Device::Cuda(0);
-        let x = crate::Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &device).unwrap();
-        let first = crate::Tensor::from_vec(vec![7i64], [1], &device).unwrap();
-        let second = crate::Tensor::from_vec(vec![9i64], [1], &device).unwrap();
-
-        x.index_select(0, &first).unwrap();
-        x.index_select(0, &second).unwrap();
-        assert!(matches!(
-            x.to_vec::<f32>(),
-            Err(Error::IndexOutOfBounds { index: 7, .. })
-        ));
-        assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
     }
 }

@@ -957,17 +957,14 @@ impl Tensor {
     ///
     /// # Errors
     ///
-    /// Whatever the flush turns up:
-    /// [`Error::Backend`](crate::Error::Backend) if the drained work failed,
-    /// or, on Metal and CUDA,
-    /// [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for an
-    /// earlier indexing op whose bounds check was encoded but not yet read.
-    /// Because the wait is device-wide, an error here need not come from this
-    /// tensor's own dependencies.
-    ///
-    /// WGPU keeps a pending bounds verdict on the storage that carries it
-    /// rather than on the device, so this flush cannot report one; it surfaces
-    /// at the host read of the tensor that carries it instead.
+    /// What reading this tensor would report:
+    /// [`Error::Backend`](crate::Error::Backend) if the device could not compute
+    /// it, or [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for an
+    /// index out of range in anything it was computed from, which the
+    /// accelerators only find out while running (see
+    /// [`Device::synchronize`](crate::Device::synchronize)). Although the wait is
+    /// device-wide, what went wrong elsewhere on the device is left to
+    /// `Device::synchronize`.
     ///
     /// # Examples
     ///
@@ -981,8 +978,14 @@ impl Tensor {
     /// # Ok::<(), rstorch::Error>(())
     /// ```
     pub fn realize(&self) -> Result<()> {
-        self.storage().ready()?;
-        self.device().synchronize()
+        let storage = self.storage().ready()?;
+        dispatch::backend(self.device()).settle(storage)
+    }
+
+    /// What reading this tensor would report, as far as that is known already.
+    /// Never waits for the device, nor realizes a deferred expression.
+    pub(crate) fn known_failure(&self) -> Result<()> {
+        dispatch::backend(self.device()).known_failure(self.storage())
     }
 
     /// Move to `device`. A differentiable op: the backward pass moves the

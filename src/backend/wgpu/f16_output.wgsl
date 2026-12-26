@@ -26,4 +26,4 @@ fn f16_cast_out(@builtin(global_invocation_id) gid:vec3<u32>){let i=invocation(g
 fn is_nan(x:f16)->bool{return (bitcast<u32>(f32(x))&0x7fffffffu)>0x7f800000u;}
 
 @compute @workgroup_size(256)
-fn f16_arg_reduce(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gid);if(oi>=p[0]){return;}let axis=p[3];let count=p[4];var best=a[address_reduced(oi,8u,axis,0u)];var best_i=0u;var k=1u;loop{if(k>=count){break;}let x=a[address_reduced(oi,8u,axis,k)];var take=false;if(!is_nan(best)){take=is_nan(x);if(!take){take=select(x<best,x>best,p[2]==0u);}}if(take){best=x;best_i=k;}k+=1u;}out[oi*2u]=best_i;out[oi*2u+1u]=0u;}
+fn f16_arg_reduce(@builtin(global_invocation_id) gid:vec3<u32>){let oi=invocation(gid);if(oi>=p[0]){return;}let start=address_reduced(oi,8u,p[3],0u);let step=p[18u+p[3]];var best_i=0u;if(p[6]!=0u){best_i=out[oi*2u];}var best=a[start+best_i*step];for(var k=p[6];k<p[4];k+=1u){let x=a[start+k*step];var take=false;if(!is_nan(best)){take=is_nan(x);if(!take){take=select(x<best,x>best,p[2]==0u);}}if(take){best=x;best_i=k;}}out[oi*2u]=best_i;out[oi*2u+1u]=0u;}

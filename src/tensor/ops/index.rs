@@ -124,7 +124,8 @@ impl Tensor {
     ///   rank 1 (use [`gather`](Tensor::gather) for a same-rank index grid).
     /// - [`IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a negative
     ///   index or one at/past the axis size. Indices are validated before
-    ///   any element is read.
+    ///   any element is read; an accelerator reports it when the result is
+    ///   [read](crate::Device::synchronize).
     ///
     /// # Gradient
     ///
@@ -200,7 +201,8 @@ impl Tensor {
     ///   larger than the source on any axis other than `axis` (it may be
     ///   smaller, as `PyTorch` allows).
     /// - [`IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a negative
-    ///   index or one at/past `dims()[axis]`.
+    ///   index or one at/past `dims()[axis]`, on an accelerator when the result
+    ///   is [read](crate::Device::synchronize).
     ///
     /// # Gradient
     ///

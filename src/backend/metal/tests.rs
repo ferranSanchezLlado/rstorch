@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
 use super::{COMMIT_THRESHOLD, INSTRUMENTATION, MTLDevice as _, MTLLibrary as _};
 use crate::backend::conformance::{self, Call, generated};
-use crate::backend::{BackendOps as _, FusedOp, View, dispatch};
+use crate::backend::faults::PRIVATE_ORDINAL;
+use crate::backend::{ArgReduceOp, BackendOps as _, FusedOp, ReduceOp, View, dispatch};
 use crate::layout::Layout;
 use crate::nn::{Forward, Linear, Mode, Module, Param, Visitor, VisitorMut};
 use crate::optim::{Adam, AdamW, Sgd};
 use crate::rng::Rng;
-use crate::storage::CpuStorage;
+use crate::storage::{CpuStorage, Storage};
 use crate::{DType, Device, Error, Tensor};
 
 const METAL: Device = Device::Metal(0);
@@ -78,9 +79,7 @@ fn invalid_ordinal_is_a_structured_backend_error() {
 /// `expected` names the backend that was asked for; `got` names the
 /// storage that actually turned up. Reporting `view.device()` on both
 /// sides printed "expected cpu, got cpu" and never mentioned Metal at
-/// all, so the two sides are pinned here to differ. `copy_strided`
-/// rejects before it touches the device, so this leaves no bounds
-/// verdict queued for a sibling test to trip over.
+/// all, so the two sides are pinned here to differ.
 #[test]
 fn device_mismatch_names_the_backend_that_was_asked_for() {
     let Some(_lane) = hardware_lane() else { return };
@@ -182,6 +181,33 @@ fn generated_cases_match_cpu_and_reach_every_kernel() {
             let product = metal.matmul_with(views[0], views[1], false)?;
             Ok(vec![product])
         });
+        // Whatever may take several command buffers, forced to.
+        let split = seeds.clone().filter(|&seed| {
+            matches!(
+                generated::generate(seed).call,
+                Call::Reduce(..) | Call::ArgReduce(..) | Call::Matmul
+            )
+        });
+        failures.extend(generated::run(METAL, split, |call, views| {
+            let stored = views.iter().all(|view| {
+                matches!(view.dtype(), DType::F32 | DType::F16 | DType::I64)
+                    && view.layout().num_elements() != 0
+            });
+            let storage = match (call, views) {
+                (&Call::Reduce(op, axis), [x]) if stored && super::runs_in_order(op, x.dtype()) => {
+                    metal.long_reduce(op, *x, axis, 3)?
+                }
+                (&Call::ArgReduce(op, axis), [x]) if stored => {
+                    metal.arg_reduce_by(op, *x, axis, 3)?
+                }
+                (Call::Matmul, [lhs, rhs]) if stored => {
+                    let gemm = super::context(0)?.simdgroup_matrix;
+                    metal.long_matmul(*lhs, *rhs, gemm, 16)?
+                }
+                _ => return call.apply(&metal, views),
+            };
+            Ok(vec![storage])
+        }));
         for product in [false, true] {
             let convs = seeds
                 .clone()
@@ -666,25 +692,20 @@ fn conv_and_pool_backward_execute_on_metal() {
     );
 }
 
-/// Bounds violations are reported with the same content as CPU, but at the
-/// next **host boundary** rather than from the indexing call — see
-/// [`Validation`] for why the synchronous check was removed.
-///
-/// Each case therefore encodes the bad op, then forces a host read and
-/// expects the verdict there. Collecting a verdict also clears the queue,
-/// so the cases do not contaminate each other.
+/// Bounds checks run on the device, so the indexing call succeeds and its result
+/// reports the bad index when it is read.
 #[test]
 fn index_family_reports_public_bounds_errors() {
     let Some(_lane) = hardware_lane() else { return };
     let backend = dispatch::backend(METAL);
     let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
-
-    // Read any device tensor back; the pending verdict surfaces here.
-    let host_boundary = || x.to_vec::<f32>();
+    let read = |storage: &Storage| {
+        let layout = Layout::contiguous([storage.len()]).unwrap();
+        backend.transfer_out(View::new(storage, &layout)).map(drop)
+    };
 
     for index in [-1i64, 3] {
         let indices = Tensor::from_vec(vec![index], [1], &METAL).unwrap();
-        // The op itself now succeeds: it has only *encoded* the check.
         let selected = x.index_select(0, &indices).unwrap();
         assert!(matches!(
             selected.to_vec::<f32>(),
@@ -696,13 +717,10 @@ fn index_family_reports_public_bounds_errors() {
             }) if got == index
         ));
 
-        let base = Tensor::zeros([3], DType::F32, &METAL).unwrap();
         let src = Tensor::ones([1], DType::F32, &METAL).unwrap();
-        backend
-            .index_add(base.view(), 0, indices.view(), src.view())
-            .expect("index_add encodes its check rather than resolving it");
+        let added = backend.index_add(x.view(), 0, indices.view(), src.view());
         assert!(matches!(
-            host_boundary(),
+            read(&added.unwrap()),
             Err(Error::IndexOutOfBounds { op: "index_add", index: got, .. }) if got == index
         ));
     }
@@ -717,51 +735,19 @@ fn index_family_reports_public_bounds_errors() {
         ));
 
         let src = Tensor::ones([1, 2], DType::F32, &METAL).unwrap();
-        backend
-            .scatter_add(matrix.view(), 1, bad.view(), src.view())
-            .expect("scatter_add encodes its check rather than resolving it");
+        let added = backend.scatter_add(matrix.view(), 1, bad.view(), src.view());
         assert!(matches!(
-            host_boundary(),
+            read(&added.unwrap()),
             Err(Error::IndexOutOfBounds { op: "scatter_add", index: got, .. }) if got == index
         ));
     }
-
-    // The queue is clean once every verdict has been collected, so a valid
-    // program that follows is unaffected by the failures above.
-    assert_eq!(host_boundary().unwrap(), vec![1.0, 2.0, 3.0]);
-}
-
-/// A single host boundary resolves a whole batch of encoded checks and
-/// reports the **first** failure in program order, not the last.
-#[test]
-fn deferred_bounds_checks_batch_and_report_in_program_order() {
-    let Some(_lane) = hardware_lane() else { return };
-    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3], &METAL).unwrap();
-    let good = Tensor::from_vec(vec![0i64], [1], &METAL).unwrap();
-    let first_bad = Tensor::from_vec(vec![7i64], [1], &METAL).unwrap();
-    let second_bad = Tensor::from_vec(vec![9i64], [1], &METAL).unwrap();
-
-    // Three indexed ops encoded back to back, none of them synchronizing.
-    let _ = x.index_select(0, &good).unwrap();
-    let _ = x.index_select(0, &first_bad).unwrap();
-    let _ = x.index_select(0, &second_bad).unwrap();
-
-    assert!(matches!(
-        x.to_vec::<f32>(),
-        Err(Error::IndexOutOfBounds { index: 7, .. })
-    ));
     assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
 }
 
-/// [`Device::synchronize`] and [`Tensor::realize`] exist to drain the
-/// batched queue and surface a deferred verdict *before* a host read.
-/// The test above forces the queue with `to_vec`, which is the path that
-/// already worked; these two are the explicit flush, and nothing else
-/// exercises them on hardware.
+/// [`Device::synchronize`] exists to surface a deferred verdict *before* a host
+/// read, whether or not anything is left that could be read.
 ///
-/// Under `hardware_lane()` because the validation queue is device-global:
-/// a verdict left undrained here would surface inside whichever test ran
-/// next.
+/// Under `hardware_lane()` because it reports for the whole device.
 #[test]
 fn an_explicit_flush_reports_a_deferred_bounds_verdict() {
     let Some(_lane) = hardware_lane() else { return };
@@ -778,17 +764,55 @@ fn an_explicit_flush_reports_a_deferred_bounds_verdict() {
     // Collected, not sticky — the device is usable again.
     METAL.synchronize().unwrap();
     assert_eq!(x.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
+}
 
-    // `Tensor::realize` is the same flush spelled on a tensor.
-    let y = Tensor::from_vec(vec![4.0f32, 5.0], [2], &METAL).unwrap();
-    let worse = Tensor::from_vec(vec![9i64], [1], &METAL).unwrap();
-    let _ = y.index_select(0, &worse).unwrap();
-    assert!(matches!(
-        y.realize(),
-        Err(Error::IndexOutOfBounds { index: 9, .. })
-    ));
-    y.realize().unwrap();
-    assert_eq!(y.to_vec::<f32>().unwrap(), vec![4.0, 5.0]);
+/// Results without elements add dependencies but no dispatch, and must not pile
+/// up until the next one.
+#[test]
+fn a_loop_of_empty_results_keeps_a_bounded_journal() {
+    let Some(_lane) = hardware_lane() else { return };
+    let context = super::context(0).unwrap();
+    METAL.synchronize().unwrap();
+    let mut empty = Tensor::zeros([0, 3], DType::F32, &METAL).unwrap();
+    // Without anything in flight there is no journal to add to.
+    let _in_flight = Tensor::ones([4], DType::F32, &METAL)
+        .unwrap()
+        .neg()
+        .unwrap();
+    for _ in 0..3 * super::MAX_EDGES {
+        empty = empty.neg().unwrap();
+        let submission = super::lock(&context.submission);
+        let open = submission
+            .open
+            .as_ref()
+            .map(|open| open.journal.edges.len());
+        assert!(open.unwrap_or(0) < super::MAX_EDGES);
+        let pending = submission.pending.iter().map(|p| p.journal.edges.len());
+        assert!(pending.sum::<usize>() < 2 * super::MAX_EDGES);
+    }
+}
+
+#[test]
+fn a_command_buffer_that_cannot_be_created_is_an_error() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Metal(PRIVATE_ORDINAL + 2);
+    let context = super::context(PRIVATE_ORDINAL + 2).unwrap();
+    let x = Tensor::from_vec(vec![1.0f32, 2.0], [2], &device).unwrap();
+    let ids = Tensor::from_vec(vec![1i64], [1], &device).unwrap();
+    type Op<'a> = &'a dyn Fn() -> crate::Result<Tensor>;
+    let ops: [Op<'_>; 2] = [&|| x.add(&x), &|| x.index_select(0, &ids)];
+    for op in ops {
+        device.synchronize().unwrap();
+        context.creation_fault.arm(0, 1);
+        assert!(matches!(
+            op(),
+            Err(Error::Backend {
+                op: "metal_command",
+                ..
+            })
+        ));
+        assert!(op().unwrap().to_vec::<f32>().is_ok());
+    }
 }
 
 #[test]
@@ -916,26 +940,6 @@ fn checked_output_products_reject_overflow_without_allocating() {
         super::checked_product("test_grid", [3, 0, usize::MAX]).unwrap(),
         0
     );
-}
-
-#[test]
-fn synchronization_error_drain_evaluates_every_pending_result() {
-    use std::cell::Cell;
-
-    let evaluated = Cell::new(0usize);
-    let result = super::drain_results((0..3).map(|index| {
-        evaluated.set(evaluated.get() + 1);
-        if index < 2 {
-            Err(Error::Backend {
-                op: if index == 0 { "first" } else { "second" },
-                msg: index.to_string(),
-            })
-        } else {
-            Ok(())
-        }
-    }));
-    assert_eq!(evaluated.get(), 3);
-    assert!(matches!(result, Err(Error::Backend { op: "first", .. })));
 }
 
 #[test]
@@ -1199,9 +1203,8 @@ fn bounds_report_names_the_first_bad_index_of_a_strided_view() {
         .transpose(0, 1)
         .unwrap();
     let base = Tensor::zeros([5000, 4], DType::F32, &METAL).unwrap();
-    let _ = base.gather(1, &ids).unwrap();
     assert!(matches!(
-        METAL.synchronize(),
+        base.gather(1, &ids).unwrap().realize(),
         Err(Error::IndexOutOfBounds {
             op: "gather",
             index: -9,
@@ -1210,35 +1213,35 @@ fn bounds_report_names_the_first_bad_index_of_a_strided_view() {
         })
     ));
 
-    // The slots that failed are handed out again; a stale verdict must not
-    // leak into the valid checks that now own them.
+    // The status buffer goes back to the pool; a stale verdict must not leak
+    // into the valid checks that use it next.
     let good = Tensor::from_vec(vec![0i64, 3], [2], &METAL).unwrap();
     for _ in 0..3 {
-        let _ = x.index_select(0, &good).unwrap();
-        METAL.synchronize().unwrap();
+        x.index_select(0, &good).unwrap().realize().unwrap();
     }
 }
 
-/// More checks than there are slots: the forced drain in the middle must keep
-/// reporting a failure from before it and leave the slots usable after it.
+/// Results of many command buffers: each reports its own check, whichever slot
+/// of whichever status buffer that had, and encoding them waits for nothing.
 #[test]
-fn a_full_validation_table_drains_and_recovers() {
+fn checks_of_many_command_buffers_stay_apart() {
     let Some(_lane) = hardware_lane() else { return };
     let x = Tensor::zeros([4], DType::F32, &METAL).unwrap();
-    let good = Tensor::from_vec(vec![0i64], [1], &METAL).unwrap();
-    let bad = Tensor::from_vec(vec![5i64], [1], &METAL).unwrap();
-    for _ in 0..super::VALIDATION_SLOTS - 1 {
-        let _ = x.index_select(0, &good).unwrap();
+    let pick = |id: i64| Tensor::from_vec(vec![id], [1], &METAL).unwrap();
+    let (good, bad) = (pick(0), pick(5));
+    let waits = INSTRUMENTATION.waits.load(Ordering::Relaxed);
+    let picked: Vec<Tensor> = (0..5 * COMMIT_THRESHOLD)
+        .map(|i| x.index_select(0, if i % 37 == 36 { &bad } else { &good }))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(INSTRUMENTATION.waits.load(Ordering::Relaxed), waits);
+    for (i, picked) in picked.iter().enumerate() {
+        let failed = matches!(
+            picked.to_vec::<f32>(),
+            Err(Error::IndexOutOfBounds { index: 5, .. })
+        );
+        assert_eq!(failed, i % 37 == 36, "{i}");
     }
-    let _ = x.index_select(0, &bad).unwrap();
-    assert!(matches!(
-        x.index_select(0, &good),
-        Err(Error::IndexOutOfBounds { index: 5, .. })
-    ));
-    for _ in 0..super::VALIDATION_SLOTS + 1 {
-        let _ = x.index_select(0, &good).unwrap();
-    }
-    METAL.synchronize().unwrap();
 }
 
 /// Dense `Bool` inputs take the contiguous kernels, which need a `Bool`
@@ -1638,10 +1641,10 @@ fn prod_stays_finite_where_the_cpu_product_is() {
     }
 }
 
-/// A split product has the bits of a single dispatch, along any axis and with
-/// F16 rounded once. The factors make every regrouping round differently.
+/// Splitting an in-order loop over command buffers changes no bit of what it
+/// computes. The factors make every regrouping of a product round differently.
 #[test]
-fn a_long_product_is_split_without_changing_it() {
+fn long_loops_are_split_without_changing_them() {
     const N: usize = 100_000;
     let Some(_lane) = hardware_lane() else { return };
     let metal = super::MetalBackend { ordinal: 0 };
@@ -1649,39 +1652,102 @@ fn a_long_product_is_split_without_changing_it() {
     let factors: Vec<f32> = (0..2 * N)
         .map(|_| rng.uniform(0.99, 1.0101) as f32)
         .collect();
-    let odd: Vec<i64> = (0..2 * N as i64).map(|i| 2 * i + 1).collect();
+    let noise: Vec<f32> = (0..4 * N).map(|_| rng.normal(0.0, 1.0) as f32).collect();
+    let odd: Vec<i64> = (0..4 * N as i64)
+        .map(|i| (2 * i + 1).wrapping_mul(0x1234_5678_9abc_def1))
+        .collect();
+    let on = |values: &[f32], dims: [usize; 2], dtype: DType| {
+        let x = if dtype == DType::I64 {
+            Tensor::from_vec(odd[..values.len()].to_vec(), dims, &METAL)
+        } else {
+            Tensor::from_vec(values.to_vec(), dims, &METAL).and_then(|x| x.to_dtype(dtype))
+        };
+        x.unwrap()
+    };
+    let bits = |result: crate::Result<Storage>| -> Vec<i64> {
+        let result = result.unwrap();
+        let layout = Layout::contiguous([result.len()]).unwrap();
+        match metal.transfer_out(View::new(&result, &layout)).unwrap() {
+            CpuStorage::F32(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
+            CpuStorage::F16(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
+            CpuStorage::I64(v) => v.to_vec(),
+            _ => unreachable!(),
+        }
+    };
     for dtype in [DType::F32, DType::F16, DType::I64] {
         for (dims, axis) in [([2, N], 1), ([N, 2], 0)] {
-            let x = if dtype == DType::I64 {
-                Tensor::from_vec(odd.clone(), dims, &METAL)
-            } else {
-                Tensor::from_vec(factors.clone(), dims, &METAL).and_then(|x| x.to_dtype(dtype))
-            }
-            .unwrap();
-            x.realize().unwrap();
-            let bits = |segment: usize| -> Vec<i64> {
-                let product = metal.long_product(x.view(), axis, segment).unwrap();
-                assert_eq!((product.dtype(), product.len()), (dtype, 2));
-                let layout = Layout::contiguous([2]).unwrap();
-                match metal.transfer_out(View::new(&product, &layout)).unwrap() {
-                    CpuStorage::F32(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
-                    CpuStorage::F16(v) => v.iter().map(|v| i64::from(v.to_bits())).collect(),
-                    CpuStorage::I64(v) => v.to_vec(),
-                    _ => unreachable!(),
+            let x = on(&factors, dims, dtype);
+            for op in [
+                ReduceOp::Prod,
+                ReduceOp::Sum,
+                ReduceOp::Mean,
+                ReduceOp::Max,
+                ReduceOp::Min,
+            ] {
+                if !super::runs_in_order(op, dtype) {
+                    continue;
                 }
+                let whole = bits(metal.reduce(op, x.view(), axis));
+                for segment in [N, N - 1, N / 2, 30_011] {
+                    let split = bits(metal.long_reduce(op, x.view(), axis, segment));
+                    assert_eq!(split, whole, "{op:?} {dtype} {dims:?} by {segment}");
+                }
+            }
+            // Ties, so that the first of them has to win across segments.
+            let ties = on(&noise[..2 * N], dims, dtype).mul_scalar(4.0).unwrap();
+            let ties = if dtype == DType::I64 {
+                ties
+            } else {
+                ties.round().unwrap()
             };
-            let whole = bits(N);
-            for segment in [N - 1, N / 2, 30_011] {
-                assert_eq!(bits(segment), whole, "{dtype} {dims:?} by {segment}");
+            for op in [ArgReduceOp::ArgMax, ArgReduceOp::ArgMin] {
+                let by = |segment| bits(metal.arg_reduce_by(op, ties.view(), axis, segment));
+                for segment in [N - 1, N / 2, 30_011, 100] {
+                    assert_eq!(by(segment), by(N), "{op:?} {dtype} {dims:?} by {segment}");
+                }
+            }
+        }
+        // Either side of a 32-wide block, and small enough for no block at all.
+        for (rows, columns) in [(1, 1), (3, 40), (17, 17)] {
+            let depth = 4 * N / 50 / 16 * 16 + 5;
+            let lhs = on(&noise[..rows * depth], [rows, depth], dtype);
+            let rhs = on(&noise[..depth * columns], [depth, columns], dtype);
+            for simdgroup_matrix in [super::context(0).unwrap().simdgroup_matrix, false] {
+                let whole = bits(metal.matmul_with(lhs.view(), rhs.view(), simdgroup_matrix));
+                for segment in [16, 1600, depth / 2 / 16 * 16] {
+                    let split =
+                        metal.long_matmul(lhs.view(), rhs.view(), simdgroup_matrix, segment);
+                    assert_eq!(bits(split), whole, "{dtype} {rows}x{columns} by {segment}");
+                }
             }
         }
     }
     // The public path, one element past the real segment.
     let commits = || INSTRUMENTATION.commits.load(Ordering::Relaxed);
-    let line = Tensor::full([1, super::PRODUCT_SEGMENT + 1], 1.0, DType::F32, &METAL).unwrap();
-    line.realize().unwrap();
+    let line = Tensor::full([1, super::LINE_SEGMENT + 1], 1.0, DType::F32, &METAL).unwrap();
     let before = commits();
     assert_eq!(line.prod(1).unwrap().to_vec::<f32>().unwrap(), [1.0]);
+    assert!(commits() - before >= 2);
+    let before = commits();
+    assert_eq!(line.argmax(1).unwrap().to_vec::<i64>().unwrap(), [0]);
+    assert!(commits() - before >= 2);
+    let column = line.transpose(0, 1).unwrap();
+    let before = commits();
+    let product = line.matmul(&column).unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(product, [super::LINE_SEGMENT as f32 + 1.0]);
+    assert!(commits() - before >= 2);
+    // Shallow, but with enough outputs for it to take long all the same.
+    let wide = Tensor::full([1500, 1500], 2.0, DType::I64, &METAL).unwrap();
+    let before = commits();
+    let product = wide.matmul(&wide).unwrap().narrow(1, 1499, 1).unwrap();
+    assert_eq!(product.to_vec::<i64>().unwrap(), [6000; 1500]);
+    assert!(commits() - before >= 2);
+    let before = commits();
+    let whole = line.to_dtype(DType::I64).unwrap().sum(1).unwrap();
+    assert_eq!(
+        whole.to_vec::<i64>().unwrap(),
+        [super::LINE_SEGMENT as i64 + 1]
+    );
     assert!(commits() - before >= 2);
 }
 
@@ -1724,16 +1790,15 @@ fn dense_gather_with_a_smaller_index_grid_matches_cpu() {
 }
 
 /// Every index is out of range on an empty axis. That has to be the ordinary
-/// bounds error; a panic while encoding would poison the queue for the process.
+/// bounds error, not a panic.
 #[test]
 fn selecting_from_an_empty_axis_is_a_bounds_error() {
     let Some(_lane) = hardware_lane() else { return };
     let ids = Tensor::zeros([1], DType::I64, &METAL).unwrap();
     for (dims, axis) in [([0usize, 4], 0isize), ([4, 0], 1)] {
         let x = Tensor::zeros(dims, DType::F32, &METAL).unwrap();
-        let _ = x.index_select(axis, &ids).unwrap();
         assert!(matches!(
-            METAL.synchronize(),
+            x.index_select(axis, &ids).unwrap().realize(),
             Err(Error::IndexOutOfBounds {
                 index: 0,
                 size: 0,
@@ -1777,4 +1842,185 @@ fn sorting_orders_subnormals_like_the_cpu() {
         };
         assert_eq!(run(&Device::Cpu), run(&METAL), "descending {down}");
     }
+}
+
+/// Embedding, cross-entropy, backward and `AdamW`, and a step that gathers
+/// repeatedly: a deferred check must not cost a wait.
+#[test]
+fn a_training_step_waits_for_nothing() {
+    let Some(_lane) = hardware_lane() else { return };
+    let waits = || INSTRUMENTATION.waits.load(Ordering::Relaxed);
+    let dispatches = || INSTRUMENTATION.dispatches.load(Ordering::Relaxed);
+    let mut rng = Rng::seed(3);
+    let mut table = crate::nn::Embedding::new(32, 32, &METAL, &mut rng).unwrap();
+    let ids = Tensor::from_vec((0..16i64).collect::<Vec<_>>(), [16], &METAL).unwrap();
+    let mut optimizer = AdamW::new(0.01, 0.0);
+    let mut step = || {
+        let logits = table.forward(&ids, Mode::TRAIN).unwrap();
+        let loss = logits.cross_entropy(&ids).unwrap();
+        optimizer
+            .step(&mut table, loss.backward().unwrap())
+            .unwrap();
+    };
+    step();
+    METAL.synchronize().unwrap();
+    let before = (dispatches(), waits());
+    step();
+    let training = (dispatches() - before.0, waits() - before.1);
+    let x = Tensor::ones([16, 32], DType::F32, &METAL)
+        .unwrap()
+        .traced()
+        .unwrap();
+    let picks = Tensor::zeros([16, 4], DType::I64, &METAL).unwrap();
+    let before = (dispatches(), waits());
+    let mut sum = x.gather(1, &picks).unwrap();
+    for _ in 0..15 {
+        sum = sum.add(&x.gather(1, &picks).unwrap()).unwrap();
+    }
+    let _ = sum
+        .sum_all()
+        .unwrap()
+        .backward()
+        .unwrap()
+        .wrt_input(&x)
+        .unwrap();
+    let gathers = (dispatches() - before.0, waits() - before.1);
+    eprintln!(
+        "dispatches: {} to train, {} to gather",
+        training.0, gathers.0
+    );
+    assert_eq!((training.1, gathers.1), (0, 0));
+}
+
+/// A failure to allocate is an error of the call that needed the buffer, and the
+/// next one works.
+#[test]
+fn a_failed_allocation_is_an_error_and_leaves_the_device_usable() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Metal(PRIVATE_ORDINAL);
+    let context = super::context(PRIVATE_ORDINAL).unwrap();
+    let x = Tensor::from_vec(vec![1.0f32, 2.0], [2], &device).unwrap();
+    let cached = || -> usize {
+        super::lock(&context.pool)
+            .by_size
+            .values()
+            .map(Vec::len)
+            .sum()
+    };
+    // Leaves an idle buffer behind, which is given up before giving up.
+    drop(Tensor::zeros([5000], DType::F32, &device).unwrap());
+    assert_eq!(cached(), 2);
+    context.allocation_fault.arm(0, 1);
+    let big = Tensor::zeros([9000], DType::F32, &device).unwrap();
+    assert_eq!(cached(), 2);
+
+    // Without anything to give up, for every buffer that an op can need: its
+    // output, the status of its bounds check, and what a transfer fills.
+    let ids = Tensor::from_vec(vec![1i64], [1], &device).unwrap();
+    type Op<'a> = &'a dyn Fn() -> crate::Result<Tensor>;
+    let ops: [(&str, Op<'_>); 4] = [
+        ("add", &|| big.add(&big)),
+        ("index_select", &|| big.index_select(0, &ids)),
+        ("full", &|| Tensor::zeros([20_000], DType::F32, &device)),
+        ("from_vec", &|| {
+            Tensor::from_vec(vec![0.0f32; 30_000], [30_000], &device)
+        }),
+    ];
+    for (name, op) in ops {
+        // Any one of its buffers may fail to come the first time, and what is
+        // cached or in flight is given up for it.
+        for buffer in 0..5 {
+            let _in_flight = big.add(&big).unwrap();
+            context.allocation_fault.arm(buffer, 1);
+            op().unwrap_or_else(|error| panic!("{name}, buffer {buffer}: {error}"));
+        }
+        context.allocation_fault.disarm();
+        for buffer in 0.. {
+            super::lock(&context.pool).by_size.clear();
+            // Both the first attempt and the one after giving up idle buffers.
+            context.allocation_fault.arm(buffer, 2);
+            let result = op();
+            let struck = !context.allocation_fault.disarm();
+            match result {
+                Err(Error::Backend {
+                    op: "metal_allocate",
+                    ..
+                }) => assert!(struck, "{name}"),
+                Err(other) => panic!("{name}: {other}"),
+                Ok(_) => {
+                    assert!(!struck && buffer > 0, "{name}, buffer {buffer}");
+                    break;
+                }
+            }
+            assert_eq!(x.add(&x).unwrap().to_vec::<f32>().unwrap(), [2.0, 4.0]);
+        }
+    }
+    device.synchronize().unwrap();
+}
+
+#[test]
+fn a_tensor_above_the_buffer_limit_is_refused_by_name() {
+    let Some(_lane) = hardware_lane() else { return };
+    let limit = super::context(0).unwrap().raw.maxBufferLength();
+    for len in [limit + 1, usize::MAX / 2] {
+        let error = Tensor::zeros([len], DType::Bool, &METAL).unwrap_err();
+        assert!(matches!(error, Error::InvalidArg { .. }), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("maxBufferLength"), "{text}");
+    }
+}
+
+/// A command buffer that fails takes its results with it, and what is computed
+/// from them in later ones. Everything else goes on.
+#[test]
+fn a_failed_command_buffer_invalidates_only_what_depends_on_it() {
+    let Some(_lane) = hardware_lane() else { return };
+    let device = Device::Metal(PRIVATE_ORDINAL + 1);
+    let context = super::context(PRIVATE_ORDINAL + 1).unwrap();
+    let x = Tensor::from_vec(vec![1.0f32, 2.0], [2], &device).unwrap();
+    let before = x.add_scalar(1.0).unwrap();
+    device.synchronize().unwrap();
+
+    context.command_fault.arm(0, 1);
+    let lost = x.add_scalar(2.0).unwrap();
+    super::commit_open(&context, &mut super::lock(&context.submission));
+    let mut derived = lost.clone();
+    let mut unrelated = x.clone();
+    for _ in 0..COMMIT_THRESHOLD {
+        derived = derived.add(&before).unwrap();
+        unrelated = unrelated.add_scalar(1.0).unwrap();
+    }
+    let late = lost.mul(&x).unwrap();
+    // Reported for the device once, and by its tensors every time.
+    assert!(matches!(device.synchronize(), Err(Error::Backend { .. })));
+    device.synchronize().unwrap();
+    for _ in 0..2 {
+        for tensor in [&lost, &derived, &late] {
+            for error in [
+                tensor.to_vec::<f32>().unwrap_err(),
+                tensor.realize().unwrap_err(),
+                tensor.to_device(&Device::Cpu).unwrap_err(),
+            ] {
+                let text = error.to_string();
+                assert_eq!(text, "metal_command: backend error: injected");
+            }
+        }
+        assert_eq!(unrelated.to_vec::<f32>().unwrap(), [65.0, 66.0]);
+        assert_eq!(before.to_vec::<f32>().unwrap(), [2.0, 3.0]);
+    }
+    // Known by now to have failed, so this has nothing left to wait for.
+    assert!(lost.neg().unwrap().to_vec::<f32>().is_err());
+
+    assert_eq!(x.neg().unwrap().to_vec::<f32>().unwrap(), [-1.0, -2.0]);
+    let submission = super::lock(&context.submission);
+    assert!(submission.open.is_none() && submission.pending.is_empty());
+    drop(submission);
+    drop((lost, derived, unrelated, late));
+    let pool = super::lock(&context.pool);
+    let used = pool
+        .by_size
+        .values()
+        .flatten()
+        .filter(|b| Arc::strong_count(b) > 1);
+    assert_eq!(used.count(), 2, "only `x` and `before` are left");
 }
