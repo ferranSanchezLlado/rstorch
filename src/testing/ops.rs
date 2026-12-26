@@ -74,6 +74,9 @@ struct Entry {
     /// rounding them leaves little of it. Such an entry is held to its error
     /// against the largest element of anything it computes.
     cancels: Option<&'static str>,
+    /// The same, but only shown by the rounding of CUDA. The other devices are held to
+    /// the ordinary error.
+    cancels_on_cuda: Option<&'static str>,
 }
 
 impl Entry {
@@ -84,6 +87,11 @@ impl Entry {
 
     fn cancels(mut self, why: &'static str) -> Entry {
         self.cancels = Some(why);
+        self
+    }
+
+    fn cancels_on_cuda(mut self, why: &'static str) -> Entry {
+        self.cancels_on_cuda = Some(why);
         self
     }
 
@@ -131,6 +139,7 @@ fn on(name: &'static str, inputs: &[&[usize]], op: Op) -> Entry {
         positive: false,
         composite: None,
         cancels: None,
+        cancels_on_cuda: None,
     }
 }
 
@@ -589,7 +598,10 @@ fn table() -> Vec<Entry> {
             |x| nn::scaled_dot_product_attention(&x[0], &x[1], &x[2], None),
         )
         .composite(1.0, 16.0)
-        .cancels("one row's weights are nearly one-hot, where a softmax's gradient cancels"),
+        // Rounding each step to F32 moves it by up to 286 units in the last place.
+        .cancels_on_cuda(
+            "one row's weights are nearly one-hot, where a softmax's gradient cancels",
+        ),
         on(
             "scaled_dot_product_attention, masked",
             &[&[2, 3, 4], &[2, 3, 4], &[2, 3, 4]],
@@ -691,7 +703,10 @@ fn table() -> Vec<Entry> {
             })
         })
         .composite(5.0, 8.0)
-        .cancels("a saturated gate's gradient magnifies the rounding of what it is a gate of"),
+        // Inputs of 300 that are off by half a unit move it by up to 498.
+        .cancels_on_cuda(
+            "a saturated gate's gradient magnifies the rounding of what it is a gate of",
+        ),
         on("GruCell", &[&[2, 3], &[2, 2]], |x| {
             let build = |rng: &mut Rng| nn::GruCell::new(3, 2, &CPU, rng);
             layer(&x[0], build, |l| l.step(&x[0], Some(&x[1]), Mode::TRAIN))
@@ -1232,7 +1247,9 @@ fn matches_the_cpu(device: Device, scales: &[f64], unsupported: &[&str]) {
         for &dtype in &dtypes {
             // A device rounds less exactly than the CPU, which shows most where
             // terms cancel.
-            let ulps = match (dtype, entry.cancels) {
+            let on_cuda = device.to_string().starts_with("cuda");
+            let cancels = entry.cancels.or(entry.cancels_on_cuda.filter(|_| on_cuda));
+            let ulps = match (dtype, cancels) {
                 (DType::F32, None) => 64.0,
                 (DType::F32, Some(_)) => 2048.0,
                 _ => 4.0,
