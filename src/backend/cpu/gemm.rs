@@ -91,9 +91,12 @@ pub(super) trait Real: Blas + Copy + Send + Sync + 'static {
     const ZERO: Self;
     fn add(self, other: Self) -> Self;
     fn is_finite(self) -> bool;
-    /// `self + a * b`, fused where the target always has the instruction.
-    /// Elsewhere `mul_add` would be a library call, so it rounds twice.
-    fn mul_add(self, a: Self, b: Self) -> Self;
+    /// `self + a * b`, rounded once if `FUSED`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the instruction for `FUSED`.
+    unsafe fn mul_add<const FUSED: bool>(self, a: Self, b: Self) -> Self;
     /// `matrixmultiply`'s `C = A·B + beta·C`.
     ///
     /// # Safety
@@ -113,7 +116,7 @@ pub(super) trait Real: Blas + Copy + Send + Sync + 'static {
 }
 
 macro_rules! impl_real {
-    ($ty:ty, $gemm:path) => {
+    ($ty:ty, $gemm:path, $fused:path) => {
         impl Real for $ty {
             const ZERO: Self = 0.0;
 
@@ -128,9 +131,10 @@ macro_rules! impl_real {
             }
 
             #[inline(always)]
-            fn mul_add(self, a: Self, b: Self) -> Self {
-                if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
-                    <$ty>::mul_add(a, b, self)
+            unsafe fn mul_add<const FUSED: bool>(self, a: Self, b: Self) -> Self {
+                if FUSED {
+                    // SAFETY: the caller vouches for the instruction.
+                    unsafe { $fused(a, b, self) }
                 } else {
                     self + a * b
                 }
@@ -157,8 +161,51 @@ macro_rules! impl_real {
     };
 }
 
-impl_real!(f32, matrixmultiply::sgemm);
-impl_real!(f64, matrixmultiply::dgemm);
+impl_real!(f32, matrixmultiply::sgemm, fused::f32);
+impl_real!(f64, matrixmultiply::dgemm, fused::f64);
+
+/// `a * b + c`, rounded once.
+///
+/// On x86 `mul_add` is only the instruction where the compiler inlines it. Otherwise
+/// it calls the C library, and MinGW's `fma` rounds twice.
+mod fused {
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        _mm_cvtsd_f64, _mm_cvtss_f32, _mm_fmadd_sd, _mm_fmadd_ss, _mm_set_sd, _mm_set_ss,
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "fma")]
+    pub(super) fn f32(a: f32, b: f32, c: f32) -> f32 {
+        _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c)))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "fma")]
+    pub(super) fn f64(a: f64, b: f64, c: f64) -> f64 {
+        _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
+    }
+
+    /// # Safety
+    ///
+    /// None is needed; the signature is that of x86.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(super) unsafe fn f32(a: f32, b: f32, c: f32) -> f32 {
+        a.mul_add(b, c)
+    }
+
+    /// # Safety
+    ///
+    /// None is needed; the signature is that of x86.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(super) unsafe fn f64(a: f64, b: f64, c: f64) -> f64 {
+        a.mul_add(b, c)
+    }
+}
 
 /// Evaluate `$body` with `$E` naming the element type when `$dtype` has a
 /// packed kernel, as `Some`; `None` sends the caller to its generic kernel.
@@ -479,13 +526,57 @@ unsafe fn run_block<T: Real>(
     }
 }
 
-/// `out[i, j] = lhs[i, :] · rhs[:, j]` without packing.
+/// Whether every machine of this target fuses multiply-adds.
+const FUSED: bool = cfg!(any(target_arch = "aarch64", target_feature = "fma"));
+
+/// `out[i, j] = lhs[i, :] · rhs[:, j]` without packing. Fuses multiply-adds wherever
+/// `matrixmultiply` does, so that a product of a few terms has the same bits from
+/// either kernel.
 ///
 /// # Safety
 ///
 /// `out` must be valid for exclusive writes at `(i * strides.0, j * strides.1)`
 /// for every `i < d.m`, `j < d.n`.
+#[inline(never)] // One copy of the loops is enough for both ways to call it.
 unsafe fn direct<T: Real>(
+    d: Dims,
+    lhs: Mat<'_, T>,
+    rhs: Mat<'_, T>,
+    write: Write,
+    out: *mut T,
+    strides: (usize, usize),
+) {
+    #[cfg(target_arch = "x86_64")]
+    if !FUSED && is_x86_feature_detected!("fma") && is_x86_feature_detected!("avx2") {
+        /// # Safety
+        ///
+        /// That of `direct`, on a CPU with both features.
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn fused<T: Real>(
+            d: Dims,
+            lhs: Mat<'_, T>,
+            rhs: Mat<'_, T>,
+            write: Write,
+            out: *mut T,
+            strides: (usize, usize),
+        ) {
+            // SAFETY: the same contract.
+            unsafe { direct_by::<T, true>(d, lhs, rhs, write, out, strides) }
+        }
+        // SAFETY: the features were detected, and the rest is the caller's contract.
+        return unsafe { fused(d, lhs, rhs, write, out, strides) };
+    }
+    // SAFETY: the same contract.
+    unsafe { direct_by::<T, FUSED>(d, lhs, rhs, write, out, strides) }
+}
+
+/// [`direct`], with fused multiply-adds or without.
+///
+/// # Safety
+///
+/// That of [`direct`], and the CPU must have the instruction for `FUSED`.
+#[inline(always)]
+unsafe fn direct_by<T: Real, const FUSED: bool>(
     d: Dims,
     lhs: Mat<'_, T>,
     rhs: Mat<'_, T>,
@@ -499,10 +590,13 @@ unsafe fn direct<T: Real>(
         for (p, slot) in lhs_row.iter_mut().enumerate() {
             *slot = lhs.data[i * lhs.rs + p * lhs.cs];
         }
-        if rhs.cs == 1 {
-            row_by_rows(&lhs_row, rhs, &mut out_row);
-        } else {
-            row_by_dots(&lhs_row, rhs, &mut out_row);
+        // SAFETY: the caller vouches for the instruction.
+        unsafe {
+            if rhs.cs == 1 {
+                row_by_rows::<T, FUSED>(&lhs_row, rhs, &mut out_row);
+            } else {
+                row_by_dots::<T, FUSED>(&lhs_row, rhs, &mut out_row);
+            }
         }
         for (j, &value) in out_row.iter().enumerate() {
             // SAFETY: `i < d.m` and `j < d.n`.
@@ -518,7 +612,12 @@ unsafe fn direct<T: Real>(
 }
 
 /// `out = x @ rhs` for a row-major `rhs`: add up scaled rows, [`ROWS`] per pass.
-fn row_by_rows<T: Real>(x: &[T], rhs: Mat<'_, T>, out: &mut [T]) {
+///
+/// # Safety
+///
+/// The CPU must have the instruction for `FUSED`.
+#[inline(always)]
+unsafe fn row_by_rows<T: Real, const FUSED: bool>(x: &[T], rhs: Mat<'_, T>, out: &mut [T]) {
     out.fill(T::ZERO);
     for (block, out) in out.chunks_mut(COLS).enumerate() {
         let width = out.len();
@@ -528,36 +627,51 @@ fn row_by_rows<T: Real>(x: &[T], rhs: Mat<'_, T>, out: &mut [T]) {
             let [a0, a1, a2, a3] = [x[p], x[p + 1], x[p + 2], x[p + 3]];
             let (r0, r1, r2, r3) = (row(p), row(p + 1), row(p + 2), row(p + 3));
             for j in 0..width {
-                out[j] = out[j]
-                    .mul_add(a0, r0[j])
-                    .mul_add(a1, r1[j])
-                    .mul_add(a2, r2[j])
-                    .mul_add(a3, r3[j]);
+                // SAFETY: the caller vouches for the instruction.
+                out[j] = unsafe {
+                    out[j]
+                        .mul_add::<FUSED>(a0, r0[j])
+                        .mul_add::<FUSED>(a1, r1[j])
+                        .mul_add::<FUSED>(a2, r2[j])
+                        .mul_add::<FUSED>(a3, r3[j])
+                };
             }
             p += ROWS;
         }
         for (p, &a) in x.iter().enumerate().skip(p) {
             for (slot, &b) in out.iter_mut().zip(row(p)) {
-                *slot = slot.mul_add(a, b);
+                // SAFETY: the caller vouches for the instruction.
+                *slot = unsafe { slot.mul_add::<FUSED>(a, b) };
             }
         }
     }
 }
 
 /// `out = x @ rhs` for a `rhs` with contiguous columns: one dot product each.
-fn row_by_dots<T: Real>(x: &[T], rhs: Mat<'_, T>, out: &mut [T]) {
+///
+/// # Safety
+///
+/// The CPU must have the instruction for `FUSED`.
+#[inline(always)]
+unsafe fn row_by_dots<T: Real, const FUSED: bool>(x: &[T], rhs: Mat<'_, T>, out: &mut [T]) {
     for (j, slot) in out.iter_mut().enumerate() {
-        *slot = dot(x, &rhs.data[j * rhs.cs..][..x.len()]);
+        // SAFETY: the caller vouches for the instruction.
+        *slot = unsafe { dot::<T, FUSED>(x, &rhs.data[j * rhs.cs..][..x.len()]) };
     }
 }
 
-fn dot<T: Real>(x: &[T], y: &[T]) -> T {
+/// # Safety
+///
+/// The CPU must have the instruction for `FUSED`.
+#[inline(always)]
+unsafe fn dot<T: Real, const FUSED: bool>(x: &[T], y: &[T]) -> T {
     let (xs, x) = x.as_chunks::<LANES>();
     let (ys, y) = y.as_chunks::<LANES>();
     let mut wide = [T::ZERO; LANES];
     for (x, y) in xs.iter().zip(ys) {
         for lane in 0..LANES {
-            wide[lane] = wide[lane].mul_add(x[lane], y[lane]);
+            // SAFETY: the caller vouches for the instruction.
+            wide[lane] = unsafe { wide[lane].mul_add::<FUSED>(x[lane], y[lane]) };
         }
     }
     // Narrow to eight sums before finishing: a plain fold over all the lanes
@@ -572,11 +686,15 @@ fn dot<T: Real>(x: &[T], y: &[T]) -> T {
     let (ys, y) = y.as_chunks::<8>();
     for (x, y) in xs.iter().zip(ys) {
         for lane in 0..8 {
-            sums[lane] = sums[lane].mul_add(x[lane], y[lane]);
+            // SAFETY: the caller vouches for the instruction.
+            sums[lane] = unsafe { sums[lane].mul_add::<FUSED>(x[lane], y[lane]) };
         }
     }
     let sum = sums.into_iter().fold(T::ZERO, T::add);
-    x.iter().zip(y).fold(sum, |sum, (&a, &b)| sum.mul_add(a, b))
+    x.iter().zip(y).fold(sum, |sum, (&a, &b)| {
+        // SAFETY: the caller vouches for the instruction.
+        unsafe { sum.mul_add::<FUSED>(a, b) }
+    })
 }
 
 #[cfg(test)]
