@@ -32,8 +32,10 @@
 //!   zero, not `0 · inf`.
 //! - **Masked rows.** An ignore index drops the rows whose label equals the
 //!   sentinel (padding positions in a packed batch) from both the
-//!   sum and the divisor, and their gradient is exactly zero. When *every*
-//!   row is ignored the mean is `0` with a zero gradient, rather than `0/0`.
+//!   sum and the divisor, and their gradient is exactly zero as long as their
+//!   scores are ordinary numbers: a NaN or `+inf` logit in an ignored row
+//!   still makes the gradient of that row NaN. When *every* row is ignored the
+//!   mean is `0` with a zero gradient, rather than `0/0`.
 //!
 //! # Backward
 //!
@@ -455,18 +457,24 @@ fn class_loss(
     let losses = |logp: &Tensor, start, len| -> Result<Tensor> {
         let rows_of = |x: &Tensor| rows_of(x, start, len);
         let targets = rows_of(&targets_d)?;
-        if has_labels {
-            // Also with smoothing, for the error.
-            let picked = logp.gather(1, &targets).map_err(|e| e.with_op(op))?;
-            if smoothing == 0.0 {
-                return match &label_weights {
-                    Some(weights) => weighted(&rows_of(weights)?, &picked)?.neg(),
-                    None => picked.neg(),
-                };
-            }
+        let spread_out = || {
+            let q = coefficients(&targets, classes, weights.as_ref(), smoothing, wide)?;
+            weighted(&q, logp)?.sum_keepdim(1)?.neg()
+        };
+        if !has_labels {
+            return spread_out();
         }
-        let q = coefficients(&targets, classes, weights.as_ref(), smoothing, wide)?;
-        weighted(&q, logp)?.sum_keepdim(1)?.neg()
+        let picked = logp.gather(1, &targets).map_err(|e| e.with_op(op))?;
+        if smoothing != 0.0 {
+            // No index is read here: a label that is no class would be a row
+            // without a target. What `gather` finds wrong with it can be known
+            // only later, and then to its result alone, so that is passed on.
+            return spread_out()?.inheriting_checks(&picked);
+        }
+        match &label_weights {
+            Some(weights) => weighted(&rows_of(weights)?, &picked)?.neg(),
+            None => picked.neg(),
+        }
     };
     let (losses, saved) = if wide == dtype {
         if given {
@@ -502,21 +510,21 @@ fn class_loss(
 
     let divisor = match options.reduction {
         Reduction::Mean => {
-            // What each row weighs, or `None` where every row counts as one.
-            let counted = match (label_weights, &keep) {
-                (Some(weights), Some(keep)) => Some(weights.mul(keep)?),
-                (Some(weights), None) => Some(weights),
-                (None, Some(keep)) => Some(keep.clone()),
-                (None, None) => None,
-            };
-            Some(match counted {
-                // One if nothing counts, so that the loss is 0/1 = 0, not 0/0.
-                Some(counted) => {
-                    let total = counted.sum_all()?;
+            // One if nothing counts, so that the loss is 0/1 = 0, not 0/0.
+            Some(match (label_weights, &keep) {
+                (Some(weights), keep) => {
+                    let total = match keep {
+                        Some(keep) => weights.mul(keep)?.sum_all()?,
+                        None => weights.sum_all()?,
+                    };
                     let nothing = total.eq(&total.zeros_like()?)?;
                     nothing.where_cond(&total.ones_like()?, &total)?
                 }
-                None => Tensor::full((), rows.max(1) as f64, wide, &device)?,
+                (None, Some(keep)) => {
+                    let count = keep.sum_all()?;
+                    count.maximum(&count.ones_like()?)?
+                }
+                (None, None) => Tensor::full((), rows.max(1) as f64, wide, &device)?,
             })
         }
         Reduction::None | Reduction::Sum => None,
@@ -707,7 +715,8 @@ impl Tensor {
     ///
     /// Ignored rows contribute nothing to the sum *and* nothing to the
     /// divisor, so the result is the mean over the kept rows only, and their
-    /// logits receive exactly zero gradient. The sentinel is an ordinary
+    /// logits receive exactly zero gradient (unless one is NaN or `+inf`, which
+    /// makes the gradient of its row NaN). The sentinel is an ordinary
     /// `i64` and need not be a valid class (`PyTorch`'s `-100` is the
     /// conventional choice); labels that are neither the sentinel nor a valid
     /// class are still a loud

@@ -171,26 +171,71 @@ fn matches_pytorch(device: Device, dtype: DType, tolerance: f64) -> Result<()> {
     Ok(())
 }
 
+/// Some devices only find out later that a label is no class, and tell whoever
+/// reads the result of the lookup. With smoothing no result comes from it.
+///
+/// Called from the one test of a device: a device may also report such an error
+/// to another thread that is using it.
+fn a_label_that_is_no_class_is_an_error(device: Device) -> Result<()> {
+    let refused = |result: Result<Vec<f32>>, case: &str| {
+        let error = result.expect_err(case);
+        let expected = matches!(error, Error::IndexOutOfBounds { .. });
+        assert!(expected, "{case}: {error}");
+    };
+    let x = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 7.0];
+    let x = Tensor::from_vec(x, [2, 3], &device)?.traced()?;
+    let weights = Tensor::from_vec(vec![1.0f32, 0.0, 2.0], [3], &device)?;
+    // Next to each an index to ignore that is another one.
+    for (label, ignored) in [(-100, -1), (3, -100), (i64::MAX, -100)] {
+        let target = Tensor::from_vec(vec![0, label], [2], &device)?;
+        for reduction in [Reduction::None, Reduction::Mean, Reduction::Sum] {
+            for bits in 0..8 {
+                let mut options = CrossEntropyOptions::new().with_reduction(reduction);
+                if bits & 1 != 0 {
+                    options = options.with_label_smoothing(0.1);
+                }
+                if bits & 2 != 0 {
+                    options = options.with_class_weights(weights.clone());
+                }
+                if bits & 4 != 0 {
+                    options = options.with_ignore_index(ignored);
+                }
+                for loss in [Tensor::cross_entropy_with, Tensor::nll_loss] {
+                    let case = format!("{device}, {label}, {options:?}");
+                    let loss = || loss(&x, &target, &options);
+                    refused(loss().and_then(|y| y.to_vec()), &case);
+                    let grad = loss().and_then(|y| y.backward()?.wrt_input(&x)?.to_vec());
+                    refused(grad, &case);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
-fn matches_pytorch_on_cpu() -> Result<()> {
+fn losses_on_cpu() -> Result<()> {
+    a_label_that_is_no_class_is_an_error(Device::Cpu)?;
     matches_pytorch(Device::Cpu, DType::F64, 1e-14)?;
     matches_pytorch(Device::Cpu, DType::F32, 1e-6)
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
-fn matches_pytorch_on_metal() -> Result<()> {
+fn losses_on_metal() -> Result<()> {
     if !metal::available() {
         return Ok(());
     }
+    a_label_that_is_no_class_is_an_error(Device::Metal(0))?;
     matches_pytorch(Device::Metal(0), DType::F32, 1e-6)
 }
 
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 #[test]
-fn matches_pytorch_on_wgpu() -> Result<()> {
+fn losses_on_wgpu() -> Result<()> {
     if !wgpu::available() {
         return Ok(());
     }
+    a_label_that_is_no_class_is_an_error(Device::Wgpu(0))?;
     matches_pytorch(Device::Wgpu(0), DType::F32, 1e-6)
 }
