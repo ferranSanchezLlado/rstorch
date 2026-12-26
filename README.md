@@ -168,14 +168,13 @@ compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
 I64/Bool storage. Individual operations can support fewer dtype combinations
-and return `Error::Unsupported` for the rest. CUDA has no kernels for `pow`,
-`prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sin`, `cos`, `expm1`,
-`log1p`, `sort` and `topk`, and WGPU has none for the last two. Higher-order derivatives work on
-every device, except through `prod`, which needs its operand on the CPU for them.
+and return `Error::Unsupported` for the rest. CUDA and WGPU have no kernels for
+`sort` and `topk`. Higher-order derivatives work on every device, except through
+`prod`, which needs its operand on the CPU for them.
 
-Metal accumulates the gradients of repeated indices with unordered atomic adds,
-and so does CUDA for dense F32 tables, so an embedding gradient can differ in
-its last bits from one run to the next. CPU results do not.
+Metal and CUDA accumulate the gradients of repeated indices with unordered atomic
+adds, so an embedding gradient can differ in its last bits from one run to the
+next. CPU results do not.
 
 Metal treats F32 subnormals (below about `1.2e-38`) as zero, and so does WGPU
 where its driver does. `1e-40` equals `0` there, `argmax` of `[0, 1e-40]` is `0`
@@ -222,24 +221,19 @@ every failed command, so on this backend one can go unnoticed. With
 `panic = "abort"`, losing a WGPU device aborts the process, because wgpu itself
 panics.
 
-Long loops are split into submissions of an estimated tenth of a second on an
-Apple M4 Pro, so that a driver does not kill them. That is no guarantee on a
-slower device. A WGPU convolution is split between output elements only: one
-whose single output sums over a very large image stays one submission.
+Long loops are split into submissions, so that a driver does not kill them: of an
+estimated tenth of a second on an Apple M4 Pro, and on CUDA of up to two tenths on a
+GTX 1080. That is no guarantee on a slower device. A WGPU or CUDA
+convolution is split between output elements only: one whose single output sums over
+a very large image stays one submission. The gradient of a CUDA convolution's
+weight is split over the image too.
 
 `Device::best_available()` tries Metal, CUDA, the best eligible WGPU adapter,
 and CPU, in that order. It skips a backend that cannot initialize. WGPU
 ordinals are process-local adapter indices, not stable device identities; do
-not persist them. CUDA is built in CI but its kernels are validated locally
-because CI has no NVIDIA hardware.
-
-**CUDA has a known bug: `softmax`, and `LayerNorm` with its gradient, can
-return wrong values for rows of 64 or more elements.** A missing barrier lets
-one reduction overwrite the result of another before every thread has read it.
-Whether that happens depends on timing, and no error is reported. Attention
-uses both, so transformers are affected. The same race is fixed on Metal and
-WGPU. The CUDA changes since 1.0.0 are type-checked but have not been run on
-hardware.
+not persist them. CI builds the CUDA backend but has no NVIDIA hardware, so its
+tests run locally: so far on one GTX 1080 under Windows 11, with driver 582.78.
+Linux, WSL and newer GPUs have not been tried.
 
 On WSL, the CUDA feature needs a compatible NVIDIA Windows driver. The bundled
 PTX means the CUDA toolkit is not needed at runtime, and a Linux display driver

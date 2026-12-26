@@ -139,9 +139,10 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   These losses agree with PyTorch 2.16 in value and gradient. Where that returns
   NaN for a mean over nothing, a masked class, or a KL target of zero, they
   return zero; their docs say when.
-- `Tensor::sin`, `cos`, `expm1` and `log1p`, on every device but CUDA, and
-  `Tensor::logsumexp` and `logsumexp_keepdim`, on all of them. The typed tensors
-  have the first four too.
+- `Tensor::sin`, `cos`, `expm1`, `log1p`, `logsumexp` and `logsumexp_keepdim`, on
+  every device. The typed tensors have the first four too.
+- `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round` and `erf` on CUDA, and
+  with them `norm` for every `p`. Only `sort` and `topk` are still missing there.
 - `nn::init::trunc_normal` and `nn::init::orthogonal`.
 - `persist::TrainState` saves a training run and continues it exactly: model,
   optimizer (`Sgd`, `Adam`, or your own through `persist::OptimizerState`),
@@ -218,6 +219,11 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   per source element instead of scanning every index per output, for every
   dtype and layout. When an index repeats, the last bits of a float sum can now
   differ between runs on Metal, as they already could on CUDA.
+- CUDA does the same in every layout and in `F16`, no longer only for dense `F32`
+  and `I64` tables. On a GTX 1080 the gradient of selecting 64 columns of a 256x256
+  matrix takes 0.2 ms instead of 190. Out-of-range indices are looked for in
+  parallel: 262,144 of them take 0.06 ms instead of 146, and the host reads the
+  outcome of up to 256 checks in one copy.
 - Metal matmul uses `simdgroup` matrices on Apple silicon, about 3x faster than
   before at 1024x1024, and treats `[B, S, D] @ [D, E]` as one product. With the
   other changes here, a small transformer's training step is 8-11x faster on an
@@ -291,14 +297,17 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - A model load that allows missing paths no longer rewrites the leaves the
   checkpoint omits, and a rolled-back load restores buffers with their autograd
   history. Both used to detach traced buffers.
-- `LayerNorm` on Metal and WGPU, and `softmax` on WGPU, could return rows with
-  wrong values. Two reductions share workgroup memory without a barrier between
+- `LayerNorm` on Metal, WGPU and CUDA, and `softmax` on WGPU and CUDA, could return
+  rows with wrong values. Two reductions share workgroup memory without a barrier between
   them, so the second could overwrite the first's result before every thread
   had read it. The race depends on timing: on Metal it hit 9 rows in 23,520
-  forwards of 1.0.0, and none with the barrier in place. **CUDA `softmax` and
-  `LayerNorm`, including its gradient, have the same race for rows of 64 or
-  more elements and are still affected**; that fix needs the precompiled PTX
-  regenerated on a machine with the CUDA toolkit.
+  forwards of 1.0.0, and none with the barrier in place. On CUDA the gradient of
+  `LayerNorm` had it too. Rows of 64 or more elements were affected there.
+- The CUDA backend has been run on hardware for the first time: a GTX 1080 under
+  Windows 11, where all tests pass. It has not been run on Linux, under WSL or on a
+  newer GPU.
+- The `F16` gradient of `index_select` along axis 0 on CUDA rounded after every
+  addition, and overflowed where the sum did not.
 - `softplus` and `elu` keep their precision for small results:
   `softplus(-20)` is `2.06e-9` and `elu(-1e-9)` is `-1e-9`, both formerly `0`.
 - `Tensor::rand` stays below `1.0` in `F16`, `BF16` and `F32`. A draw that
@@ -368,8 +377,7 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   elements. Neither reported an error.
 - The CUDA backend had the same defect in `gather` and its gradient, and for
   `F16` the gradient kernel could also read past the end of the index buffer.
-  Such shapes now take the general kernels. This change is type-checked for
-  Linux but has not been run on CUDA hardware.
+  Such shapes now take the general kernels.
 - `index_select` from an empty axis 0 on Metal is an `Error::IndexOutOfBounds`.
   It used to panic and leave the device unusable for the rest of the process.
 - WGPU operations are no longer limited to 65,535 rows (softmax, layer norm,
@@ -406,11 +414,17 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   kill (Windows does after two). One output of a WGPU convolution over a very
   large image is still a single loop. Results are unchanged to the last bit. `argmax`
   and `argmin` on WGPU are also about three times faster.
+- CUDA splits the same loops, reductions of I64, convolutions and all their
+  gradients into launches of a tenth to a fifth of a second at most on a GTX 1080.
+  One argmax or I64 product could keep the GPU busy for seconds.
+- On x86 with FMA, F32 and F64 products with at most five rows or columns fuse
+  their multiply-adds, as larger ones do. A small product could differ in the last
+  bit between a tensor and a dense copy of it, where ARM gives the same bits.
 - After an index out of range on Metal or CUDA had been reported once, the
   results computed from it could be read, or saved to a checkpoint, as if they
   were valid. Now every read of them reports it, as on WGPU. As before, any other
   read on the device, and `Device::synchronize`, returns an error that no call has
-  returned yet, once. CUDA's part is type-checked for Linux but has not been run.
+  returned yet, once.
 - A class label out of range is reported as `cross_entropy` on every device, not
   as the `gather` that the accelerators find it in.
 - On Metal, running out of memory is an `Error::Backend` instead of a panic that

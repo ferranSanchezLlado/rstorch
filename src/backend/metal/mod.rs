@@ -2798,7 +2798,7 @@ impl MetalBackend {
     ///
     /// The additions are atomic but unordered, so when several indices name one
     /// slot the last bits of a float sum can differ between runs. That is the
-    /// bargain CUDA's `index_add_axis0_atomic` already makes; the alternative,
+    /// bargain CUDA's kernels make too; the alternative,
     /// scanning every index once per output row, costs `rows * indices`.
     #[allow(clippy::too_many_arguments)]
     fn accumulate(

@@ -740,7 +740,7 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
-    /// dtype, or on CUDA, which has no kernel for it.
+    /// dtype.
     pub fn sign(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Sign, self)?;
         Ok(autograd::record("sign", out, &[self], |_| {
@@ -753,7 +753,7 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
-    /// dtype, or on CUDA, which has no kernel for it.
+    /// dtype.
     pub fn recip(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Recip, self)?;
         let out_d = out.clone();
@@ -778,7 +778,7 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
-    /// dtype, or on CUDA, which has no kernel for it.
+    /// dtype.
     pub fn floor(&self) -> Result<Tensor> {
         let out = unary_forward(UnaryOp::Floor, self)?;
         Ok(autograd::record("floor", out, &[self], |_| {
@@ -839,13 +839,15 @@ impl Tensor {
     /// the sine NaN.
     ///
     /// The CPU rounds correctly, or nearly so. Metal is within four units in the
-    /// last place of `F32`, and WGPU within two on every driver. That holds for
-    /// angles of any size. Mind that the angle itself is rounded: next to `1e6` an
+    /// last place of `F32`, WGPU within two on every driver, and so is CUDA. That
+    /// holds for angles of any size, except on the CPU where Rust uses the GNU
+    /// toolchain on Windows: its `f64::sin` gets worse as the angle grows, and at
+    /// `1e30` even the first digit is wrong. Mind that the angle itself is rounded: next to `1e6` an
     /// `F32` is a multiple of `1/16`.
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
-    /// dtype, or on CUDA, which has no kernel for it.
+    /// dtype.
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};
@@ -894,7 +896,7 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
-    /// dtype, or on CUDA, which has no kernel for it.
+    /// dtype.
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};
@@ -940,7 +942,7 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::Unsupported`](crate::Error::Unsupported) on a non-float
-    /// dtype, or on CUDA, which has no kernel for it.
+    /// dtype.
     pub fn pow(&self, exponent: f64) -> Result<Tensor> {
         const OP: &str = "pow";
         if !self.dtype().is_float() {

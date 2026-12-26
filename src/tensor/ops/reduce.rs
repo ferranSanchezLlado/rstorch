@@ -1029,8 +1029,7 @@ impl Tensor {
     /// # Errors
     /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty
     /// axis (see the module docs), [`Error::Unsupported`] on a dtype without
-    /// arithmetic, on CUDA, which has no kernel for it, or for
-    /// [`I64`](crate::DType::I64) on WGPU.
+    /// arithmetic, or for [`I64`](crate::DType::I64) on WGPU.
     ///
     /// # Gradient
     /// `∂∏/∂xᵢ = ∏_{j≠i} xⱼ`, the leave-one-out product — finite everywhere,
@@ -1323,16 +1322,14 @@ impl Tensor {
     /// Composed from ops the engine already differentiates. The gradient of a
     /// line of zeros is zero, the subgradient `PyTorch` picks too.
     /// `p == 1` is [`abs`](Tensor::abs) + [`sum`](Tensor::sum) and `p == 2` is
-    /// [`mul`](Tensor::mul) + `sum` + a square root — both available
-    /// on every backend. Any other `p` goes through [`pow`](Tensor::pow),
-    /// which CUDA has no kernel for.
+    /// [`mul`](Tensor::mul) + `sum` + a square root. Any other `p` goes through
+    /// [`pow`](Tensor::pow).
     ///
     /// # Errors
     /// [`Error::InvalidAxis`] out of range, [`Error::InvalidArg`] on an empty
     /// axis or a `p` that is not finite and positive (there is no `p = ∞`
     /// spelling — use [`max`](Tensor::max) over [`abs`](Tensor::abs)),
-    /// [`Error::Unsupported`] on a non-float dtype, or — for a `p` other than
-    /// `1` or `2`, which route through [`pow`](Tensor::pow) — on CUDA.
+    /// [`Error::Unsupported`] on a non-float dtype.
     ///
     /// ```
     /// use rstorch::{Device, Tensor};
@@ -1384,10 +1381,8 @@ impl Tensor {
             });
         }
         require_non_empty(op, self, ax)?;
-        // `p == 1` and `p == 2` are almost every call, and neither needs
-        // `pow` — which CUDA has no kernel for, and would make `norm` unusable
-        // there for the two exponents people actually ask for.
-        // `x * x` is also a shorter and no less accurate route to `|x|²` than
+        // `p == 1` and `p == 2` are almost every call, and neither needs `pow`.
+        // `x * x` is a shorter and no less accurate route to `|x|²` than
         // an `abs` plus a `powf` round trip.
         let reduce_axis = |t: &Tensor| {
             if keepdim {
