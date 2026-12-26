@@ -234,6 +234,12 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   faster on an M4 Pro. Results differ from 1.0.0 in the last bits. Other GPUs
   keep the previous kernels.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
+- An operation on CUDA no longer copies its shapes to the device every time, which
+  took several times as long as launching the kernel: a small one costs 10 us instead
+  of 35 on a GTX 1080.
+- Matmul on CUDA is about 8x faster at 1024x1024 on a GTX 1080, where it reaches 3.4
+  TFLOP/s, and 2x to 10x from 256x256 up and for tall products. Every element is still
+  the sum of its terms in order, each added with one rounding.
 - WGPU records operations into batches and submits them together, instead of
   one submission per operation. A chain of 600 small operations runs about
   thirteen times faster.

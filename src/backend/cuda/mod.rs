@@ -32,8 +32,8 @@ const LINE_SEGMENT: usize = 1 << 20;
 /// each takes only a few. They take a few hundredths of a second on a GTX 1080, and
 /// up to 0.15 where every step misses the cache.
 const LOOP_WORK: usize = 1 << 28;
-/// The same for the tiled matmul, which shares what it reads: at most 0.06 seconds.
-const TILED_WORK: usize = 1 << 33;
+/// The same for the `gemm` kernel, which shares what it reads: at most 0.06 seconds.
+const GEMM_WORK: usize = 1 << 33;
 /// Most steps over the output images for one element of a convolution's weight
 /// gradient. These take ten times as long as those of the other loops.
 const WEIGHT_GRAD_SEGMENT: usize = 1 << 17;
@@ -846,25 +846,46 @@ fn matmul_plan(lhs: &Layout, rhs: &Layout) -> Result<MatmulPlan> {
     })
 }
 
-/// The grid of the tiled kernel, or `None` if the product has to take the other one.
-fn tiled_matmul_config(dtype: DType, plan: &MatmulPlan) -> Option<LaunchConfig> {
-    const MAX_GRID_X: u64 = i32::MAX as u64;
-    const MAX_GRID_YZ: u64 = 65_535;
+/// The threads across a block of the `gemm` kernels for `n` columns, and down one. A
+/// thread computes 8 by 8 outputs. Blocks of 64 by 128 outputs, or 64 by 64 of a
+/// narrow product, were the fastest or close to it for every shape on a GTX 1080.
+fn gemm_block(n: u64) -> (u64, u64) {
+    (if n > 64 { 16 } else { 8 }, 8)
+}
 
-    if dtype == DType::I64 {
-        return None;
-    }
-    let x = plan.params[2].div_ceil(16);
-    let y = plan.params[0].div_ceil(16);
-    let z = u64::try_from(plan.batches).ok()?;
-    if x == 0 || y == 0 || z == 0 || x > MAX_GRID_X || y > MAX_GRID_YZ || z > MAX_GRID_YZ {
+/// The grid of the `gemm` kernels for `layers` products of `m` by `n`, or `None` if it
+/// is too large.
+fn gemm_config(m: u64, n: u64, layers: u64) -> Option<LaunchConfig> {
+    const MAX_GRID: [u64; 3] = [i32::MAX as u64, 65_535, 65_535];
+
+    let (x, y) = gemm_block(n);
+    let grid = [n.div_ceil(8 * x), m.div_ceil(8 * y), layers];
+    if grid
+        .iter()
+        .zip(MAX_GRID)
+        .any(|(&size, max)| size == 0 || size > max)
+    {
         return None;
     }
     Some(LaunchConfig {
-        grid_dim: (x as u32, y as u32, z as u32),
-        block_dim: (16, 16, 1),
+        grid_dim: (grid[0] as u32, grid[1] as u32, grid[2] as u32),
+        block_dim: (x as u32, y as u32, 1),
         shared_mem_bytes: 0,
     })
+}
+
+/// How to launch the `gemm` kernel, or `None` if the product has to take the loops,
+/// which never depends on how deep one part of it is.
+fn matmul_config(dtype: DType, plan: &MatmulPlan) -> Option<LaunchConfig> {
+    let [m, _, n, ..] = plan.params;
+    // The kernel finds its way within an operand in 32 bits.
+    let k = plan.params[1].min(LINE_SEGMENT as u64);
+    let strides = [(m, 5), (k, 6), (k, 7), (n, 8)].map(|(size, at)| size * plan.params[at]);
+    let span = (strides[0] + strides[1]).max(strides[2] + strides[3]);
+    if dtype == DType::I64 || m.max(n).max(span) > i32::MAX as u64 {
+        return None;
+    }
+    gemm_config(m, n, plan.batches as u64)
 }
 
 fn conv_params(
@@ -1063,10 +1084,10 @@ impl CudaBackend {
         let p = upload_u64(&context, plan.params)?;
         let rank = plan.batch.len() as u32;
         let (len64, resume) = (plan.len as u64, u32::from(resume));
-        if let Some(config) = tiled_matmul_config(dtype, &plan) {
-            launch_configured!(&context, typed_name("matmul_tiled", dtype), config;
+        if let Some(config) = matmul_config(dtype, &plan) {
+            launch_configured!(&context, typed_name("gemm", dtype), config;
                 a.buffer.as_ref(), b.buffer.as_ref(), output,
-                &bd, &lbs, &rbs, &rank, &p, &len64, &resume
+                &bd, &lbs, &rbs, &rank, &p, &resume
             )
         } else {
             launch!(&context, typed_name("matmul", dtype), plan.len;
@@ -2082,8 +2103,8 @@ impl BackendOps for CudaBackend {
             return Err(unsupported("matmul", lhs));
         }
         let plan = matmul_plan(lhs.layout(), rhs.layout())?;
-        let work = if tiled_matmul_config(dtype, &plan).is_some() {
-            TILED_WORK
+        let work = if matmul_config(dtype, &plan).is_some() {
+            GEMM_WORK
         } else {
             LOOP_WORK
         };

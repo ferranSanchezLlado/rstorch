@@ -59,7 +59,7 @@ fn required_backend_table_matches_cpu() {
 #[test]
 fn generated_cases_match_cpu_and_reach_every_kernel() {
     let Some(_lane) = hardware_lane() else { return };
-    let huge = "only runs past 65535 batches or tile rows";
+    let huge = "only runs past 65535 batches or rows of blocks";
     let excused = [("matmul_f16", huge), ("matmul_f32", huge)];
     let declared = coverage::declared(PTX, ".entry", " ");
     let cuda = CudaBackend { ordinal: 0 };

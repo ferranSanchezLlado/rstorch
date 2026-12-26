@@ -160,17 +160,136 @@ NUMERIC_KERNELS(__half,float,f16,to_f32,from_f16,FLOAT_ADD,FLOAT_SUB,FLOAT_MUL,F
 NUMERIC_KERNELS(float,float,f32,to_f32,from_f32,FLOAT_ADD,FLOAT_SUB,FLOAT_MUL,FLOAT_DIV)
 NUMERIC_KERNELS(i64,i64,i64,to_i64,from_i64,INT_ADD,INT_SUB,INT_MUL,INT_DIV)
 
-#define MATMUL_TILE 16
-#define TILED_MATMUL(TYPE, NAME, TO, FROM) \
-extern "C" __global__ void matmul_tiled_##NAME(const TYPE* lhs,const TYPE* rhs,TYPE* out,const u64* bd,const u64* lbs,const u64* rbs,u32 br,const u64* p,u64 len,u32 resume){ \
- __shared__ float lt[MATMUL_TILE][MATMUL_TILE];__shared__ float rt[MATMUL_TILE][MATMUL_TILE]; \
- u64 m=p[0],k=p[1],n=p[2],batch=blockIdx.z,row=(u64)blockIdx.y*MATMUL_TILE+threadIdx.y,col=(u64)blockIdx.x*MATMUL_TILE+threadIdx.x,li=p[3],ri=p[4],b=batch; \
- for(u32 a=br;a>0;--a){u64 dim=bd[a-1],c=dim==0?0:b%dim;if(dim)b/=dim;li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
- u64 index=(batch*m+row)*n+col;bool inside=row<m&&col<n&&index<len;float acc=resume&&inside?TO(out[index]):0.0f;for(u64 tile=0;tile<k;tile+=MATMUL_TILE){u64 lq=tile+threadIdx.x,rq=tile+threadIdx.y;lt[threadIdx.y][threadIdx.x]=(row<m&&lq<k)?TO(lhs[li+row*p[5]+lq*p[6]]):0.0f;rt[threadIdx.y][threadIdx.x]=(rq<k&&col<n)?TO(rhs[ri+rq*p[7]+col*p[8]]):0.0f;__syncthreads();for(u32 q=0;q<MATMUL_TILE;q++)acc+=lt[threadIdx.y][q]*rt[q][threadIdx.x];__syncthreads();} \
- if(inside)out[index]=FROM(acc); \
+// The matrix product under matmul and convolution: `out = lhs @ rhs`, `m` by `k` by
+// `n`, one after another for every layer of the grid.
+//
+// Every thread computes GEMM_EDGE by GEMM_EDGE neighbouring outputs, whose sums stay
+// in its registers. A block of threads shares GEMM_DEPTH columns of `lhs` and rows
+// of `rhs` at a time, which they pack into shared memory. That is where strides, F16
+// and the ragged edges (packed as zeros) are dealt with, and it makes for one read of
+// shared memory for every four multiply-adds, which is what a GPU of this kind can do
+// at once. A block is 8 by 8 or 8 by 16 threads: the more it computes the more it
+// shares, but its registers have to leave room for two others on the same GPU core.
+//
+// Terms are added in order of their depth, each with one rounding, starting from what
+// `out` holds if `resume` is set. So a result does not depend on the size of a block,
+// nor on how often a deep product was cut at a multiple of GEMM_DEPTH.
+#define GEMM_DEPTH 16
+#define GEMM_EDGE 8
+#define GEMM_SPAN 128
+static __device__ __forceinline__ void narrow(__half* to, float v) { *to = from_f16(v); }
+static __device__ __forceinline__ void narrow(float* to, float v) { *to = v; }
+
+// What a thread is to pack of one operand. A tile is `size` rows of `lhs`, or columns
+// of `rhs`, by GEMM_DEPTH; the thread takes element `line`, `depth` and those that
+// follow by `line_step` and `depth_step`, `count` in all, which is 8 or 16. There are
+// as many threads as `size` or twice that, so one of the steps is zero.
+// With `along` the threads of a warp are neighbours in depth, and otherwise on
+// neighbouring lines, whichever lie next to each other in memory.
+struct Share {
+    u32 line, depth, line_step, depth_step, count;
+    __device__ __forceinline__ Share(bool along, u32 size) {
+        const u32 threads = blockDim.x * blockDim.y, thread = threadIdx.y * blockDim.x + threadIdx.x;
+        const u32 shift = 31 - __clz(size);
+        line = along ? thread / GEMM_DEPTH : thread & (size - 1);
+        depth = along ? thread % GEMM_DEPTH : thread >> shift;
+        line_step = along ? threads / GEMM_DEPTH : 0;
+        depth_step = along ? 0 : threads >> shift;
+        count = size * GEMM_DEPTH / threads;
+    }
+};
+
+// Packs `share` of a tile of an operand that is dense or strided: `from[at]` is the
+// first element, the others follow by `step`, and only `inside` of them exist. The
+// rest are zeros, for which reading the first element of the operand saves a branch.
+// All reads are under way before the first is waited for.
+template <typename TYPE>
+static __device__ __forceinline__ void pack(float* tile, const Share& share, const TYPE* from, u32 at, u32 step, u32 inside) {
+    u32 slot = share.depth * GEMM_SPAN + share.line;
+    const u32 slot_step = share.depth_step * GEMM_SPAN + share.line_step;
+    for (u32 done = 0; done < share.count; done += 8) {
+        float value[8];
+#pragma unroll
+        for (u32 i = 0; i < 8; ++i) {
+            const float v = to_f32(from[done + i < inside ? at : 0]);
+            value[i] = done + i < inside ? v : 0.0f;
+            at += step;
+        }
+#pragma unroll
+        for (u32 i = 0; i < 8; ++i) {
+            tile[slot] = value[i];
+            slot += slot_step;
+        }
+    }
 }
-TILED_MATMUL(__half,f16,to_f32,from_f16)
-TILED_MATMUL(float,f32,to_f32,from_f32)
+
+// How many elements of `share` come before the ends of the operand, `lines` and
+// `depths` away from the tile.
+static __device__ __forceinline__ u32 inside(const Share& share, u32 lines, u32 depths) {
+    if (share.line >= lines || share.depth >= depths) return 0;
+    return share.line_step ? (lines - share.line + share.line_step - 1) / share.line_step
+                           : (depths - share.depth + share.depth_step - 1) / share.depth_step;
+}
+
+template <typename Factors, typename OUT>
+static __device__ __forceinline__ void gemm(Factors& factors, OUT* out, u32 m, u32 k, u32 n, u32 col, u64 layer, bool resume) {
+    __shared__ float4 left[GEMM_DEPTH][GEMM_SPAN / 4], right[GEMM_DEPTH][GEMM_SPAN / 4];
+    const u32 row = blockIdx.y * blockDim.y * GEMM_EDGE;
+    const u32 top = row + threadIdx.y * GEMM_EDGE, first = col + threadIdx.x * GEMM_EDGE;
+    const u32 up = threadIdx.y * (GEMM_EDGE / 4), across = threadIdx.x * (GEMM_EDGE / 4);
+    OUT* const at = out + (layer * m + top) * n + first;
+    float sum[GEMM_EDGE][GEMM_EDGE];
+#pragma unroll
+    for (u32 i = 0; i < GEMM_EDGE; ++i)
+#pragma unroll
+        for (u32 j = 0; j < GEMM_EDGE; ++j)
+            sum[i][j] = resume && top + i < m && first + j < n ? to_f32(at[(u64)i * n + j]) : 0.0f;
+    for (u32 q = 0; q < k; q += GEMM_DEPTH) {
+        factors.pack_tiles((float*)left, (float*)right, row, m, q, k, col, n);
+        __syncthreads();
+#pragma unroll 4
+        for (u32 d = 0; d < GEMM_DEPTH; ++d) {
+            const float4 a0 = left[d][up], a1 = left[d][up + 1], b0 = right[d][across], b1 = right[d][across + 1];
+            const float a[GEMM_EDGE] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float b[GEMM_EDGE] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+            for (u32 i = 0; i < GEMM_EDGE; ++i)
+#pragma unroll
+                for (u32 j = 0; j < GEMM_EDGE; ++j) sum[i][j] = fmaf(a[i], b[j], sum[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (u32 i = 0; i < GEMM_EDGE; ++i)
+#pragma unroll
+        for (u32 j = 0; j < GEMM_EDGE; ++j)
+            if (top + i < m && first + j < n) narrow(at + (u64)i * n + j, sum[i][j]);
+}
+
+// The factors of a matmul, as they lie in memory.
+template <typename TYPE>
+struct Matrices {
+    const TYPE *lhs, *rhs;
+    u32 lhs_row, lhs_depth, rhs_depth, rhs_col;
+    Share lhs_share, rhs_share;
+    __device__ __forceinline__ Matrices(const TYPE* a, const TYPE* b, const u64* p)
+        : lhs(a), rhs(b), lhs_row(p[5]), lhs_depth(p[6]), rhs_depth(p[7]), rhs_col(p[8]),
+          lhs_share(lhs_depth == 1, blockDim.y * GEMM_EDGE), rhs_share(rhs_col != 1, blockDim.x * GEMM_EDGE) {}
+    __device__ __forceinline__ void pack_tiles(float* left, float* right, u32 row, u32 m, u32 q, u32 k, u32 col, u32 n) const {
+        pack(left, lhs_share, lhs, (row + lhs_share.line) * lhs_row + (q + lhs_share.depth) * lhs_depth,
+             lhs_share.line_step * lhs_row + lhs_share.depth_step * lhs_depth, inside(lhs_share, m - min(m, row), k - q));
+        pack(right, rhs_share, rhs, (col + rhs_share.line) * rhs_col + (q + rhs_share.depth) * rhs_depth,
+             rhs_share.line_step * rhs_col + rhs_share.depth_step * rhs_depth, inside(rhs_share, n - min(n, col), k - q));
+    }
+};
+#define GEMM_KERNEL(TYPE, NAME) \
+extern "C" __global__ void gemm_##NAME(const TYPE* lhs,const TYPE* rhs,TYPE* out,const u64* bd,const u64* lbs,const u64* rbs,u32 br,const u64* p,u32 resume){ \
+ u64 li=p[3],ri=p[4],b=blockIdx.z;for(u32 a=br;a>0;--a){u64 dim=bd[a-1],c=b%dim;b/=dim;li+=c*lbs[a-1];ri+=c*rbs[a-1];} \
+ Matrices<TYPE> factors(lhs+li,rhs+ri,p); \
+ gemm(factors,out,(u32)p[0],(u32)p[1],(u32)p[2],blockIdx.x*blockDim.x*GEMM_EDGE,blockIdx.z,resume!=0); \
+}
+GEMM_KERNEL(__half,f16)
+GEMM_KERNEL(float,f32)
 
 extern "C" __global__ void compare_bool(const u8* lhs,const u8* rhs,u8* out,const u64* ld,const u64* ls,u32 lr,u64 lo,const u64* rd,const u64* rs,u32 rr,u64 ro,u64 len,u32 op,u32 contiguous){
  u64 gid=global_id();if(gid>=len)return;u8 a=lhs[contiguous?gid:view_offset(gid,ld,ls,lr,lo)],b=rhs[contiguous?gid:view_offset(gid,rd,rs,rr,ro)];bool v;switch(op){case 0:v=a==b;break;case 1:v=a!=b;break;case 2:v=a<b;break;case 3:v=a<=b;break;case 4:v=a>b;break;default:v=a>=b;}out[gid]=(u8)v;
