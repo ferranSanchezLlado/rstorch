@@ -141,7 +141,7 @@ fn row_kernels_match_cpu_however_they_are_scheduled() {
                 }
             }
         }
-        let module = context._raw.load_module(Ptx::from_src(source)).unwrap();
+        let module = context.raw.load_module(Ptx::from_src(source)).unwrap();
         for kernel in &row_kernels {
             let function = module.load_function(name_of(kernel)).unwrap();
             lock_cache(&context.functions).insert(name_of(kernel).to_owned(), function);

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, DriverError,
-    LaunchArgs, LaunchConfig, PushKernelArg,
+    LaunchArgs, LaunchConfig, PushKernelArg, sys,
 };
 use cudarc::nvrtc::Ptx;
 
@@ -51,7 +51,7 @@ type ContextResult = std::result::Result<Arc<Context>, String>;
 
 struct Context {
     ordinal: usize,
-    _raw: Arc<CudaContext>,
+    raw: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     module: Arc<CudaModule>,
     functions: Mutex<HashMap<String, CudaFunction>>,
@@ -308,13 +308,14 @@ fn create_context(ordinal: usize) -> ContextResult {
             )
         })?
         .map_err(|error| error.to_string())?;
+    keep_memory(&raw).map_err(|error| error.to_string())?;
     let stream = raw.default_stream();
     let module = raw
         .load_module(Ptx::from_src(PTX))
         .map_err(|error| format!("failed to load kernels.ptx: {error}"))?;
     Ok(Arc::new(Context {
         ordinal,
-        _raw: raw,
+        raw,
         stream,
         module,
         functions: Mutex::new(HashMap::new()),
@@ -368,7 +369,49 @@ fn byte_len(op: &'static str, dtype: DType, len: usize) -> Result<usize> {
 fn allocate_raw(context: &Context, dtype: DType, len: usize) -> Result<CudaSlice<u8>> {
     let bytes = byte_len("cuda_allocate", dtype, len)?;
     // SAFETY: every byte is initialized by a host copy or a kernel before it is read.
-    unsafe { context.stream.alloc(bytes) }.map_err(|error| backend_error("cuda_allocate", error))
+    let allocate = || unsafe { context.stream.alloc(bytes) };
+    allocate()
+        .or_else(|_| {
+            // What was freed may be in pieces that are too small, or still in use.
+            context.stream.synchronize()?;
+            if let Some(pool) = memory_pool(&context.raw) {
+                // SAFETY: the pool belongs to the device for as long as the process runs.
+                unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()?;
+            }
+            allocate()
+        })
+        .map_err(|error| backend_error("cuda_allocate", error))
+}
+
+/// Part of the memory of a device that stays with this process once it was used, as a
+/// divisor.
+///
+/// The driver would otherwise give all of it back to the system whenever the host
+/// waits for the device, and a training step that reads its loss got the same memory
+/// again for 1.6 ms, or 17 if the buffers were large.
+const KEPT_MEMORY: usize = 8;
+
+/// The pool that `CudaStream::alloc` takes its memory from, if the device has any.
+fn memory_pool(raw: &CudaContext) -> Option<sys::CUmemoryPool> {
+    if !raw.has_async_alloc() {
+        return None;
+    }
+    let mut pool = std::ptr::null_mut();
+    // SAFETY: the pointer is valid for the write, and the device exists.
+    unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, raw.cu_device()) }
+        .result()
+        .ok()?;
+    Some(pool)
+}
+
+fn keep_memory(raw: &CudaContext) -> std::result::Result<(), DriverError> {
+    let Some(pool) = memory_pool(raw) else {
+        return Ok(());
+    };
+    let mut bytes = (raw.total_mem()? / KEPT_MEMORY) as u64;
+    let attribute = sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD;
+    // SAFETY: this attribute is read from a `u64`.
+    unsafe { sys::cuMemPoolSetAttribute(pool, attribute, (&raw mut bytes).cast()) }.result()
 }
 
 /// The storage of a result computed from `inputs`, in operand order.
