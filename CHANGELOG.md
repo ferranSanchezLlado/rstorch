@@ -141,8 +141,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   return zero; their docs say when.
 - `Tensor::sin`, `cos`, `expm1`, `log1p`, `logsumexp` and `logsumexp_keepdim`, on
   every device. The typed tensors have the first four too.
-- `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round` and `erf` on CUDA, and
-  with them `norm` for every `p`. Only `sort` and `topk` are still missing there.
+- `pow`, `prod`, `sign`, `recip`, `floor`, `ceil`, `round`, `erf`, `sort` and `topk`
+  on CUDA, and with them `norm` for every `p`.
 - `nn::init::trunc_normal` and `nn::init::orthogonal`.
 - `persist::TrainState` saves a training run and continues it exactly: model,
   optimizer (`Sgd`, `Adam`, or your own through `persist::OptimizerState`),
@@ -234,9 +234,14 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   faster on an M4 Pro. Results differ from 1.0.0 in the last bits. Other GPUs
   keep the previous kernels.
 - Strided and broadcast elementwise kernels on Metal are about 4-6x faster.
-- An operation on CUDA no longer copies its shapes to the device every time, which
-  took several times as long as launching the kernel: a small one costs 10 us instead
-  of 35 on a GTX 1080.
+- An operation on CUDA no longer copies its shapes to the device every time, and
+  buffers are reused without asking the driver: a small one costs 7 us instead of 40
+  on a GTX 1080, of which launching the kernel is 5. For that the process keeps up to
+  a quarter of the device's memory once it has used it, and gives it up before an
+  allocation fails.
+- The optimizer steps on CUDA no longer copy parameters, gradients and moments that
+  are dense, a third of all launches of a training step. Broadcast and strided
+  operands, softmax, `LayerNorm` and its gradient are faster too.
 - Matmul on CUDA is about 8x faster at 1024x1024 on a GTX 1080, where it reaches 3.4
   TFLOP/s, and 2x to 10x from 256x256 up and for tall products. Every element is still
   the sum of its terms in order, each added with one rounding.

@@ -168,8 +168,8 @@ compute and lossless I64/Bool storage on compute-capability 6.0 or newer. WGPU
 supports F32 compute, optional native F16 when the adapter advertises
 `SHADER_F16`, exact I64 elementwise arithmetic and comparisons, and lossless
 I64/Bool storage. Individual operations can support fewer dtype combinations
-and return `Error::Unsupported` for the rest. CUDA and WGPU have no kernels for
-`sort` and `topk`. Higher-order derivatives work on every device, except through
+and return `Error::Unsupported` for the rest. WGPU has no kernels for `sort`
+and `topk`. Higher-order derivatives work on every device, except through
 `prod`, which needs its operand on the CPU for them.
 
 Metal and CUDA accumulate the gradients of repeated indices with unordered atomic
@@ -212,14 +212,15 @@ have to be restored then. To keep a bad batch from updating them, call
 forward pass updates, such as `BatchNorm2d`'s, are affected even so.
 
 When a buffer cannot be allocated, the call that needed it returns an
-`Error::Backend` and the device can still be used. Metal can also run out of
-memory while it computes, which fails the results it was computing. On WGPU a
-lost device is permanent, and so is any other error that wgpu reports, including
-running out of memory anywhere else: every later call on that device fails.
-Waiting longer than a minute is an error that can be retried. wgpu does not report
-every failed command, so on this backend one can go unnoticed. With
-`panic = "abort"`, losing a WGPU device aborts the process, because wgpu itself
-panics.
+`Error::Backend` and the device can still be used. Before that, CUDA gives up the
+memory it keeps for reuse, which is a quarter of the device's at most. Metal can
+also run out of memory while it computes, which fails the results it was
+computing. On WGPU a lost device is permanent, and so is any other error that wgpu
+reports, including running out of memory anywhere else: every later call on that
+device fails. Waiting longer than a minute is an error that can be retried. wgpu
+does not report every failed command, so on this backend one can go unnoticed.
+With `panic = "abort"`, losing a WGPU device aborts the process, because wgpu
+itself panics.
 
 Long loops are split into submissions, so that a driver does not kill them: of an
 estimated tenth of a second on an Apple M4 Pro, and on CUDA of up to two tenths on a
