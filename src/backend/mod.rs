@@ -712,9 +712,15 @@ pub(crate) fn for_each_test_device(test: impl Fn(Device)) {
     test,
     any(
         all(feature = "metal", target_os = "macos"),
+        all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
         all(feature = "wgpu", not(target_arch = "wasm32"))
     )
 ))]
+// CUDA only takes the ordinals.
+#[cfg_attr(
+    not(any(all(feature = "metal", target_os = "macos"), feature = "wgpu")),
+    allow(dead_code)
+)]
 pub(crate) mod faults {
     use std::sync::Mutex;
 

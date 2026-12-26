@@ -539,63 +539,18 @@ fn judge(device: Device, case: &Case, candidate_result: Result<Vec<CpuStorage>>)
     }
 }
 
-/// The ops no CUDA kernel exists for.
-///
-/// Not a contract and not a capability declaration: a hole, written down.
-/// CUDA implements none of these and returns [`Error::Unsupported`], so every
-/// row naming one would otherwise land in `Report::skipped` and fail its lane
-/// test, which requires that set to be empty. Metal and WGPU have most of them
-/// and state what they lack in their own arms.
-///
-/// This list *is* the record of that hole — it is the only place the crate
-/// admits it, so it is deliberately one explicit list of named variants rather
-/// than arms scattered through [`expected_unsupported`] or folded into the
-/// common-contract tier, where it would read as a rule instead of a debt.
-/// Nothing here is out of scope for an accelerator; every entry is a kernel
-/// nobody has written yet.
-///
-/// **An entry must be deleted the moment its kernel lands.** That deletion is
-/// the promotion gate: it is what starts the row being compared against the
-/// CPU reference for real. An entry left behind after the kernel exists goes
-/// on silently excusing a kernel that could be checked.
-fn has_no_accelerator_kernel(call: &Call) -> bool {
-    matches!(
-        call,
-        Call::Binary(BinaryOp::Pow)
-            | Call::BinaryScalar(BinaryOp::Pow, _)
-            | Call::Unary(
-                UnaryOp::Sign
-                    | UnaryOp::Recip
-                    | UnaryOp::Floor
-                    | UnaryOp::Ceil
-                    | UnaryOp::Round
-                    | UnaryOp::Erf
-                    | UnaryOp::Softplus
-                    | UnaryOp::Expm1
-                    | UnaryOp::Log1p
-                    | UnaryOp::Sin
-                    | UnaryOp::Cos
-            )
-            | Call::Reduce(ReduceOp::Prod, _)
-            | Call::ArgSort { .. }
-    )
-}
-
 /// Whether a declined case is *declared* out of contract rather than a hole.
 ///
-/// Three tiers, and the distinction matters. The first is the **common**
+/// Two tiers, and the distinction matters. The first is the **common**
 /// backend contract — combinations the op enums themselves put out of scope,
 /// which every backend including the CPU reference declines, so the row exists
-/// to prove the decline is loud and universal. The second is the
-/// **accelerator gap** of [`has_no_accelerator_kernel`], which is the one tier
-/// that *is* a hole rather than a rule, and is written as a single named list
-/// for exactly that reason. The third is a **per-backend** capability
-/// declaration (Metal has no BF16 and no F64 storage at all).
+/// to prove the decline is loud and universal. The second is a **per-backend**
+/// capability declaration (Metal has no BF16 and no F64 storage at all).
 ///
-/// Outside that middle tier, nothing here may name a combination one backend
-/// implements and another merely has not got round to: that is the entry that
-/// would silently excuse a real gap, so every arm below is justified by a rule
-/// stated in [`crate::backend`] or in the kernel module that enforces it.
+/// Only the sort, which CUDA and WGPU lack, is a hole rather than a rule. Any
+/// other entry for something one backend implements and another merely has not got
+/// round to would silently excuse a real gap, so every arm below is justified by a
+/// rule stated in [`crate::backend`] or in the kernel module that enforces it.
 fn expected_unsupported(device: Device, case: &Case) -> bool {
     let input_dtype = case.operands.first().map(|operand| operand.host.dtype());
     // Left un-nested on purpose: each top-level `|` group below is one rule
@@ -660,48 +615,33 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     if matches!(device, Device::Wgpu(_)) {
         return !wgpu_supports(device, case);
     }
-    // Metal has a kernel for all of tier two but the one the op layer composes on
-    // accelerators; beyond that only its dtype rule applies.
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    if matches!(device, Device::Metal(_)) {
-        return matches!(case.call, Call::Unary(UnaryOp::Softplus))
-            || case
-                .operands
-                .iter()
-                .any(|operand| matches!(operand.host.dtype(), DType::BF16 | DType::F64))
-            || matches!(
-                case.call,
-                Call::Full {
-                    dtype: DType::BF16 | DType::F64,
-                    ..
-                } | Call::Cast(DType::BF16 | DType::F64)
-            );
+    if matches!(device, Device::Cpu) {
+        return false;
     }
-    // Tier two. Gated on the candidate being an accelerator: the CPU reference
-    // implements every one of these, so the self-check must keep comparing
-    // them for real and would go blind the moment this list covered it too.
-    if !matches!(device, Device::Cpu) && has_no_accelerator_kernel(&case.call) {
+    // Metal and CUDA have no storage for two of the dtypes, and the op layer
+    // composes softplus for them.
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    if matches!(
+        (device, &case.call),
+        (Device::Cuda(_), Call::ArgSort { .. })
+    ) {
         return true;
     }
-    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    if matches!(device, Device::Cuda(_)) {
-        return case
+    matches!(case.call, Call::Unary(UnaryOp::Softplus))
+        || case
             .operands
             .iter()
             .any(|operand| matches!(operand.host.dtype(), DType::BF16 | DType::F64))
-            || matches!(
-                case.call,
-                Call::Full {
-                    dtype: DType::BF16 | DType::F64,
-                    ..
-                } | Call::Cast(DType::BF16 | DType::F64)
-            );
-    }
-    false
+        || matches!(
+            case.call,
+            Call::Full {
+                dtype: DType::BF16 | DType::F64,
+                ..
+            } | Call::Cast(DType::BF16 | DType::F64)
+        )
 }
 
-/// WGPU's capability declaration. It answers for the ops in
-/// [`has_no_accelerator_kernel`] too: it lacks only the sort and the unary
+/// WGPU's capability declaration. Of the ops, it lacks only the sort and the unary
 /// the op layer composes.
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 fn wgpu_supports(device: Device, case: &Case) -> bool {
