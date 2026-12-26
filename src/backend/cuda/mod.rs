@@ -25,6 +25,8 @@ use crate::storage::{CpuStorage, Storage};
 
 const PTX: &str = include_str!("kernels.ptx");
 const THREADS: u32 = 256;
+/// From this many elements on, several threads share a row of softmax or `LayerNorm`.
+const PARALLEL_WIDTH: usize = 32;
 /// Most steps of an in-order loop one launch runs for one output element. They wait
 /// for each other on a single thread, or a single block, so this many take 0.05 to
 /// 0.17 seconds on a GTX 1080. Windows resets a display driver that is busy for two.
@@ -529,21 +531,17 @@ fn launch_config(op: &'static str, len: usize) -> Result<LaunchConfig> {
     })
 }
 
-/// A block for every row of `width` elements, with no more threads than those.
-fn row_parallel_config(op: &'static str, rows: usize, width: usize) -> Result<LaunchConfig> {
-    let rows = u32::try_from(rows)
-        .ok()
-        .filter(|&value| value <= i32::MAX as u32)
-        .ok_or_else(|| Error::InvalidArg {
-            op,
-            msg: format!("CUDA grid requires {rows} row blocks, exceeding the grid-x limit"),
-        })?;
-    let threads = width.next_power_of_two().clamp(32, THREADS as usize) as u32;
-    Ok(LaunchConfig {
-        grid_dim: (rows, 1, 1),
-        block_dim: (threads, 1, 1),
-        shared_mem_bytes: 0,
-    })
+/// How to launch the `parallel` kernels for `rows` of `width` elements, and how many
+/// threads share a row: a warp or, for a long one, a block.
+fn row_parallel_config(op: &'static str, rows: usize, width: usize) -> Result<(LaunchConfig, u32)> {
+    const WARP: u32 = 32;
+    let (blocks, lanes) = if width <= THREADS as usize {
+        (rows.div_ceil((THREADS / WARP) as usize), WARP)
+    } else {
+        (rows, THREADS)
+    };
+    let config = launch_config(op, blocks.saturating_mul(THREADS as usize))?;
+    Ok((config, lanes))
 }
 
 macro_rules! launch_configured {
@@ -1116,9 +1114,10 @@ impl CudaBackend {
         };
         if !runs_in_order(op, x.dtype()) && x.layout().dims()[axis] >= 64 && len != 0 {
             let kernel = typed_name("reduce_parallel", x.dtype());
-            launch_configured!(&context, kernel, row_parallel_config("cuda_launch", len, x.layout().dims()[axis])?;
+            let (config, lanes) = row_parallel_config("cuda_launch", len, x.layout().dims()[axis])?;
+            launch_configured!(&context, kernel, config;
                 input.buffer.as_ref(), output, &layout.dims, &layout.strides,
-                &layout.rank, &layout.offset, &len64, &axis32, &code
+                &layout.rank, &layout.offset, &len64, &axis32, &code, &lanes
             )
         } else {
             let resume = u32::from(resume);
@@ -1671,7 +1670,7 @@ impl CudaBackend {
             let rows64 = rows as u64;
             let width64 = width as u64;
             let mut output = allocate_raw(&context, grad.dtype(), grad.layout().num_elements())?;
-            let parallel = width >= 64;
+            let parallel = width >= PARALLEL_WIDTH;
             let kernel = typed_name(
                 if parallel {
                     "layer_norm_backward_parallel"
@@ -1681,11 +1680,12 @@ impl CudaBackend {
                 grad.dtype(),
             );
             if parallel && rows != 0 {
-                launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows, width)?;
+                let (config, lanes) = row_parallel_config("cuda_launch", rows, width)?;
+                launch_configured!(&context, kernel, config;
                     g.buffer.as_ref(), h.buffer.as_ref(), i.buffer.as_ref(), w.buffer.as_ref(),
                     &mut output, &gl.dims, &gl.strides, &gl.rank, &gl.offset,
                     &hl.dims, &hl.strides, &hl.rank, &hl.offset,
-                    &il.dims, &il.strides, &il.rank, &il.offset, &ws, &wo, &rows64, &width64
+                    &il.dims, &il.strides, &il.rank, &il.offset, &ws, &wo, &rows64, &width64, &lanes
                 )?;
             } else {
                 launch!(&context, kernel, rows;
@@ -1774,7 +1774,7 @@ impl CudaBackend {
         let mut output = allocate_raw(&context, dtype, len)?;
         let mut xhat = allocate_raw(&context, DType::F32, if save { len } else { 1 })?;
         let mut invout = allocate_raw(&context, DType::F32, if save { rows } else { 1 })?;
-        let parallel = width >= 64;
+        let parallel = width >= PARALLEL_WIDTH;
         let kernel = typed_name(
             if parallel {
                 "layer_norm_parallel"
@@ -1784,10 +1784,11 @@ impl CudaBackend {
             dtype,
         );
         if parallel && rows != 0 {
-            launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows, width)?;
+            let (config, lanes) = row_parallel_config("cuda_launch", rows, width)?;
+            launch_configured!(&context, kernel, config;
                 xv.buffer.as_ref(), wv.buffer.as_ref(), bv.buffer.as_ref(), &mut output,
                 &mut xhat, &mut invout, &xl.dims, &xl.strides, &xl.rank, &xl.offset,
-                &ws, &wo, &bs, &bo, &rows64, &width64, &eps, &save32
+                &ws, &wo, &bs, &bo, &rows64, &width64, &eps, &save32, &lanes
             )?;
         } else {
             launch!(&context, kernel, rows;
@@ -2685,7 +2686,7 @@ impl BackendOps for CudaBackend {
                     allocate_raw(&context, input.dtype(), input.layout().num_elements())?;
                 let rows64 = rows as u64;
                 let width64 = width as u64;
-                let parallel = width >= 64;
+                let parallel = width >= PARALLEL_WIDTH;
                 let kernel = typed_name(
                     if parallel {
                         "softmax_parallel"
@@ -2695,9 +2696,10 @@ impl BackendOps for CudaBackend {
                     input.dtype(),
                 );
                 if parallel && rows != 0 {
-                    launch_configured!(&context, kernel, row_parallel_config("cuda_launch", rows, width)?;
+                    let (config, lanes) = row_parallel_config("cuda_launch", rows, width)?;
+                    launch_configured!(&context, kernel, config;
                         x.buffer.as_ref(), &mut output, &layout.dims, &layout.strides,
-                        &layout.rank, &layout.offset, &rows64, &width64
+                        &layout.rank, &layout.offset, &rows64, &width64, &lanes
                     )?;
                 } else {
                     launch!(&context, kernel, rows;
