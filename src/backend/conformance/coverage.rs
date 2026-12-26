@@ -101,6 +101,21 @@ mod tests {
         assert_eq!(declared(ptx, ".entry", " "), set(&["add_f16", "last"]));
     }
 
+    /// The CUDA kernels ship compiled, so an edit of their source alone changes
+    /// nothing. `tools/cuda-ptx` says how to rebuild them.
+    #[test]
+    fn the_ptx_is_built_from_the_kernels() {
+        let source = include_bytes!("../cuda/kernels.cu");
+        let hash = source
+            .iter()
+            .filter(|&&byte| byte != b'\r')
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        let built_from = include_str!("../cuda/kernels.ptx").lines().next();
+        assert_eq!(built_from, Some(&*format!("// kernels.cu {hash:016x}")));
+    }
+
     #[test]
     fn only_dispatches_inside_the_run_are_recorded() {
         note(|| unreachable!("nothing is recording"));
