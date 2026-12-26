@@ -1418,7 +1418,7 @@ fn a_failed_operand_fails_every_operation_on_cuda() {
     use crate::backend::cuda::tests::{SPOILED, hardware_lane};
     if let Some(_lane) = hardware_lane() {
         let _ = SPOILED.synchronize();
-        a_failed_operand_fails_the_result(SPOILED, &["sort", "topk"]);
+        a_failed_operand_fails_the_result(SPOILED, &[]);
     }
 }
 
@@ -1442,7 +1442,7 @@ fn metal_matches_the_cpu() {
 #[test]
 fn cuda_matches_the_cpu() {
     if let Some(_lane) = crate::backend::cuda::tests::hardware_lane() {
-        matches_the_cpu(Device::Cuda(0), &[1.0, 300.0], &["sort", "topk"]);
+        matches_the_cpu(Device::Cuda(0), &[1.0, 300.0], &[]);
     }
 }
 

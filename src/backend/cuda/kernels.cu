@@ -415,6 +415,58 @@ extern "C" __global__ void scatter_add_last_##NAME(const i64* idx,const TYPE* sr
 ATOMIC_INDEX_KERNELS(float,f32)
 ATOMIC_INDEX_KERNELS(i64,i64)
 
+// One pass of a bottom-up merge sort over positions along `axis`: sorted runs
+// of `width` become sorted runs of twice that. Every element finds its own rank
+// in the sibling run by binary search, so a pass is one thread per element with
+// no barriers and any axis length. Ties keep the left run first, which is what
+// makes the sort stable. NaN orders above every number. A launch computes `count`
+// elements from `begin` on.
+struct SortParams { u64 offset, stride; u32 axis_len, out_stride, rank, axis, width, descending; };
+// An integer that orders like the float.
+static __device__ __forceinline__ int sort_key(float v) {
+    const int bits = __float_as_int(v), size = bits & 0x7fffffff;
+    if (size > 0x7f800000) return 0x7fffffff;
+    return bits < 0 ? -size : size;
+}
+static __device__ __forceinline__ int sort_key(__half v) { return sort_key(to_f32(v)); }
+static __device__ __forceinline__ i64 sort_key(i64 v) { return v; }
+
+template <typename KEY, typename TYPE>
+static __device__ __forceinline__ void sort_pass(const TYPE* x, const i64* from, i64* to, const u64* dims, const u64* strides, const SortParams& p, u32 id) {
+    u32 rest = id, pos = 0;
+    u64 base = p.offset;
+    for (u32 a = p.rank; a > 0; --a) {
+        const u32 dim = (u32)dims[a - 1], quotient = rest / dim, c = rest - quotient * dim;
+        rest = quotient;
+        if (a - 1 == p.axis) pos = c; else base += c * strides[a - 1];
+    }
+    const u32 line = id - pos * p.out_stride, n = p.axis_len;
+    const u32 start = pos & ~(2 * p.width - 1), mid = n - start < p.width ? n : start + p.width;
+    const u32 end = n - mid < p.width ? n : mid + p.width;
+    const bool left = pos < mid;
+    u32 lo = left ? mid : start, hi = left ? end : mid;
+    const u32 first = lo;
+    // The first pass has nothing to read yet: position i holds element i.
+    const i64 self = p.width == 1 ? (i64)pos : from[line + pos * p.out_stride];
+    const KEY key = sort_key(x[base + (u64)self * p.stride]);
+    while (lo < hi) {
+        const u32 at = lo + (hi - lo) / 2;
+        const i64 other = p.width == 1 ? (i64)at : from[line + at * p.out_stride];
+        const KEY value = sort_key(x[base + (u64)other * p.stride]);
+        const bool ahead = value == key ? !left : (value < key) != (p.descending != 0);
+        if (ahead) lo = at + 1; else hi = at;
+    }
+    const u32 rank = left ? pos : pos - (mid - start);
+    to[line + (rank + lo - first) * p.out_stride] = self;
+}
+#define ARG_SORT_KERNEL(TYPE, KEY, NAME) \
+extern "C" __global__ void arg_sort_##NAME(const TYPE* x,const i64* from,i64* to,const u64* dims,const u64* strides,SortParams p,u32 begin,u32 count){ \
+ u64 gid=global_id();if(gid<count)sort_pass<KEY>(x,from,to,dims,strides,p,begin+(u32)gid); \
+}
+ARG_SORT_KERNEL(__half, int, f16)
+ARG_SORT_KERNEL(float, int, f32)
+ARG_SORT_KERNEL(i64, i64, i64)
+
 struct ConvParams {u64 n,ci,h,w,co,kh,kw,oh,ow,sh,sw,ph,pw,dh,dw;};
 static __device__ __forceinline__ bool source_pos(u64 out,u64 window,u64 stride,u64 dilation,u64 pad,u64 size,u64* pos){u64 raw=out*stride+window*dilation;if(raw<pad)return false;*pos=raw-pad;return *pos<size;}
 static __device__ __forceinline__ bool window_pos(u64 pos,u64 window,u64 stride,u64 dilation,u64 pad,u64 out_size,u64* out){u64 shifted=pos+pad,tap=window*dilation;if(shifted<tap)return false;u64 rel=shifted-tap;if(rel%stride!=0)return false;*out=rel/stride;return *out<out_size;}

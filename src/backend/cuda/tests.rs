@@ -693,3 +693,48 @@ fn short_blocks_match_the_cpu() {
         assert_eq!(run(&Device::Cpu), run(&CUDA), "{filters} filters");
     }
 }
+
+/// A stable sort has exactly one answer, so lengths around every merge width, heavy
+/// ties, NaN, signed zeros and subnormals all have to agree with the CPU exactly.
+#[test]
+fn arg_sort_is_the_same_permutation_as_the_cpu() {
+    let Some(_lane) = hardware_lane() else { return };
+    for dtype in [DType::F32, DType::F16, DType::I64] {
+        for len in [1usize, 2, 3, 5, 8, 9, 63, 64, 65, 1000] {
+            let values: Vec<f32> = (0..6 * len)
+                .map(|i| match (i * 7919) % 23 {
+                    0 if dtype != DType::I64 => f32::NAN,
+                    1 if dtype != DType::I64 => f32::NEG_INFINITY,
+                    2 => -0.0,
+                    3 if dtype == DType::F32 => 1e-40,
+                    v => (v % 9) as f32 - 4.0,
+                })
+                .collect();
+            let run = |device: &Device, dims: [usize; 3], axis: usize, turned: bool, down| {
+                let x = Tensor::from_vec(values.clone(), dims, device).unwrap();
+                let mut x = x.to_dtype(dtype).unwrap();
+                if turned {
+                    x = x.transpose(0, 2).unwrap();
+                }
+                x.sort(axis as isize, down)
+                    .unwrap()
+                    .1
+                    .to_vec::<i64>()
+                    .unwrap()
+            };
+            for down in [false, true] {
+                for (dims, axis, turned) in [
+                    ([2, 3, len], 2, false),
+                    ([2, len, 3], 1, false),
+                    ([2, 3, len], 0, true),
+                ] {
+                    assert_eq!(
+                        run(&Device::Cpu, dims, axis, turned, down),
+                        run(&CUDA, dims, axis, turned, down),
+                        "{dtype} {dims:?} axis {axis} turned {turned} descending {down}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -547,7 +547,7 @@ fn judge(device: Device, case: &Case, candidate_result: Result<Vec<CpuStorage>>)
 /// to prove the decline is loud and universal. The second is a **per-backend**
 /// capability declaration (Metal has no BF16 and no F64 storage at all).
 ///
-/// Only the sort, which CUDA and WGPU lack, is a hole rather than a rule. Any
+/// Only the sort, which WGPU lacks, is a hole rather than a rule. Any
 /// other entry for something one backend implements and another merely has not got
 /// round to would silently excuse a real gap, so every arm below is justified by a
 /// rule stated in [`crate::backend`] or in the kernel module that enforces it.
@@ -620,13 +620,6 @@ fn expected_unsupported(device: Device, case: &Case) -> bool {
     }
     // Metal and CUDA have no storage for two of the dtypes, and the op layer
     // composes softplus for them.
-    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    if matches!(
-        (device, &case.call),
-        (Device::Cuda(_), Call::ArgSort { .. })
-    ) {
-        return true;
-    }
     matches!(case.call, Call::Unary(UnaryOp::Softplus))
         || case
             .operands

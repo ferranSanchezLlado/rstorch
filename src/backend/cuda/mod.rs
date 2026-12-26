@@ -958,6 +958,23 @@ fn line_segment(work: usize, outputs: usize) -> usize {
     (work / outputs.max(1) / 16 * 16).clamp(16, LINE_SEGMENT)
 }
 
+/// One pass of a sort, as the kernels declare it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SortParams {
+    offset: u64,
+    stride: u64,
+    axis_len: u32,
+    out_stride: u32,
+    rank: u32,
+    axis: u32,
+    width: u32,
+    descending: u32,
+}
+
+// SAFETY: they are plain numbers in the order the kernels declare them.
+unsafe impl DeviceRepr for SortParams {}
+
 /// Whether a reduction visits its elements one after the other. The others are done
 /// as partial sums by a block per line, from 64 elements on.
 ///
@@ -2741,11 +2758,59 @@ impl BackendOps for CudaBackend {
         Ok(Storage::Cuda(sum.checked_by(verdict)))
     }
 
-    /// No device sort kernel yet: loud
-    /// [`Error::Unsupported`](crate::Error::Unsupported), never a host
-    /// round-trip behind the caller's back.
-    fn arg_sort(&self, x: View<'_>, _axis: usize, _descending: bool) -> Result<Storage> {
-        Err(unsupported("arg_sort", x))
+    fn arg_sort(&self, x: View<'_>, axis: usize, descending: bool) -> Result<Storage> {
+        supported("arg_sort", x.dtype(), x.device())?;
+        check_axis("arg_sort", x, axis)?;
+        if x.dtype() == DType::Bool {
+            return Err(unsupported("arg_sort", x));
+        }
+        let context = self.context()?;
+        check_context("arg_sort", &context, &[x])?;
+        let input = storage("arg_sort", self.ordinal, x)?;
+        let layout = device_layout(&context, x.layout())?;
+        let dims = x.layout().dims();
+        let len = x.layout().num_elements();
+        // The kernel counts elements in 32 bits, and twice the width of a run.
+        if len > i32::MAX as usize {
+            return Err(Error::InvalidArg {
+                op: "arg_sort",
+                msg: format!("sorting {len} elements, more than CUDA kernels count"),
+            });
+        }
+        // A line of one element still needs a pass to write its position.
+        let passes = dims[axis].max(2).next_power_of_two().ilog2();
+        let mut output = allocate_raw(&context, DType::I64, len)?;
+        let mut scratch = allocate_raw(&context, DType::I64, if passes > 1 { len } else { 1 })?;
+        for pass in 0..passes {
+            // Alternate buffers so that the last pass lands in `output`.
+            let (from, to) = if (passes - pass) % 2 == 1 {
+                (&scratch, &mut output)
+            } else {
+                (&output, &mut scratch)
+            };
+            let params = SortParams {
+                offset: layout.offset,
+                stride: x.layout().strides()[axis] as u64,
+                axis_len: dims[axis] as u32,
+                out_stride: dims[axis + 1..].iter().product::<usize>() as u32,
+                rank: layout.rank,
+                axis: axis as u32,
+                width: 1 << pass,
+                descending: u32::from(descending),
+            };
+            // Every step of the search reads a position and an element.
+            let part = LOOP_WORK / (2 * (pass as usize + 1));
+            for begin in (0..len).step_by(part) {
+                let count = part.min(len - begin);
+                let (begin, count32) = (begin as u32, count as u32);
+                launch!(&context, typed_name("arg_sort", x.dtype()), count;
+                    input.buffer.as_ref(), from, &mut *to,
+                    &layout.dims, &layout.strides, &params, &begin, &count32
+                )?;
+            }
+        }
+        let output = finish(&context, &[x], DType::I64, len, output)?;
+        Ok(Storage::Cuda(output))
     }
 
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {

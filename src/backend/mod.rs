@@ -562,7 +562,7 @@ pub(crate) trait BackendOps: Send + Sync {
     /// backward for free. The sort is **stable** — equal elements keep their
     /// source order in both directions — and NaN orders above every number.
     ///
-    /// The CPU and Metal implement this. WGPU and CUDA return
+    /// All but WGPU implement this. That returns
     /// [`Error::Unsupported`](crate::Error::Unsupported) rather than round-trip
     /// through the host, so [`sort`](crate::Tensor::sort) and
     /// [`topk`](crate::Tensor::topk) are unavailable there. `Bool` is declined too:
