@@ -73,7 +73,9 @@ fn classify(field: &syn::Field) -> Result<FieldKind> {
         // Module. This is the explicit configuration escape hatch; applying it
         // to a child module intentionally violates the module-walk contract.
         FieldKind::Module => Ok(FieldKind::Skip),
-        FieldKind::Skip => unreachable!("type classification never returns Skip"),
+        FieldKind::Rng | FieldKind::Skip => {
+            unreachable!("type classification never returns Rng or Skip")
+        }
     }
 }
 

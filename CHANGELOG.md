@@ -107,8 +107,8 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   its path, for weight averaging, per-layer gradient logging, or an optimizer of
   your own. See `examples/custom_optimizer.rs`.
   Compatibility: a module type with an inherent `&mut self` method named
-  `freeze`, `unfreeze`, `for_each_param`, `for_each_param_mut` or
-  `num_trainable_params`, or an extension trait with such a method in scope next
+  `freeze`, `unfreeze`, `for_each_param`, `for_each_param_mut`,
+  `num_trainable_params`, `rng_states` or `load_rng_states`, or an extension trait with such a method in scope next
   to the prelude, may need a qualified call such as `MyModel::freeze(&mut model)`.
 - `Error::missing_grad` builds `Error::MissingGrad`, for optimizers written
   outside the crate.
@@ -129,6 +129,30 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
   See `examples/gpt2.rs`.
 - `DecoderTransformer::reseed_dropout` starts new dropout masks, which a loaded
   model needs for them to differ between runs.
+- `persist::TrainState` saves a training run and continues it exactly: model,
+  optimizer (`Sgd`, `Adam`, or your own through `persist::OptimizerState`),
+  random streams, frozen parameters, and named generators, tensors and counters
+  of the application. On the CPU a resumed run computes the same losses and
+  weights as an uninterrupted one, bit for bit, with the exceptions its
+  documentation lists. The configuration of the program is not in the file and
+  is not checked: optimizer groups, dropout probabilities, data. A restore that
+  fails leaves model and optimizer as they were. The file is a normal
+  checkpoint, which `load_checkpoint` can load the model from. 1.0.0 can too,
+  unless it contains tensors of the application (`@app.*`) or extra ones of an
+  optimizer (`@optim.*`), which it refuses in a strict load. It reads the
+  optimizer's state as well, with the exception below under Fixed. See
+  `examples/resume.rs`.
+- `ModuleExt::rng_states` and `load_rng_states` read and set the random streams
+  of a model by path: those of `Dropout`, the recurrent layers and
+  `DecoderTransformer`, and of any `Rng` field marked `#[module(rng)]` or passed
+  to `Visitor::rng`. State dicts and existing checkpoint files are unchanged.
+  If a layer of yours has an `Rng` under `#[module(skip)]`, the only way in
+  1.0.0, change that to `#[module(rng)]`, or save the stream yourself with
+  `TrainState::with_rng`. Otherwise a resumed run silently differs.
+- `DataLoader::batches_from` and `PrefetchLoader::batches_from` start in the
+  middle of an epoch without building the batches before it. `nth` on their
+  iterators does not build the batches it passes over either, except the few that
+  a prefetching loader had started already.
 
 ### Changed
 
@@ -206,6 +230,17 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 
 ### Fixed
 
+- `Grads::norm` and `Grads::clip_norm` give the same bits in every run that
+  creates its parameters and traced inputs in the same order. They added them up in a random
+  order, so two identical runs that clip drifted apart.
+- F32 `softmax` over the last axis on the CPU gives a transposed or narrowed
+  tensor the same bits as a dense copy of it. They could differ in the last one.
+- The state of an `Sgd` whose momentum was turned on after steps without it can
+  be saved and loaded before the next step. Loading it used to fail, and still
+  does in 1.0.0, which does not know the new `unstarted.*` line of such a file.
+  In every other state the file is written as before.
+- `load_state` of `Sgd` and `Adam` refuses a learning rate or another
+  hyperparameter that is out of range also when every parameter is frozen.
 - `index_select` on the CPU no longer panics when an empty index is a view that
   starts past the end of its storage.
 - With the `rayon` feature, a first CPU kernel call inside a one-thread pool no
@@ -357,6 +392,37 @@ on [crates.io](https://crates.io/crates/rstorch), but they do not share this API
 - On WGPU, every gradient reports an out-of-range index or class label behind
   the value it was computed from, whether or not it depends on what was
   selected, so a bad batch cannot update parameters unnoticed.
+- `scaled_dot_product_attention` divides the queries by `√head_dim` instead of
+  their product with the keys, which could overflow `F16` where the scores do
+  not and turn the output into NaN. The backward pass divides the gradient of
+  the scores before multiplying it by the keys or the queries, as it did before.
+  `F32` results change in the last bits, unless `head_dim` is a power of four.
+- `F16` and `BF16` gradients are computed in `F32` and rounded once, for the
+  rules that still rounded in between: `recip`, `pow`, `exp`, `sqrt`, `tanh`,
+  `sigmoid`, `gelu`, `erf`, `silu`, `prod`, `softmax`, `max` and `min` with
+  thousands of ties, `cross_entropy`, and `mul`, `div` and `matmul` with
+  broadcast operands. They could be infinite, NaN or zero where the gradient is
+  representable: for `x = 0.003` and an upstream gradient of 0.001 that of
+  `recip` was `-inf` instead of `-111`, and that of `tanh` at `-5` was `0`.
+- `log_softmax`, `cross_entropy`, `silu` and `softmax` over an axis other than
+  the last also compute their `F16` and `BF16` values in `F32`. The loss of a
+  confident prediction used to round to zero.
+- On the CPU those `F32` values exist for a few rows at a time, so an `F16`
+  backward pass usually peaks lower than it did. Measured: a two-layer
+  transformer of width 64 on a batch of 4 × 32 tokens from 1307 to 1123 KiB
+  (1299 KiB with `rayon`), and a 64-128-10 MLP with GELU on a batch of 64 from
+  168 to 75 KiB. The peak of a model whose activations have fewer than 512
+  elements can be somewhat above the old figure, and stays below that of `F32`.
+- The gradient of `prod` on the CPU is right wherever it is representable, at
+  every float dtype. It was derived from the product of the whole line, so
+  `[1e-25, 1e-25, 1]` had a zero gradient and `[1e25, 1e25, 1]` an infinite one
+  in all three places. Other `F32` gradients can change in the last bits, and
+  now equal those of a backward pass that creates a graph. Other devices still
+  need the product of the line's non-zero elements to fit in `F32`.
+- `prod_all` on the CPU multiplies all elements in `F64` instead of reducing one
+  axis after the other, so the shape of the tensor no longer decides whether the
+  product or its gradient overflows. `prod` of `F16` and `BF16` does the same
+  along its axis. Results can change in the last bits.
 
 ## [1.0.0] - 2026-09-07
 

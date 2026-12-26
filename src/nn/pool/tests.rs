@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::device::Device;
-use crate::testing::check_grad;
 
 const CPU: Device = Device::Cpu;
 
@@ -94,50 +93,4 @@ fn flatten_honors_start_dim_and_rejects_invalid_axes() {
 
     let mut invalid = Flatten::new().with_start_dim(5);
     assert!(invalid.forward(&x, Mode::EVAL).is_err());
-}
-
-#[test]
-fn gradients_flow_through_max_and_avg_pool_layers() {
-    let x = t(
-        &(0..16).map(|v| v as f32 * 0.1).collect::<Vec<_>>(),
-        [1, 1, 4, 4],
-    );
-    check_grad(
-        |xs| {
-            let mut pool = MaxPool2d::new((2, 2));
-            pool.forward(&xs[0], Mode::EVAL)?.sum_all()
-        },
-        std::slice::from_ref(&x),
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-    check_grad(
-        |xs| {
-            let mut pool = AvgPool2d::new((2, 2));
-            pool.forward(&xs[0], Mode::EVAL)?.sum_all()
-        },
-        &[x],
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-}
-
-#[test]
-fn gradients_flow_through_flatten() {
-    let x = t(
-        &(0..12).map(|v| v as f32 * 0.1).collect::<Vec<_>>(),
-        [2, 2, 3],
-    );
-    check_grad(
-        |xs| {
-            let mut f = Flatten::new();
-            f.forward(&xs[0], Mode::EVAL)?.sum_all()
-        },
-        &[x],
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
 }

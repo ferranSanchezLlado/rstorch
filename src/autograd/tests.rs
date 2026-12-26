@@ -6,6 +6,7 @@ use crate::backend::launches;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::nn::{Mode, Param};
+use crate::rng::Rng;
 
 const CPU: Device = Device::Cpu;
 
@@ -1426,4 +1427,56 @@ fn the_graph_is_shareable_across_threads() {
             assert_eq!(h.join().unwrap(), 1);
         }
     });
+}
+
+/// The terms of a norm add up in one order however the map was filled, or the
+/// last bit, and with it every clipped gradient, would differ from run to run.
+#[test]
+fn norms_and_clipping_do_not_depend_on_insertion_order() {
+    let mut rng = Rng::seed(0);
+    let keys: Vec<GradKey> = (0..64).map(|_| GradKey::fresh()).collect();
+    let values: Vec<f32> = (0..64).map(|_| rng.normal(0.0, 1.0) as f32).collect();
+    // The last two leave the range in which gradients can be squared.
+    for (scale, traced) in [(1.0, false), (1.0, true), (1e30, false), (1e-30, false)] {
+        let results = |order: &[usize]| {
+            let build = || {
+                let mut grads = HashMap::new();
+                for &i in order {
+                    let value = Tensor::from_vec(vec![values[i] * scale], [1], &CPU).unwrap();
+                    let value = if traced {
+                        value.traced().unwrap()
+                    } else {
+                        value
+                    };
+                    grads.insert(keys[i], value);
+                }
+                Grads::from_pairs(grads)
+            };
+            let norm = build().norm().unwrap();
+            let mut clipped = build().clip_norm(norm / 3.0).unwrap();
+            let clipped = keys
+                .iter()
+                .map(|&key| {
+                    clipped
+                        .take(key)
+                        .unwrap()
+                        .unwrap()
+                        .item()
+                        .unwrap()
+                        .to_bits()
+                })
+                .collect::<Vec<_>>();
+            (norm.to_bits(), clipped)
+        };
+        let forward: Vec<usize> = (0..64).collect();
+        let backward: Vec<usize> = (0..64).rev().collect();
+        let expected = results(&forward);
+        for _ in 0..10 {
+            assert_eq!(
+                results(&backward),
+                expected,
+                "scale {scale}, traced {traced}"
+            );
+        }
+    }
 }

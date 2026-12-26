@@ -20,6 +20,11 @@
 //! clock.fc1.weight=7
 //! ```
 //!
+//! One more line, `unstarted.<path>=1`, marks a parameter that has been updated
+//! but has no buffer yet although its next update will read one: SGD whose
+//! momentum was turned on after plain steps. Without it a missing buffer is a
+//! truncated file. (1.0.0 refuses the line, as it did such a file without it.)
+//!
 //! Reads are strict: an unknown key, an unparseable number, a wrong `kind` or a
 //! stale `version` is an [`Error::Persistence`](crate::Error::Persistence)
 //! rather than a partially-understood optimizer. Floats are written with `{:?}`,
@@ -39,7 +44,7 @@ use crate::nn::Module;
 use crate::persist::{Envelope, HostTensor};
 use crate::tensor::Tensor;
 
-use super::engine::{self, Decode, Groups, ParamState, Rule, States};
+use super::engine::{self, Decode, ParamState, Rule, States};
 use crate::checkpoint::{from_host_tensor, to_host_tensor};
 
 /// The envelope section name (the one `persist` documents for this purpose).
@@ -55,6 +60,7 @@ const ENCODING_VERSION: u32 = 1;
 pub(crate) struct OutgoingParam<'a> {
     pub(crate) path: &'a str,
     pub(crate) clock: u64,
+    pub(crate) unstarted: bool,
     pub(crate) buffers: Vec<(&'static str, &'a Tensor)>,
 }
 
@@ -125,6 +131,9 @@ fn save(
             )));
         }
         let _ = writeln!(text, "clock.{}={}", param.path, param.clock);
+        if param.unstarted {
+            let _ = writeln!(text, "unstarted.{}=1", param.path);
+        }
         for (name, tensor) in &param.buffers {
             let key = format!("{TENSOR_PREFIX}{}.{name}", param.path);
             if !buffer_keys.insert(key.clone()) {
@@ -155,8 +164,10 @@ pub(crate) fn store<R: Rule>(
     steps: u64,
     model: &dyn Module,
     state: &States<R::Buffers>,
+    is_unstarted: impl Fn(&str, &Tensor, &ParamState<R::Buffers>) -> bool,
 ) -> Result<()> {
     let paths = engine::param_paths(model);
+    let values = engine::param_values(model);
     let outgoing: Vec<OutgoingParam<'_>> = paths
         .iter()
         .filter_map(|(path, key)| {
@@ -164,6 +175,7 @@ pub(crate) fn store<R: Rule>(
             Some(OutgoingParam {
                 path,
                 clock: entry.clock,
+                unstarted: is_unstarted(path, &values[path], entry),
                 buffers: R::buffers(&entry.buffers),
             })
         })
@@ -175,6 +187,8 @@ pub(crate) fn store<R: Rule>(
 #[derive(Debug)]
 pub(crate) struct IncomingParam {
     pub(crate) clock: u64,
+    /// The next update starts the buffers, so their absence is no damage.
+    pub(crate) unstarted: bool,
     pub(crate) buffers: BTreeMap<String, HostTensor>,
 }
 
@@ -190,6 +204,20 @@ impl Incoming {
     /// The number of `step` calls the saved optimizer had made.
     pub(crate) fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// Refuse clocks that no run of successful steps can have. A parameter with
+    /// state was updated at least once, and at most once in every step.
+    pub(crate) fn check_clocks(&self) -> Result<()> {
+        for (path, param) in &self.params {
+            if param.clock == 0 || param.clock > self.steps {
+                return Err(Error::persistence(format!(
+                    "optimizer state has {} update(s) of `{path}` in {} step(s)",
+                    param.clock, self.steps
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Per-parameter state, keyed by dotted path.
@@ -235,6 +263,7 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
     let mut steps = None;
     let mut hypers = BTreeMap::new();
     let mut clocks: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unstarted: Vec<&str> = Vec::new();
     let mut keys = std::collections::BTreeSet::new();
 
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -270,6 +299,8 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
                 )));
             }
             clocks.insert(path.to_string(), value);
+        } else if let (Some(path), "1") = (key.strip_prefix("unstarted."), value) {
+            unstarted.push(path);
         } else {
             return Err(Error::persistence(format!(
                 "unknown optimizer state key `{key}`"
@@ -308,6 +339,7 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
                 path,
                 IncomingParam {
                     clock,
+                    unstarted: false,
                     buffers: BTreeMap::new(),
                 },
             )
@@ -332,6 +364,17 @@ pub(crate) fn load(envelope: &Envelope, kind: &str) -> Result<Incoming> {
         })?;
         entry.buffers.insert(name.to_string(), tensor.clone());
     }
+    for path in unstarted {
+        match params.get_mut(path) {
+            Some(param) if param.clock > 0 && param.buffers.is_empty() => param.unstarted = true,
+            _ => {
+                return Err(Error::persistence(format!(
+                    "optimizer state says that `{path}` has steps but no buffer yet, which \
+                     its other entries contradict"
+                )));
+            }
+        }
+    }
 
     Ok(Incoming {
         steps,
@@ -351,8 +394,6 @@ pub(crate) fn restore<R: Rule>(
     model: &dyn Module,
     incoming: &Incoming,
     rule: &R,
-    groups: &Groups<R::Hyper>,
-    base: R::Hyper,
 ) -> Result<States<R::Buffers>> {
     let values = engine::param_values(model);
     let keys: HashMap<String, GradKey> = engine::param_paths(model).into_iter().collect();
@@ -363,14 +404,7 @@ pub(crate) fn restore<R: Rule>(
             key,
             ParamState {
                 clock: saved.clock,
-                buffers: rule.decode(Decode {
-                    path,
-                    saved,
-                    value,
-                    incoming,
-                    base,
-                    groups,
-                })?,
+                buffers: rule.decode(Decode { path, saved, value })?,
             },
         );
     }
@@ -474,11 +508,13 @@ mod tests {
                 OutgoingParam {
                     path: "fc1.weight",
                     clock: 7,
+                    unstarted: false,
                     buffers: vec![("velocity", &velocity)],
                 },
                 OutgoingParam {
                     path: "fc1.bias",
                     clock: 2,
+                    unstarted: false,
                     buffers: Vec::new(),
                 },
             ],
@@ -708,6 +744,7 @@ mod tests {
                 &[OutgoingParam {
                     path,
                     clock: 1,
+                    unstarted: false,
                     buffers: vec![("velocity", &velocity)],
                 }],
             )
@@ -734,11 +771,13 @@ mod tests {
                     OutgoingParam {
                         path: "fine",
                         clock: 1,
+                        unstarted: false,
                         buffers: vec![("velocity", &velocity)],
                     },
                     OutgoingParam {
                         path: "odd=name",
                         clock: 1,
+                        unstarted: false,
                         buffers: vec![("velocity", &velocity)],
                     },
                 ],
@@ -757,6 +796,7 @@ mod tests {
             &[OutgoingParam {
                 path: "fine",
                 clock: 1,
+                unstarted: false,
                 buffers: vec![("velocity", &velocity)],
             }],
         )
@@ -784,6 +824,7 @@ mod tests {
             &[OutgoingParam {
                 path: "w",
                 clock: 1,
+                unstarted: false,
                 buffers: vec![("velocity", &velocity), ("velocity", &velocity)],
             }],
         )

@@ -12,7 +12,7 @@
 
 use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::nn::{Forward, Mode};
+use crate::nn::{Forward, Mode, Module, Visitor, VisitorMut};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -44,11 +44,14 @@ const MASK_DTYPE: DType = DType::F32;
 /// switch off.
 ///
 /// The layer holds no parameters and no buffers; its only state is the `Rng`
-/// stream, which is `#[module(skip)]`ed out of the parameter walk (it is
-/// neither trainable nor part of a checkpoint's tensor set).
-/// Consequently, a tensor state dictionary does not preserve the exact next
-/// dropout mask; applications that require bit-for-bit resume must persist and
-/// restore the layer's random stream as separate application state.
+/// stream. A state dictionary holds tensors only, so loading one leaves the
+/// stream as it is and the next mask is not the one the saved run would have
+/// drawn. To continue a run exactly, save it with
+/// [`TrainState`](crate::persist::TrainState), which includes the stream, or
+/// carry the stream over with
+/// [`ModuleExt::rng_states`](crate::nn::ModuleExt::rng_states), where it is
+/// named `rng` under the path of the layer. A layer with `p == 0` never draws
+/// and has no stream there.
 ///
 /// ```
 /// use rstorch::nn::{Dropout, Forward, Mode};
@@ -67,13 +70,26 @@ const MASK_DTYPE: DType = DType::F32;
 /// assert!(y.to_vec::<f32>()?.iter().all(|&v| v == 0.0 || v == 2.0));
 /// # Ok::<(), rstorch::Error>(())
 /// ```
-#[derive(rstorch::Module)]
 pub struct Dropout {
     /// The drop probability, in `[0, 1)`.
     p: f64,
-    /// This layer's own stream. Not a parameter, not a buffer: skipped.
-    #[module(skip)]
+    /// This layer's own stream.
     rng: Rng,
+}
+
+// The name is part of the file format of `persist::TrainState`.
+impl Module for Dropout {
+    fn visit(&self, visitor: &mut Visitor) {
+        if self.p > 0.0 {
+            visitor.rng("rng", &self.rng);
+        }
+    }
+
+    fn visit_mut(&mut self, visitor: &mut VisitorMut) {
+        if self.p > 0.0 {
+            visitor.rng("rng", &mut self.rng);
+        }
+    }
 }
 
 impl Dropout {
@@ -164,8 +180,7 @@ impl std::fmt::Debug for Dropout {
 mod tests {
     use super::*;
     use crate::device::Device;
-    use crate::nn::{self, Module, ModuleExt};
-    use crate::testing::check_grad;
+    use crate::nn::{self, ModuleExt};
 
     const CPU: Device = Device::Cpu;
 
@@ -364,29 +379,6 @@ mod tests {
     }
 
     // ---- gradients and structure -----------------------------------------
-
-    #[test]
-    fn gradients_match_finite_differences() {
-        // A fresh layer per evaluation reproduces the mask exactly, which is
-        // what makes the objective deterministic enough to difference.
-        check_grad(
-            |i| {
-                dropout(0.5, 31)
-                    .forward(&i[0], Mode::TRAIN)?
-                    .mul(&i[0])?
-                    .sum_all()
-            },
-            &[Tensor::from_vec(
-                vec![1.0f32, -2.0, 0.5, 3.0, -1.5, 0.25, 2.5, -0.75],
-                [8],
-                &CPU,
-            )
-            .unwrap()],
-            1e-3,
-            1e-3,
-        )
-        .unwrap();
-    }
 
     #[test]
     fn dropped_positions_get_no_gradient_and_kept_ones_get_the_scale() {

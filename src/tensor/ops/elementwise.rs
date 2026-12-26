@@ -27,6 +27,8 @@
 //!   holds the value in **detached** form. For an output that is the handle
 //!   that exists before `record` assembles the traced one; capturing the
 //!   traced output would create an `Arc` cycle through the closure.
+//! - A formula of several steps runs [`widened`], which is what makes it right
+//!   for `F16` and `BF16` (see the [parent module](super)).
 //! - An operand that is only compared (`relu`, `abs`, `clamp`, `maximum`) has
 //!   no influence on the derivative of the gradient, and is captured as a plain
 //!   detached tensor.
@@ -35,7 +37,10 @@
 //!   same reason the [`Bool`](crate::DType::Bool) operand of `masked_fill`
 //!   and `where_cond` is not listed as a graph input.
 
-use super::{require_dtype, require_fillable, same_device, same_dtype};
+use super::{
+    gradient_from, require_dtype, require_fillable, same_device, same_dtype, widened, widened_rows,
+    widened_sum,
+};
 use crate::autograd::{self, BackwardCtx, Saved};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp, View, dispatch};
 use crate::device::Device;
@@ -225,6 +230,18 @@ fn gelu_tanh_gate(x: &Tensor) -> Result<Tensor> {
         .sigmoid()
 }
 
+/// The answer of a backward rule with one input: `f` of the cotangent and of
+/// what was saved, which treats every element by itself.
+fn elementwise_rule(
+    ctx: &BackwardCtx<'_>,
+    g: &Tensor,
+    saved: &Saved,
+    f: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Vec<Option<Tensor>>> {
+    let dx = widened_rows(1, [g, &saved.get(ctx)], |[g, saved]| f(&g, &saved))?;
+    Ok(vec![Some(dx)])
+}
+
 /// One side of the `maximum`/`minimum` backward: the cotangent where this
 /// operand strictly wins, plus half of it where the two tie (`PyTorch`'s
 /// tie-splitting rule), reduced back to `dims`.
@@ -313,26 +330,28 @@ fn recorded_scan(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
 /// where a triangular `matmul` needs `n²` memory, and since nothing is ever
 /// multiplied by zero, an infinity cannot leak NaN into the totals before it.
 ///
-/// The passes run in the accumulation dtype. Their partial sums are not totals
-/// anyone asked for, and one of them can overflow `F16` where no total does.
+/// The passes run [`widened`]. Their partial sums are not totals anyone asked
+/// for, and one of them can overflow `F16` where no total does.
 fn scan_by_doubling(x: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
     let n = x.dims()[axis];
     let ax = axis as isize;
-    let mut out = x.detach().to_dtype(x.dtype().accumulation_dtype())?;
-    let mut shift = 1;
-    while shift < n {
-        let front = out.narrow(ax, 0, n - shift)?;
-        let back = out.narrow(ax, shift, n - shift)?;
-        let moved = front.add(&back)?;
-        // The elements with nothing left to add stay as they are.
-        out = if reverse {
-            Tensor::cat(&[&moved, &out.narrow(ax, n - shift, shift)?], ax)?
-        } else {
-            Tensor::cat(&[&out.narrow(ax, 0, shift)?, &moved], ax)?
-        };
-        shift *= 2;
-    }
-    out.to_dtype(x.dtype())
+    widened(&x.detach(), |x| {
+        let mut out = x.clone();
+        let mut shift = 1;
+        while shift < n {
+            let front = out.narrow(ax, 0, n - shift)?;
+            let back = out.narrow(ax, shift, n - shift)?;
+            let moved = front.add(&back)?;
+            // The elements with nothing left to add stay as they are.
+            out = if reverse {
+                Tensor::cat(&[&moved, &out.narrow(ax, n - shift, shift)?], ax)?
+            } else {
+                Tensor::cat(&[&out.narrow(ax, 0, shift)?, &moved], ax)?
+            };
+            shift *= 2;
+        }
+        Ok(out)
+    })
 }
 
 impl Tensor {
@@ -390,7 +409,10 @@ impl Tensor {
             let b = ctx.needs(0).then(|| Saved::input(1, rhs));
             move |ctx, g| {
                 let side = |input, other: &Option<Saved>, dims: &[usize]| match other {
-                    Some(other) => ctx.grad(input, || g.mul(&other.get(ctx))?.sum_to(dims)),
+                    Some(other) => ctx.grad(input, || {
+                        let broadcast_from = (g.dims() != dims).then_some(dims);
+                        gradient_from(g, &other.get(ctx), broadcast_from, Tensor::mul)
+                    }),
                     None => Ok(None),
                 };
                 Ok(vec![side(0, &b, &ld)?, side(1, &a, &rd)?])
@@ -407,19 +429,33 @@ impl Tensor {
     /// As [`add`](Tensor::add).
     pub fn div(&self, rhs: &Tensor) -> Result<Tensor> {
         let out = binary_forward("div", BinaryOp::Div, self, rhs)?;
-        // d(a/b)/db = -a/b² = -(a/b)/b, so the detached output does the work.
+        // d(a/b)/db = -a/b² = -(a/b)/b, so the output does the work.
         let out_d = out.clone();
         Ok(autograd::record("div", out, &[self, rhs], |ctx| {
             let (ld, rd) = (self.dims().to_vec(), rhs.dims().to_vec());
             let b = Saved::input(1, rhs);
-            let quotient = ctx.needs(1).then(|| Saved::output(&out_d));
+            let quotient = ctx.needs(1).then(|| Saved::for_wide_output(self, &out_d));
             move |ctx, g| {
-                let b = b.get(ctx);
                 let db = match &quotient {
-                    Some(q) => ctx.grad(1, || g.mul(&q.get(ctx))?.div(&b)?.neg()?.sum_to(&rd))?,
+                    Some(quotient) => ctx.grad(1, || {
+                        let slope = |[g, a, b]: [Tensor; 3]| {
+                            let quotient = quotient.wide_output(ctx, || a.div(&b))?;
+                            g.mul(&quotient)?.div(&b)?.neg()
+                        };
+                        let (a, b) = (quotient.get(ctx), b.get(ctx));
+                        if a.dims() == g.dims() && b.dims() == g.dims() {
+                            widened_rows(1, [g, &a, &b], slope)
+                        } else {
+                            widened_sum(&rd, [g, &a, &b], slope)
+                        }
+                    })?,
                     None => None,
                 };
-                Ok(vec![ctx.grad(0, || g.div(&b)?.sum_to(&ld))?, db])
+                let da = ctx.grad(0, || {
+                    let broadcast_from = (g.dims() != ld).then_some(&ld[..]);
+                    gradient_from(g, &b.get(ctx), broadcast_from, Tensor::div)
+                })?;
+                Ok(vec![da, db])
             }
         }))
     }
@@ -539,23 +575,29 @@ impl Tensor {
         let out = unary_forward(UnaryOp::Gelu, self)?;
         let out_d = out.clone();
         Ok(autograd::record("gelu", out, &[self], |_| {
-            let (x, out) = (Saved::input(0, self), out_d);
+            let (saved, out) = (Saved::input(0, self), Saved::for_wide_output(self, &out_d));
             move |ctx, g| {
-                let x = x.get(ctx);
-                // d/dx [x·Φ(x)] = Φ(x) + x·φ(x). The forward already computed
-                // x·Φ(x), so Φ(x) is a division — with the removable
-                // singularity at x == 0 (where Φ(0) = 1/2) filled in
-                // explicitly. `where_cond` evaluates both branches, so the
-                // NaN produced by 0/0 is computed and then discarded.
-                let (xd, zero) = (x.untraced(), x.zeros_like()?);
-                let half = xd.full_like(0.5)?;
-                let cdf = xd.eq(&zero)?.where_cond(&half, &out.div(&xd)?)?;
-                // That quotient has no usable derivative, but Φ′ is φ.
-                let cdf = ctx.attach("gelu", &cdf, &[0], {
-                    let x = Saved::input(0, &xd);
-                    move |ctx, c| Ok(vec![Some(normal_pdf(&x.get(ctx))?.mul(c)?)])
-                });
-                Ok(vec![Some(cdf.add(&x.mul(&normal_pdf(&x)?)?)?.mul(g)?)])
+                let dtype = g.dtype();
+                elementwise_rule(ctx, g, &saved, |g, x| {
+                    // d/dx [x·Φ(x)] = Φ(x) + x·φ(x). The forward already
+                    // computed x·Φ(x), so Φ(x) is a division — with the
+                    // removable singularity at x == 0 (where Φ(0) = 1/2) filled
+                    // in explicitly. `where_cond` evaluates both branches, so
+                    // the NaN produced by 0/0 is computed and then discarded.
+                    let (xd, zero) = (x.untraced(), x.zeros_like()?);
+                    let out = out.wide_output(ctx, || xd.gelu())?.untraced();
+                    let half = xd.full_like(0.5)?;
+                    let cdf = xd.eq(&zero)?.where_cond(&half, &out.div(&xd)?)?;
+                    // That quotient has no usable derivative, but Φ′ is φ.
+                    let cdf = ctx.attach("gelu", &cdf, &[0], {
+                        let x = saved.clone();
+                        move |ctx, c| {
+                            let dx = normal_pdf(&x.wide(ctx)?)?.mul(c)?;
+                            Ok(vec![Some(dx.to_dtype(dtype)?)])
+                        }
+                    });
+                    cdf.add(&x.mul(&normal_pdf(x)?)?)?.mul(g)
+                })
             }
         }))
     }
@@ -568,8 +610,12 @@ impl Tensor {
         let out = unary_forward(UnaryOp::Exp, self)?;
         let out_d = out.clone();
         Ok(autograd::record("exp", out, &[self], |_| {
-            let out = Saved::output(&out_d);
-            move |ctx, g| Ok(vec![Some(g.mul(&out.get(ctx))?)])
+            let out = Saved::for_wide_output(self, &out_d);
+            move |ctx, g| {
+                elementwise_rule(ctx, g, &out, |g, x| {
+                    g.mul(&out.wide_output(ctx, || x.exp())?)
+                })
+            }
         }))
     }
 
@@ -593,9 +639,14 @@ impl Tensor {
         let out = unary_forward(UnaryOp::Sqrt, self)?;
         let out_d = out.clone();
         Ok(autograd::record("sqrt", out, &[self], |_| {
-            let out = Saved::output(&out_d);
+            let out = Saved::for_wide_output(self, &out_d);
             // d√x/dx = 1/(2√x), and √x is the output.
-            move |ctx, g| Ok(vec![Some(g.div(&out.get(ctx))?.mul_scalar(0.5)?)])
+            move |ctx, g| {
+                elementwise_rule(ctx, g, &out, |g, x| {
+                    let root = out.wide_output(ctx, || x.sqrt())?;
+                    g.div(&root)?.mul_scalar(0.5)
+                })
+            }
         }))
     }
 
@@ -612,10 +663,12 @@ impl Tensor {
             &[self],
             // 1 - tanh(x)²
             |_| {
-                let out = Saved::output(&out_d);
+                let out = Saved::for_wide_output(self, &out_d);
                 move |ctx, g| {
-                    let y = out.get(ctx);
-                    Ok(vec![Some(y.mul(&y)?.neg()?.add_scalar(1.0)?.mul(g)?)])
+                    elementwise_rule(ctx, g, &out, |g, x| {
+                        let y = out.wide_output(ctx, || x.tanh())?;
+                        y.mul(&y)?.neg()?.add_scalar(1.0)?.mul(g)
+                    })
                 }
             },
         ))
@@ -634,10 +687,12 @@ impl Tensor {
             &[self],
             // σ(x)·(1 - σ(x))
             |_| {
-                let out = Saved::output(&out_d);
+                let out = Saved::for_wide_output(self, &out_d);
                 move |ctx, g| {
-                    let y = out.get(ctx);
-                    Ok(vec![Some(y.neg()?.add_scalar(1.0)?.mul(&y)?.mul(g)?)])
+                    elementwise_rule(ctx, g, &out, |g, x| {
+                        let y = out.wide_output(ctx, || x.sigmoid())?;
+                        y.neg()?.add_scalar(1.0)?.mul(&y)?.mul(g)
+                    })
                 }
             },
         ))
@@ -705,10 +760,12 @@ impl Tensor {
             &[self],
             // d(1/x)/dx = -1/x² = -(1/x)².
             |_| {
-                let out = Saved::output(&out_d);
+                let out = Saved::for_wide_output(self, &out_d);
                 move |ctx, g| {
-                    let y = out.get(ctx);
-                    Ok(vec![Some(y.mul(&y)?.neg()?.mul(g)?)])
+                    elementwise_rule(ctx, g, &out, |g, x| {
+                        let y = out.wide_output(ctx, || x.recip())?;
+                        y.mul(&y)?.neg()?.mul(g)
+                    })
                 }
             },
         ))
@@ -765,15 +822,11 @@ impl Tensor {
             |_| {
                 let x = Saved::input(0, self);
                 move |ctx, g| {
-                    let x = x.get(ctx);
                     const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
-                    Ok(vec![Some(
-                        x.mul(&x)?
-                            .neg()?
-                            .exp()?
-                            .mul_scalar(TWO_OVER_SQRT_PI)?
-                            .mul(g)?,
-                    )])
+                    elementwise_rule(ctx, g, &x, |g, x| {
+                        let density = x.mul(x)?.neg()?.exp()?;
+                        density.mul_scalar(TWO_OVER_SQRT_PI)?.mul(g)
+                    })
                 }
             },
         ))
@@ -810,12 +863,9 @@ impl Tensor {
                     if exponent == 0.0 {
                         return Ok(vec![Some(g.zeros_like()?)]);
                     }
-                    Ok(vec![Some(
-                        x.get(ctx)
-                            .pow(exponent - 1.0)?
-                            .mul_scalar(exponent)?
-                            .mul(g)?,
-                    )])
+                    elementwise_rule(ctx, g, &x, |g, x| {
+                        x.pow(exponent - 1.0)?.mul_scalar(exponent)?.mul(g)
+                    })
                 }
             },
         ))
@@ -900,39 +950,52 @@ impl Tensor {
     /// ```
     pub fn gelu_tanh(&self) -> Result<Tensor> {
         const OP: &str = "gelu_tanh";
-        // Wide throughout, because `x³` overflows `F16` from `|x| = 41`.
-        let wide = self.dtype().accumulation_dtype();
-        let x = self.detach().to_dtype(wide)?;
-        let out = gelu_tanh_gate(&x)
-            .and_then(|gate| x.mul(&gate)?.to_dtype(self.dtype()))
-            .map_err(|e| e.with_op(OP))?;
+        // `x³` overflows `F16` from `|x| = 41`.
+        let out = widened_rows(1, [&self.detach()], |[x]| x.mul(&gelu_tanh_gate(&x)?));
+        let out = out.map_err(|e| e.with_op(OP))?;
         Ok(autograd::record(OP, out, &[self], |_| {
             let x = Saved::input(0, self);
             move |ctx, g| {
-                // d/dx [x·σ(u)] = σ(u) + x·u′·σ(u)·(1 - σ(u)). The second term
-                // vanishes long before the bound, which keeps `x²` finite.
-                let x = x.get(ctx).to_dtype(wide)?.clamp(-100.0, 100.0)?;
-                let gate = gelu_tanh_gate(&x)?;
-                let du = x
-                    .mul(&x)?
-                    .mul_scalar(3.0 * GELU_TANH_CUBIC)?
-                    .add_scalar(1.0)?
-                    .mul_scalar(GELU_TANH_SCALE)?;
-                let slope = gate.sub(&gate.mul(&gate)?)?.mul(&du)?.mul(&x)?.add(&gate)?;
-                let dx = slope.mul(&g.to_dtype(wide)?)?;
-                Ok(vec![Some(dx.to_dtype(g.dtype())?)])
+                elementwise_rule(ctx, g, &x, |g, x| {
+                    // d/dx [x·σ(u)] = σ(u) + x·u′·σ(u)·(1 - σ(u)). The second
+                    // term vanishes long before the bound, which keeps `x²`
+                    // finite.
+                    let x = x.clamp(-100.0, 100.0)?;
+                    let gate = gelu_tanh_gate(&x)?;
+                    let du = x
+                        .mul(&x)?
+                        .mul_scalar(3.0 * GELU_TANH_CUBIC)?
+                        .add_scalar(1.0)?
+                        .mul_scalar(GELU_TANH_SCALE)?;
+                    let slope = gate.sub(&gate.mul(&gate)?)?.mul(&du)?.mul(&x)?.add(&gate)?;
+                    slope.mul(g)
+                })
             }
         }))
     }
 
-    /// SiLU / swish: `x · σ(x)`. Composed from
-    /// [`sigmoid`](Tensor::sigmoid) and [`mul`](Tensor::mul), so it inherits
-    /// their backward exactly rather than a hand-written one.
+    /// SiLU / swish: `x · σ(x)`.
     ///
     /// # Errors
     /// As [`sigmoid`](Tensor::sigmoid).
     pub fn silu(&self) -> Result<Tensor> {
-        self.mul(&self.sigmoid()?)
+        let dtype = self.dtype();
+        if dtype.accumulation_dtype() == dtype {
+            return self.mul(&self.sigmoid()?);
+        }
+        // Composed like that in `F32`, it would keep two `F32` tensors.
+        let out = widened_rows(1, [&self.detach()], |[x]| x.mul(&x.sigmoid()?))?;
+        Ok(autograd::record("silu", out, &[self], |_| {
+            let x = Saved::input(0, self);
+            move |ctx, g| {
+                elementwise_rule(ctx, g, &x, |g, x| {
+                    // σ(x) + x·σ(x)·(1 - σ(x))
+                    let y = x.sigmoid()?;
+                    let steepness = y.neg()?.add_scalar(1.0)?.mul(&y)?;
+                    steepness.mul(x)?.add(&y)?.mul(g)
+                })
+            }
+        }))
     }
 
     /// Leaky ReLU: `x` where `x > 0`, `negative_slope * x` otherwise.
@@ -983,15 +1046,7 @@ impl Tensor {
         };
         Ok(autograd::record("softplus", out, &[self], |_| {
             let x = Saved::input(0, &x);
-            move |ctx, g| {
-                let x = x.get(ctx);
-                // Wide, because the slope can underflow a narrow dtype where
-                // its product with `g` does not.
-                let wide = x.dtype().accumulation_dtype();
-                let slope = x.to_dtype(wide)?.sigmoid()?;
-                let dx = slope.mul(&g.to_dtype(wide)?)?;
-                Ok(vec![Some(dx.to_dtype(g.dtype())?)])
-            }
+            move |ctx, g| elementwise_rule(ctx, g, &x, |g, x| x.sigmoid()?.mul(g))
         }))
     }
 
@@ -1028,13 +1083,12 @@ impl Tensor {
         Ok(autograd::record(OP, out, &[self], |_| {
             let x = Saved::input(0, &x);
             move |ctx, g| {
-                let x = x.get(ctx);
-                // Wide for the same reason as `softplus`.
-                let wide = x.dtype().accumulation_dtype();
-                let bounded = positive.where_cond(&zero, &x)?.to_dtype(wide)?;
-                let slope = bounded.exp()?.mul_scalar(alpha)?;
-                let below = slope.mul(&g.to_dtype(wide)?)?.to_dtype(g.dtype())?;
-                Ok(vec![Some(positive.where_cond(g, &below)?)])
+                elementwise_rule(ctx, g, &x, |g, x| {
+                    let zero = x.zeros_like()?;
+                    let positive = x.gt(&zero)?;
+                    let slope = positive.where_cond(&zero, x)?.exp()?.mul_scalar(alpha)?;
+                    positive.where_cond(g, &slope.mul(g)?)
+                })
             }
         }))
     }

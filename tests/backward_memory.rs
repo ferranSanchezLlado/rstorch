@@ -5,6 +5,7 @@
 //! still allocates now and then to report one, so exact counts are the least of
 //! several runs.
 
+use rstorch::models::{DecoderTransformer, TransformerConfig};
 use rstorch::prelude::*;
 use rstorch::testing::{CountingAllocator, allocation_stats, reset_allocation_stats};
 use rstorch::{BackwardOptions, func};
@@ -187,5 +188,68 @@ fn a_traced_prod_gradient_is_not_quadratic() -> Result<()> {
     let copies = (allocation_stats().peak_bytes - before) / (N * size_of::<f32>());
     assert_eq!(grads.wrt_input(&x)?.to_vec::<f32>()?, vec![1.0; N]);
     assert!(copies <= 20, "{copies} copies of the input at peak");
+    Ok(())
+}
+
+/// Reduced precision is there to save memory, and its rules compute in `F32`.
+/// The peak of a step may not give away what the narrow activations save.
+#[test]
+fn a_reduced_precision_step_peaks_well_below_an_f32_one() -> Result<()> {
+    let _turn = take_turn();
+    /// The peak of a forward and a backward pass, in bytes above what was live.
+    fn peak(mut loss: impl FnMut() -> Result<Tensor>) -> Result<usize> {
+        let mut least = usize::MAX;
+        for _ in 0..RUNS {
+            let before = reset_allocation_stats().live_bytes;
+            let grads = loss()?.into_backward()?;
+            least = least.min(allocation_stats().peak_bytes - before);
+            drop(grads);
+        }
+        Ok(least)
+    }
+    let labels = |rows: usize| {
+        let labels = (0..rows as i64).map(|i| i % 10).collect();
+        Tensor::from_vec(labels, [rows], &Device::Cpu)
+    };
+    let mlp = |dtype: DType| -> Result<usize> {
+        let mut rng = Rng::seed(0);
+        let mut model: Sequential = Sequential::new()
+            .push(Linear::new(64, 128, &Device::Cpu, &mut rng)?)
+            .push(Gelu)
+            .push(Linear::new(128, 10, &Device::Cpu, &mut rng)?);
+        model.to_dtype(dtype)?;
+        let x = Tensor::randn([64, 64], dtype, &Device::Cpu, &mut rng)?;
+        let y = labels(64)?;
+        peak(|| model.forward(&x, Mode::TRAIN)?.cross_entropy(&y))
+    };
+    let transformer = |dtype: DType| -> Result<usize> {
+        let config = TransformerConfig::new(64, 32, 64, 4, 2);
+        let mut model = DecoderTransformer::new(config, &Device::Cpu, &mut Rng::seed(0))?;
+        model.to_dtype(dtype)?;
+        let ids = (0..4 * 32).map(|i| i * 7 % 64).collect::<Vec<i64>>();
+        let ids = Tensor::from_vec(ids, [4, 32], &Device::Cpu)?;
+        let y = labels(4 * 32)?;
+        peak(|| {
+            let logits = model.logits(&ids, Mode::TRAIN)?;
+            logits.reshape([4 * 32, 64])?.cross_entropy(&y)
+        })
+    };
+    // Ceilings just above what each takes now. Lower them when it gets cheaper.
+    for (name, wide, narrow, ceiling) in [
+        ("MLP", mlp(DType::F32)?, mlp(DType::F16)?, 80),
+        (
+            "transformer",
+            transformer(DType::F32)?,
+            transformer(DType::F16)?,
+            // 1.0.0 peaked at 1307 KiB. The weight gradients are formed in
+            // `F32`, where the CPU's matrix kernel is fast, and with `rayon`
+            // that kernel packs its operands once for every thread.
+            if cfg!(feature = "rayon") { 1300 } else { 1150 },
+        ),
+    ] {
+        let kib = narrow >> 10;
+        assert!(kib <= ceiling, "{name}: {kib} KiB in F16");
+        assert!(2 * narrow <= wide + wide / 8, "{name}: {narrow} of {wide}");
+    }
     Ok(())
 }

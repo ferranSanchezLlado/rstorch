@@ -458,6 +458,9 @@ where
 }
 
 #[cfg(test)]
+mod ops;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::Device;

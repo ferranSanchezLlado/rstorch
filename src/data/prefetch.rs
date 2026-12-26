@@ -104,12 +104,24 @@ where
     ///
     /// If the operating system refuses to start a thread.
     pub fn batches_for_epoch(&self, epoch: u64) -> PrefetchBatches<D::Batch> {
+        self.batches_from(epoch, 0)
+    }
+
+    /// The batches of epoch `epoch` from batch number `batch` on, as
+    /// [`DataLoader::batches_from`]. No thread builds the ones before.
+    ///
+    /// # Panics
+    ///
+    /// If the operating system refuses to start a thread.
+    pub fn batches_from(&self, epoch: u64, batch: usize) -> PrefetchBatches<D::Batch> {
         let plan = Arc::new(self.loader.plan(epoch));
         let total = plan.num_batches();
+        let first = batch.min(total);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                claimed: 0,
-                taken: 0,
+                claimed: first,
+                taken: first,
+                skipped: 0,
                 stopped: false,
                 ready: BTreeMap::new(),
             }),
@@ -123,7 +135,7 @@ where
             total,
             workers: Vec::new(),
         };
-        for worker in 0..self.workers.min(self.depth).min(total) {
+        for worker in 0..self.workers.min(self.depth).min(total - first) {
             let dataset = Arc::clone(self.loader.dataset());
             let (plan, shared, depth) = (Arc::clone(&plan), Arc::clone(&shared), self.depth);
             let handle = std::thread::Builder::new()
@@ -145,12 +157,16 @@ struct Shared<B> {
     room: Condvar,
 }
 
-/// Batches are numbered in delivery order; `taken <= claimed` always.
+/// Batches are numbered in delivery order; `taken <= claimed` always. At most
+/// `depth` of them are alive here: the `claimed - taken` ones ahead of the
+/// consumer, and the `skipped` ones behind it.
 struct State<B> {
     /// The next batch a worker will start on.
     claimed: usize,
     /// The next batch the consumer will receive.
     taken: usize,
+    /// How many batches the consumer skipped that a worker is still building.
+    skipped: usize,
     stopped: bool,
     /// Finished batches not taken yet, which can finish out of order.
     ready: BTreeMap<usize, Result<B>>,
@@ -173,7 +189,7 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
                 .wait_while(shared.lock(), |state| {
                     !state.stopped
                         && state.claimed < plan.num_batches()
-                        && state.claimed - state.taken >= depth
+                        && state.claimed - state.taken + state.skipped >= depth
                 })
                 .unwrap_or_else(PoisonError::into_inner);
             if state.stopped || state.claimed >= plan.num_batches() {
@@ -195,8 +211,18 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
                 "the dataset panicked while building batch {number}: {message}"
             )))
         });
-        shared.lock().ready.insert(number, batch);
-        shared.finished.notify_one();
+        let mut state = shared.lock();
+        if number >= state.taken {
+            state.ready.insert(number, batch);
+            drop(state);
+            shared.finished.notify_one();
+        } else {
+            // The consumer skipped it. Its place is free once it is gone.
+            drop(state);
+            drop(batch);
+            shared.lock().skipped -= 1;
+            shared.room.notify_all();
+        }
     }
 }
 
@@ -209,6 +235,11 @@ fn work<D: Dataset>(dataset: &D, plan: &Plan, shared: &Shared<D::Batch>, depth: 
 /// an [`Error::Data`]. The exception is an error that a GPU only finds while
 /// executing: it belongs to the device, not to a thread, so it surfaces at
 /// whichever read back to the host comes next (see [`Error`]).
+///
+/// `nth` drops the batches it passes over, and no thread starts on one of them
+/// any more. One that is being built at that moment counts towards the depth
+/// until it is finished. To start an epoch late, use [`PrefetchLoader::batches_from`], which
+/// never builds them.
 ///
 /// Dropping the iterator stops the threads and waits for them, so an early
 /// `break` takes as long as the batches that are being built at that moment.
@@ -240,6 +271,24 @@ impl<B> Iterator for PrefetchBatches<B> {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Result<B>> {
+        let mut state = self.shared.lock();
+        let next = state.taken.saturating_add(n).min(self.total);
+        let kept = state.ready.split_off(&next);
+        let finished = std::mem::replace(&mut state.ready, kept);
+        state.skipped += state.claimed.min(next) - state.taken;
+        state.taken = next;
+        state.claimed = state.claimed.max(next);
+        drop(state);
+        // The finished ones go here, outside of the lock. The others go in the
+        // worker that is building them.
+        let dropped = finished.len();
+        drop(finished);
+        self.shared.lock().skipped -= dropped;
+        self.shared.room.notify_all();
+        self.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -279,6 +328,7 @@ mod tests {
     use crate::data::TensorDataset;
     use crate::device::Device;
     use crate::tensor::Tensor;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -328,6 +378,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every start, by `batches_from` and by `nth`, with and without threads.
+    #[test]
+    fn a_late_start_yields_the_rest_of_the_epoch() {
+        for drop_last in [false, true] {
+            let loader = DataLoader::new(Hooked(23, |_| Ok(())), 4)
+                .shuffle(5)
+                .drop_last(drop_last)
+                .prefetch(3, 4);
+            let serial = loader.loader();
+            let whole: Vec<_> = serial.batches_for_epoch(2).map(Result::unwrap).collect();
+            for start in 0..=whole.len() + 2 {
+                let rest = whole.get(start..).unwrap_or(&[]);
+                let ahead = loader.batches_from(2, start);
+                assert_eq!(
+                    (ahead.len(), ahead.workers.len()),
+                    (rest.len(), rest.len().min(3))
+                );
+                assert_eq!(ahead.map(Result::unwrap).collect::<Vec<_>>(), rest);
+                let plain = serial.batches_from(2, start);
+                assert_eq!(plain.len(), rest.len());
+                assert_eq!(plain.map(Result::unwrap).collect::<Vec<_>>(), rest);
+
+                let mut ahead = loader.batches_for_epoch(2);
+                let mut plain = serial.batches_for_epoch(2);
+                for _ in 0..2 {
+                    let expected = plain.nth(start).map(Result::unwrap);
+                    assert_eq!(ahead.nth(start).map(Result::unwrap), expected);
+                    assert_eq!(ahead.len(), plain.len());
+                }
+                assert_eq!(
+                    serial
+                        .batches_for_epoch(2)
+                        .nth(start)
+                        .map(Result::unwrap)
+                        .as_ref(),
+                    rest.first()
+                );
+            }
+            assert!(serial.batches().nth(usize::MAX).is_none());
+            assert!(loader.batches().nth(usize::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn a_late_start_does_not_build_what_it_skips() {
+        let built = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&built);
+        let dataset = Hooked(50, move |first| {
+            log.lock().unwrap().push(first);
+            Ok(())
+        });
+        let loader = DataLoader::new(dataset, 1).prefetch(4, 3);
+        assert_eq!(loader.batches_from(0, 40).count(), 10);
+        assert_eq!(loader.loader().batches_from(0, 40).count(), 10);
+        assert!(loader.loader().batches().nth(45).is_some());
+        assert!(built.lock().unwrap().drain(..).all(|first| first >= 40));
+
+        // Threads already run here, but only as far ahead as `depth`.
+        let mut batches = loader.batches();
+        batches.nth(40).unwrap().unwrap();
+        drop(batches);
+        assert!(
+            built
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&first| !(3..40).contains(&first))
+        );
+    }
+
+    /// Batch 0 is being built when it is skipped. Every batch is a handle on one
+    /// `Arc`, whose count says how many are alive.
+    #[test]
+    fn a_batch_skipped_while_it_is_built_counts_until_it_is_dropped() {
+        struct Handles {
+            alive: Arc<()>,
+            started: Arc<Barrier>,
+            released: Arc<Barrier>,
+        }
+        impl Dataset for Handles {
+            type Batch = Arc<()>;
+
+            fn len(&self) -> usize {
+                7
+            }
+
+            fn batch(&self, indices: &[usize]) -> Result<Arc<()>> {
+                if indices == [0] {
+                    self.started.wait();
+                    self.released.wait();
+                }
+                Ok(Arc::clone(&self.alive))
+            }
+        }
+        let alive = Arc::new(());
+        let (started, released) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let dataset = Handles {
+            alive: Arc::clone(&alive),
+            started: Arc::clone(&started),
+            released: Arc::clone(&released),
+        };
+        let mut batches = DataLoader::new(dataset, 1).prefetch(2, 2).batches();
+        started.wait();
+        // Batches 0 and 1 are skipped, 2 and 3 taken and dropped.
+        batches.nth(2).unwrap().unwrap();
+        // The other worker goes on to build batch 3, and has to stop there:
+        // with the unfinished batch 0 that makes two.
+        while !batches.shared.lock().ready.contains_key(&3) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let claimed = batches.shared.lock().claimed;
+        released.wait();
+        assert_eq!(claimed, 4);
+        batches.next().unwrap().unwrap();
+        assert_eq!(batches.by_ref().map(Result::unwrap).count(), 3);
+        while !batches.workers.iter().all(JoinHandle::is_finished) {
+            std::thread::yield_now();
+        }
+        // Finished threads have dropped the dataset, but not what is in `ready`.
+        assert_eq!(Arc::strong_count(&alive), 1);
+        assert!(batches.next().is_none());
     }
 
     #[test]
