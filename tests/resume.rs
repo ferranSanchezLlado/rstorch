@@ -1,6 +1,9 @@
 //! "Stop, restart, same loss": a run that is saved, dropped, rebuilt and
 //! restored takes the same steps as one that was never interrupted.
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[path = "common/cuda.rs"]
+mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[path = "common/metal.rs"]
 mod metal;
@@ -493,14 +496,15 @@ fn every_layer_that_drops_has_a_named_stream() -> Result<()> {
     Ok(())
 }
 
-/// On Metal some gradients are summed in a varying order, so two runs differ
+/// On a GPU some gradients are summed in a varying order, so two runs differ
 /// after a step whether or not one was interrupted. What is restored, and the
 /// first forward pass from there, still have to be exact.
-#[cfg(all(feature = "metal", target_os = "macos"))]
-#[test]
-fn a_restored_run_starts_from_the_same_point_on_metal() -> Result<()> {
-    fn check<R: Run>(name: &str) -> Result<()> {
-        let device = Device::Metal(0);
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+))]
+fn a_restored_run_starts_from_the_same_point(device: Device) -> Result<()> {
+    fn check<R: Run>(name: &str, device: Device) -> Result<()> {
         let mut run = R::build(0, &device)?;
         for _ in 0..4 {
             run.step()?;
@@ -512,10 +516,25 @@ fn a_restored_run_starts_from_the_same_point_on_metal() -> Result<()> {
         assert_eq!(resumed.step()?, run.step()?, "{name}");
         Ok(())
     }
+    check::<MlpRun>("gpu-mlp", device)?;
+    check::<LstmRun>("gpu-lstm", device)?;
+    check::<TransformerRun>("gpu-transformer", device)
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn a_restored_run_starts_from_the_same_point_on_metal() -> Result<()> {
     if metal::available() {
-        check::<MlpRun>("metal-mlp")?;
-        check::<LstmRun>("metal-lstm")?;
-        check::<TransformerRun>("metal-transformer")?;
+        a_restored_run_starts_from_the_same_point(Device::Metal(0))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn a_restored_run_starts_from_the_same_point_on_cuda() -> Result<()> {
+    if cuda::available() {
+        a_restored_run_starts_from_the_same_point(Device::Cuda(0))?;
     }
     Ok(())
 }
