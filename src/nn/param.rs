@@ -46,6 +46,13 @@ pub struct Param {
     frozen: bool,
 }
 
+/// See [`Param::snapshot`].
+pub(crate) struct ParamSnapshot {
+    value: Tensor,
+    leaf: Option<Tensor>,
+    frozen: bool,
+}
+
 impl Param {
     /// Wrap `value` as a fresh trainable parameter with a new identity and,
     /// for floating-point values, its cached traced leaf.
@@ -59,7 +66,7 @@ impl Param {
         let leaf = value
             .dtype()
             .is_float()
-            .then(|| autograd::make_leaf(value.clone(), key));
+            .then(|| autograd::make_leaf("Param::get", value.clone(), key));
         Param {
             value,
             leaf,
@@ -109,13 +116,36 @@ impl Param {
         self.leaf = value
             .dtype()
             .is_float()
-            .then(|| autograd::make_leaf(value.clone(), self.key));
+            .then(|| autograd::make_leaf("Param::get", value.clone(), self.key));
         self.value = value;
         Ok(())
     }
 
+    /// Everything that can change in this parameter, for
+    /// [`put_back`](Self::put_back).
+    pub(crate) fn snapshot(&self) -> ParamSnapshot {
+        ParamSnapshot {
+            value: self.value.clone(),
+            leaf: self.leaf.clone(),
+            frozen: self.frozen,
+        }
+    }
+
+    /// Undo every change since `snapshot` was taken of this parameter. Unlike
+    /// [`set`](Self::set) with the old value, which starts a new leaf, this
+    /// makes [`get`](Self::get) return the very tensor it did before, so that a
+    /// computation using reads from both sides sees one leaf.
+    pub(crate) fn put_back(&mut self, snapshot: &ParamSnapshot) {
+        self.value = snapshot.value.clone();
+        self.leaf = snapshot.leaf.clone();
+        self.frozen = snapshot.frozen;
+    }
+
     /// Mark this parameter frozen: [`get`](Param::get) never traces it and
     /// the optimizer skips it (legitimately, because freezing is explicit).
+    ///
+    /// [`ModuleExt::freeze`](crate::nn::ModuleExt::freeze) does this by path
+    /// for the parameters inside a model, and describes what freezing covers.
     pub fn freeze(&mut self) {
         self.frozen = true;
     }

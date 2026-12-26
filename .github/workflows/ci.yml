@@ -143,6 +143,10 @@ jobs:
       __EGL_VENDOR_LIBRARY_FILENAMES: /dev/null
       # Lavapipe's F32 workgroup reductions are unreliable; select the
       # one-invocation-per-row kernels while retaining parallel rows.
+      # F32 `reduce` and the F16 row kernels have no such version. The
+      # conformance suite also runs them with threads held up at every barrier;
+      # if lavapipe cannot do that, `RSTORCH_SKIP_STALLED_ROW_TESTS: "1"` skips
+      # that one test and leaves the rest of the suite on.
       RSTORCH_WGPU_SERIAL_ROWS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -185,8 +189,9 @@ jobs:
       - name: Test the WGPU integration suites
         run: >
           cargo test --features wgpu
-          --test wgpu_training --test wgpu_fused_parity
+          --test wgpu_training --test wgpu_workloads --test wgpu_fused_parity
           --test wgpu_conv_backward --test wgpu_f16
+          --test recurrent --test generation
       # `wgpu_f16` is not skipped: it asks the adapter for `SHADER_F16` and
       # asserts native F16 results when the feature is present and a loud
       # `Error::Unsupported` when it is not, so it is meaningful either way on
@@ -319,12 +324,14 @@ jobs:
       # hardware is not guaranteed, so this is execution evidence, not a
       # persistent hardware-availability claim.
       - name: Test Metal training
-        run: cargo +stable test --features metal --test metal_training
+        run: cargo +stable test --features metal --test metal_training --test metal_workloads
       # `metal` is the default feature, so these two suites are the parity
       # evidence for the fused kernels and the conv/pool backward geometries
       # that the conformance table deliberately does not cover.
       - name: Test Metal fused parity and conv backward
         run: cargo +stable test --features metal --test metal_fused_parity --test metal_conv_backward
+      - name: Test the recurrent layers and generation on Metal
+        run: cargo +stable test --features metal --test recurrent --test generation
       # `backend::conformance` is a `#[cfg(test)] pub(crate) mod`, so its op ×
       # dtype table has no test target of its own; it runs from the in-crate
       # test `backend::metal::tests::required_backend_table_matches_cpu`. This
@@ -339,6 +346,9 @@ jobs:
           cargo +stable test --features metal --lib backend::metal:: -- --nocapture \
             | tee "$RUNNER_TEMP/metal-lib.log"
           grep -qE 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/metal-lib.log"
+      # The only lane that links Accelerate: elsewhere the feature is a no-op.
+      - name: Test the CPU backend on Accelerate
+        run: cargo +stable test --features accelerate --lib backend::cpu
 
   ct20-macos-boundary:
     name: CT20 wrong-device boundary (macOS)

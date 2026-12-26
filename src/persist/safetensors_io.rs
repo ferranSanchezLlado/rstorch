@@ -13,8 +13,11 @@ use crate::error::{Error, Result};
 use crate::persist::atomic::write_atomic;
 use crate::persist::host_tensor::{HostTensor, byte_len, from_st_dtype, to_st_dtype};
 use crate::persist::options::Limits;
-use safetensors::tensor::{Metadata, SafeTensors, TensorView};
+use safetensors::tensor::{Metadata, SafeTensors, TensorInfo, TensorView};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 /// Turn a [`safetensors`] error into a persistence error without leaking the
@@ -181,9 +184,176 @@ pub(crate) fn check_writer(tensors: &BTreeMap<String, HostTensor>, limits: &Limi
     Ok(())
 }
 
+/// Open `path` if it is a regular file of at most `cap` bytes, returning the
+/// handle and its length.
+///
+/// The length describes the opened handle, but a regular file can still grow
+/// afterwards, so a caller reading to the end must bound the read as well.
+fn open_capped(path: &Path, cap: u64) -> Result<(File, u64)> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::persistence(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    Limits::check("file bytes", meta.len(), cap)?;
+    Ok((file, meta.len()))
+}
+
+/// Read all of `path`, never buffering more than `cap` bytes.
+///
+/// The handle is opened once and everything is derived from it: a cap taken
+/// from a separate `fs::metadata` call and then handed to `fs::read` would be
+/// advisory only, because the read runs to EOF no matter what the earlier stat
+/// said. Two ways that bites: a stat of a non-regular file (a FIFO reports
+/// length 0) passes any cap and then streams unboundedly, and a regular file
+/// can be grown or swapped between the stat and the read. So: reject anything
+/// that is not a regular file, and bound the read itself.
+pub(crate) fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let (file, _) = open_capped(path, cap)?;
+    // Read one byte past the cap so an over-cap file is detected rather than
+    // silently truncated to a prefix that might still parse.
+    let mut buffer = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut buffer)?;
+    Limits::check("file bytes", buffer.len() as u64, cap)?;
+    Ok(buffer)
+}
+
+/// The largest whole file `limits` admit: header plus all tensor data.
+fn file_cap(limits: &Limits) -> u64 {
+    limits
+        .max_metadata_bytes
+        .saturating_add(limits.max_total_bytes)
+        .saturating_add(8)
+}
+
+/// Enforce every structural limit against the *declared* metadata.
+fn check_declared(metadata: &Metadata, limits: &Limits) -> Result<()> {
+    let infos = metadata.tensors();
+    Limits::check("record count", infos.len() as u64, limits.max_records)?;
+    let mut total: u64 = 0;
+    for (name, info) in &infos {
+        Limits::check("name length", name.len() as u64, limits.max_string_bytes)?;
+        Limits::check("rank", info.shape.len() as u64, limits.max_rank)?;
+        let (start, end) = info.data_offsets;
+        let n = end.saturating_sub(start) as u64;
+        Limits::check("tensor bytes", n, limits.max_tensor_bytes)?;
+        total = total
+            .checked_add(n)
+            .ok_or_else(|| Error::persistence("total byte length overflow"))?;
+    }
+    Limits::check("total bytes", total, limits.max_total_bytes)?;
+    if let Some(values) = metadata.metadata() {
+        check_metadata(values, limits)?;
+    }
+    Ok(())
+}
+
+/// A safetensors file opened by its header alone: tensor data stays on disk
+/// until it is asked for by name.
+pub(crate) struct TensorFile {
+    file: File,
+    metadata: Metadata,
+    data_start: u64,
+}
+
+impl TensorFile {
+    /// Open `path` and validate its header with the checks [`load_tensors`]
+    /// applies, except that a dtype the crate does not model is only an error
+    /// once that tensor is read.
+    pub(crate) fn open(path: &Path, limits: &Limits) -> Result<Self> {
+        let (mut file, file_len) = open_capped(path, file_cap(limits))?;
+        if file_len < 8 {
+            return Err(Error::persistence(format!(
+                "file too short: {file_len} bytes"
+            )));
+        }
+        let mut prefix = [0u8; 8];
+        file.read_exact(&mut prefix)?;
+        let header_len = u64::from_le_bytes(prefix);
+        Limits::check("metadata bytes", header_len, limits.max_metadata_bytes)?;
+        // Checked against the real length before the header is allocated.
+        if header_len > file_len - 8 {
+            return Err(Error::persistence(
+                "declared metadata extends past end of file",
+            ));
+        }
+        let mut header = vec![
+            0u8;
+            usize::try_from(header_len).map_err(|_| {
+                Error::persistence("metadata byte length does not fit this platform")
+            })?
+        ];
+        file.read_exact(&mut header)?;
+        reject_duplicate_json_keys(&header)?;
+        // Deserializing `Metadata` also validates that the offsets tile the
+        // data section and agree with every declared shape.
+        let metadata: Metadata = serde_json::from_slice(&header)
+            .map_err(|e| Error::persistence_with("safetensors read metadata failed", e))?;
+        check_declared(&metadata, limits)?;
+        let data_start = 8 + header_len;
+        if data_start.checked_add(metadata.data_len() as u64) != Some(file_len) {
+            return Err(Error::persistence(
+                "declared tensor data does not match the file length",
+            ));
+        }
+        Ok(Self {
+            file,
+            metadata,
+            data_start,
+        })
+    }
+
+    /// What the header says about each tensor, in file order so that reading
+    /// them in turn is sequential.
+    pub(crate) fn tensors(&self) -> Vec<(String, TensorInfo)> {
+        let mut tensors: Vec<_> = self
+            .metadata
+            .tensors()
+            .into_iter()
+            .map(|(name, info)| (name, info.clone()))
+            .collect();
+        tensors.sort_by(|(a, x), (b, y)| (x.data_offsets, a).cmp(&(y.data_offsets, b)));
+        tensors
+    }
+
+    /// Bytes of tensor data the file declares.
+    pub(crate) fn data_len(&self) -> u64 {
+        self.metadata.data_len() as u64
+    }
+
+    /// Read one tensor's data.
+    pub(crate) fn read(&mut self, name: &str) -> Result<HostTensor> {
+        let shape = self.info(name)?.shape.clone();
+        let all = 0..shape.iter().product();
+        let (dtype, _, bytes) = self.read_elements(name, all)?.into_parts();
+        HostTensor::from_bytes(dtype, shape, bytes)
+    }
+
+    /// Read the elements `range` of one tensor, counted in row-major order.
+    pub(crate) fn read_elements(&mut self, name: &str, range: Range<usize>) -> Result<HostTensor> {
+        let info = self.info(name)?;
+        let dtype = from_st_dtype(info.dtype)?;
+        let start = info.data_offsets.0 + range.start * dtype.size_in_bytes();
+        let mut bytes = vec![0u8; range.len() * dtype.size_in_bytes()];
+        self.file
+            .seek(SeekFrom::Start(self.data_start + start as u64))?;
+        self.file.read_exact(&mut bytes)?;
+        HostTensor::from_bytes(dtype, vec![range.len()], bytes)
+    }
+
+    fn info(&self, name: &str) -> Result<&TensorInfo> {
+        self.metadata
+            .info(name)
+            .ok_or_else(|| Error::persistence(format!("tensor `{name}` is not in the file")))
+    }
+}
+
 /// Read the whole file into memory with an up-front size cap, then parse and
-/// return `(header_size, Metadata, full_buffer)` after enforcing every limit
-/// on the *declared* sizes — before any tensor data is materialized.
+/// return `(Metadata, full_buffer)` after enforcing every limit on the
+/// *declared* sizes — before any tensor data is materialized.
 ///
 /// The buffer is returned so the caller can hand out tensor views without a
 /// second read; every declared offset in the metadata has already been
@@ -191,36 +361,7 @@ pub(crate) fn check_writer(tensors: &BTreeMap<String, HostTensor>, limits: &Limi
 pub(crate) fn read_and_validate(path: &Path, limits: &Limits) -> Result<(Metadata, Vec<u8>)> {
     // 1. File length cap before we allocate a buffer for it. The whole file is
     //    header + all tensor data, so bound it by metadata + total budget.
-    //
-    //    The handle is opened once and everything below is derived from it: a
-    //    cap taken from a separate `fs::metadata` call and then handed to
-    //    `fs::read` would be advisory only, because the read runs to EOF no
-    //    matter what the earlier stat said. Two ways that bites: a stat of a
-    //    non-regular file (a FIFO reports length 0) passes any cap and then
-    //    streams unboundedly, and a regular file can be grown or swapped
-    //    between the stat and the read. So: reject anything that is not a
-    //    regular file, and bound the read itself.
-    use std::io::Read as _;
-    let file = std::fs::File::open(path)?;
-    let file_meta = file.metadata()?;
-    if !file_meta.is_file() {
-        return Err(Error::persistence(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    let file_cap = limits
-        .max_metadata_bytes
-        .saturating_add(limits.max_total_bytes)
-        .saturating_add(8);
-    Limits::check("file bytes", file_meta.len(), file_cap)?;
-
-    // Read one byte past the cap so an over-cap file is detected rather than
-    // silently truncated to a prefix that might still parse.
-    let mut buffer = Vec::new();
-    file.take(file_cap.saturating_add(1))
-        .read_to_end(&mut buffer)?;
-    Limits::check("file bytes", buffer.len() as u64, file_cap)?;
+    let buffer = read_capped(path, file_cap(limits))?;
 
     // 2. Header (metadata) size cap: the first 8 bytes are the little-endian
     //    header length. Check it before trusting the rest of the header.
@@ -250,23 +391,7 @@ pub(crate) fn read_and_validate(path: &Path, limits: &Limits) -> Result<(Metadat
 
     // 4. Enforce structural limits against the *declared* metadata before the
     //    caller slices out any tensor data.
-    let infos = metadata.tensors();
-    Limits::check("record count", infos.len() as u64, limits.max_records)?;
-    let mut total: u64 = 0;
-    for (name, info) in &infos {
-        Limits::check("name length", name.len() as u64, limits.max_string_bytes)?;
-        Limits::check("rank", info.shape.len() as u64, limits.max_rank)?;
-        let (start, end) = info.data_offsets;
-        let n = end.saturating_sub(start) as u64;
-        Limits::check("tensor bytes", n, limits.max_tensor_bytes)?;
-        total = total
-            .checked_add(n)
-            .ok_or_else(|| Error::persistence("total byte length overflow"))?;
-    }
-    Limits::check("total bytes", total, limits.max_total_bytes)?;
-    if let Some(values) = metadata.metadata() {
-        check_metadata(values, limits)?;
-    }
+    check_declared(&metadata, limits)?;
 
     Ok((metadata, buffer))
 }
@@ -279,7 +404,7 @@ pub(crate) fn read_and_validate(path: &Path, limits: &Limits) -> Result<(Metadat
 /// `serde_json` does the lexing (escapes, surrogate pairs, malformed
 /// brackets, trailing data); the visitor below adds the two rules it does not
 /// enforce for us — no repeated key in any object, and a nesting bound.
-fn reject_duplicate_json_keys(header: &[u8]) -> Result<()> {
+pub(crate) fn reject_duplicate_json_keys(header: &[u8]) -> Result<()> {
     serde_json::from_slice::<Checked>(header)
         .map(|_| ())
         .map_err(|e| Error::persistence_with("invalid safetensors JSON header", e))

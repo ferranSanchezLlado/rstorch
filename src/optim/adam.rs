@@ -2,6 +2,8 @@
 
 use crate::autograd::Grads;
 use crate::backend::{FusedOp, dispatch};
+use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::nn::{Module, Param};
 use crate::persist::Envelope;
@@ -95,12 +97,19 @@ impl Rule for AdamRule {
         hyper.lr_scale
     }
 
-    fn check(&self, param: &Param, hyper: AdamGroup, lr: f64, clock: u64) -> Result<()> {
+    fn check(&self, dtype: DType, hyper: AdamGroup, lr: f64, clock: u64) -> Result<()> {
         // Exactly the scalars the step will hand the kernel, including its
         // own bias-correction clock.
         let scalars = kernel_scalars(lr, hyper, self.decoupled, clock);
-        let acc = param.value().dtype().accumulation_dtype();
-        crate::optim::validate::adam_scalars("step", &scalars, acc)
+        crate::optim::validate::adam_scalars("step", &scalars, dtype)
+    }
+
+    fn start(&self, weights: &Tensor) -> Result<Moments> {
+        let zeros = weights.zeros_like()?;
+        Ok(Moments {
+            m: zeros.clone(),
+            v: zeros,
+        })
     }
 
     /// The formula in [`Adam`]'s docs.
@@ -110,32 +119,29 @@ impl Rule for AdamRule {
     /// which is the definition the two agree on. `weights` and `grad` arrive
     /// already widened to the accumulation dtype, and the value returned is
     /// narrowed back by the caller.
-    fn update(&self, update: Update<'_, Self>) -> Result<(Tensor, Moments)> {
+    fn update(&self, update: Update<'_, Self>) -> Result<Tensor> {
         let Update {
             hyper,
             lr,
             weights,
             grad,
-            previous,
+            buffers,
             clock,
         } = update;
         let decoupled = self.decoupled;
-        let (previous_m, previous_v) = match previous {
-            Some(moments) => (moments.m.clone(), moments.v.clone()),
-            None => {
-                let zeros = Tensor::zeros(weights.dims(), weights.dtype(), &weights.device())?;
-                (zeros.clone(), zeros)
-            }
-        };
         let scalars = kernel_scalars(lr, hyper, decoupled, clock);
+        if weights.device() == Device::Cpu {
+            let state = &mut [&mut buffers.m, &mut buffers.v];
+            return engine::step_on_cpu(FusedOp::AdamStep, &weights, &grad, state, &scalars);
+        }
         // Materialize the four backend inputs in a short scope. The fallback
         // consumes `grad` and the weight/moment handles after this call.
         let fused = {
             let inputs = [
                 weights.ready_view()?,
                 grad.ready_view()?,
-                previous_m.ready_view()?,
-                previous_v.ready_view()?,
+                buffers.m.ready_view()?,
+                buffers.v.ready_view()?,
             ];
             dispatch::backend(inputs[0].device()).fused(FusedOp::AdamStep, &inputs, &scalars)
         };
@@ -164,10 +170,12 @@ impl Rule for AdamRule {
                 if hyper.weight_decay != 0.0 && !decoupled {
                     g = g.add(&weights.mul_scalar(hyper.weight_decay)?)?;
                 }
-                let next_m = previous_m
+                let next_m = buffers
+                    .m
                     .mul_scalar(hyper.beta1)?
                     .add(&g.mul_scalar(1.0 - hyper.beta1)?)?;
-                let next_v = previous_v
+                let next_v = buffers
+                    .v
                     .mul_scalar(hyper.beta2)?
                     .add(&g.mul(&g)?.mul_scalar(1.0 - hyper.beta2)?)?;
 
@@ -184,7 +192,8 @@ impl Rule for AdamRule {
             }
             Err(error) => return Err(error),
         };
-        Ok((next, Moments { m, v }))
+        *buffers = Moments { m, v };
+        Ok(next)
     }
 
     fn hypers(&self, base: AdamGroup) -> Vec<(&'static str, f64)> {
@@ -199,6 +208,10 @@ impl Rule for AdamRule {
 
     fn buffers(moments: &Moments) -> Vec<(&'static str, &Tensor)> {
         vec![("m", &moments.m), ("v", &moments.v)]
+    }
+
+    fn read_by_update(moments: &Moments, _hyper: AdamGroup, _dtype: DType) -> [Option<&Tensor>; 2] {
+        [Some(&moments.m), Some(&moments.v)]
     }
 
     fn adopt(&mut self, base: &mut AdamGroup, incoming: &Incoming) -> Result<()> {
@@ -232,10 +245,8 @@ impl Rule for AdamRule {
         Ok(())
     }
 
-    fn decode(&self, decode: Decode<'_, Self>) -> Result<Moments> {
-        let Decode {
-            path, saved, value, ..
-        } = decode;
+    fn decode(&self, decode: Decode<'_>) -> Result<Moments> {
+        let Decode { path, saved, value } = decode;
         let mut m = None;
         let mut v = None;
         for (name, host) in &saved.buffers {
@@ -404,6 +415,11 @@ impl Adam {
     /// predicate first. `configure` is re-evaluated on every step against the
     /// current defaults, so a later [`set_lr`](Adam::set_lr) or builder call
     /// still reaches groups that do not override that particular field.
+    ///
+    /// The closures should do nothing but answer. A step asks them once per
+    /// parameter, and saving or loading may ask them too. What they remember is
+    /// in no checkpoint, so a run whose groups change over time by themselves is
+    /// not resumed exactly.
     #[must_use]
     pub fn group(
         mut self,
@@ -450,6 +466,10 @@ impl Adam {
     ///   does not match its parameter, and
     ///   [`Error::InvalidArg`](crate::Error::InvalidArg) if a parameter is not a
     ///   float tensor or the module visits one parameter twice.
+    /// - The deferred failure of an accelerator behind a gradient, a parameter or
+    ///   this optimizer's state, if it is known just before the first update. The
+    ///   step does not wait to find out, and on CUDA and WGPU the host may not
+    ///   have asked yet: see [`Device::synchronize`](crate::Device::synchronize).
     pub fn step(&mut self, model: &mut dyn Module, grads: Grads) -> Result<()> {
         self.engine.step(model, grads)
     }
@@ -568,9 +588,12 @@ mod tests {
     use super::*;
     use crate::nn::Mode;
     use crate::optim::testkit::{
-        Net, REGRESSION_XS, Solo, assert_an_exhausted_clock_outranks_an_invalid_hyperparameter,
+        Net, REGRESSION_XS, Solo, assert_a_renaming_mutable_walk_is_refused,
+        assert_a_step_resolves_each_group_once,
+        assert_an_exhausted_clock_outranks_an_invalid_hyperparameter,
         assert_converges_on_a_tiny_regression, assert_every_rejection_is_atomic,
-        assert_next_step_is_refused, assert_state_round_trips, close, with_clocks,
+        assert_next_step_is_refused, assert_state_left_behind_by_a_conversion_is_refused,
+        assert_state_round_trips, assert_unstable_walks_are_refused, close, with_clocks,
     };
 
     /// One update of `model` under `opt`, panicking on anything but success.
@@ -889,6 +912,31 @@ mod tests {
     #[test]
     fn a_rejected_step_leaves_parameters_moments_and_clocks_untouched() {
         assert_every_rejection_is_atomic(|| AdamW::new(0.1, 0.01).engine);
+    }
+
+    #[test]
+    fn a_parameter_converted_after_a_step_is_refused_before_any_update() {
+        assert_state_left_behind_by_a_conversion_is_refused(|| Adam::new(0.1).engine);
+        assert_state_left_behind_by_a_conversion_is_refused(|| AdamW::new(0.1, 0.01).engine);
+    }
+
+    #[test]
+    fn a_step_applies_the_hyperparameters_it_validated() {
+        assert_a_step_resolves_each_group_once(
+            || AdamW::new(0.1, 0.01).engine,
+            |g| g.lr_scale(-1.0),
+        );
+    }
+
+    #[test]
+    fn a_module_whose_walks_change_between_calls_is_refused() {
+        assert_unstable_walks_are_refused(|| Adam::new(0.1).engine, |g| g.lr_scale(0.0));
+        assert_unstable_walks_are_refused(|| AdamW::new(0.1, 0.01).engine, |g| g.lr_scale(0.0));
+    }
+
+    #[test]
+    fn a_mutable_walk_that_renames_parameters_is_refused() {
+        assert_a_renaming_mutable_walk_is_refused(AdamW::new(0.1, 0.01).engine);
     }
 
     #[test]

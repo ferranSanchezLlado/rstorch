@@ -34,6 +34,12 @@ struct WithParam {
 }
 
 #[derive(Module)]
+struct WithRng {
+    #[module(rng)]
+    noise: Rng,
+}
+
+#[derive(Module)]
 struct WithBuffer {
     running_mean: Tensor,
     running_var: Tensor,
@@ -110,6 +116,7 @@ struct Composite {
 #[test]
 fn all_supported_shapes_implement_module() {
     assert_module::<WithParam>();
+    assert_module::<WithRng>();
     assert_module::<WithBuffer>();
     assert_module::<WithOptions>();
     assert_module::<WithChild>();

@@ -5,9 +5,14 @@
 //! group-predicate tests match on `bias` and `norm`, which is the standard
 //! transformer recipe the design calls out.
 
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::nn::visit::{Visitor, VisitorMut};
 use crate::nn::{Mode, Module, ModuleExt, Param};
 use crate::persist::Envelope;
 use crate::tensor::Tensor;
@@ -276,6 +281,70 @@ pub(crate) fn assert_every_rejection_is_atomic<R: Rule>(build: impl Fn() -> Engi
     check(build(), |opt, _| opt.set_lr(-1.0), refuse);
 }
 
+/// Moments are not converted with their parameter, so a step that would combine
+/// the two is refused before it updates the parameters visited earlier.
+pub(crate) fn assert_state_left_behind_by_a_conversion_is_refused<R: Rule>(
+    build: impl Fn() -> Engine<R>,
+) {
+    type Convert = fn(&Tensor) -> Result<Tensor>;
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(unused_mut))]
+    let mut conversions: Vec<Convert> = vec![|t| t.to_dtype(DType::F64)];
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if t(&[1.0]).to_device(&Device::Metal(0)).is_ok() {
+        conversions.push(|t| t.to_device(&Device::Metal(0)));
+    }
+    // One backward pass per parameter, so they need not share a dtype.
+    let grads = |model: &Net| {
+        let mut all = None;
+        model
+            .for_each_param(&mut |_, param| {
+                if !param.is_frozen() {
+                    let grads = param.get(Mode::TRAIN).sum_all()?.backward()?;
+                    all = Some(match all.take() {
+                        Some(sum) => grads.merge(sum)?,
+                        None => grads,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+        all.unwrap()
+    };
+    for convert in conversions {
+        let (mut model, mut opt) = (Net::ones(), build());
+        for _ in 0..2 {
+            step_once(&mut opt, &mut model);
+        }
+        // The last parameter in the walk.
+        let bias = &mut model.head.bias;
+        bias.set(convert(bias.value()).unwrap()).unwrap();
+
+        let before = checkpoint(&opt, &model);
+        let trunk = values(model.trunk.weight.value());
+        let g = grads(&model);
+        let err = opt.step(&mut model, g).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::DTypeMismatch { op: "step", .. } | Error::DeviceMismatch { op: "step", .. }
+            ),
+            "{err}"
+        );
+        assert_eq!(values(model.trunk.weight.value()), trunk, "{err}");
+        assert_eq!(checkpoint(&opt, &model), before, "{err}");
+
+        // It only matters to a step that would update the parameter.
+        model.head.bias.freeze();
+        let g = grads(&model);
+        opt.step(&mut model, g).unwrap();
+        assert_ne!(values(model.trunk.weight.value()), trunk);
+        model.head.bias.unfreeze();
+        // An optimizer without state for it takes the converted parameter.
+        let g = grads(&model);
+        build().step(&mut model, g).unwrap();
+    }
+}
+
 /// The pre-pass's two bailouts are *ordered*, and which one a caller sees is
 /// observable: an exhausted clock outranks an out-of-range hyperparameter even
 /// though the walk meets the bad hyperparameter first (`trunk.weight` leads,
@@ -296,6 +365,179 @@ pub(crate) fn assert_an_exhausted_clock_outranks_an_invalid_hyperparameter<R: Ru
             .contains(&format!("{} step clock for parameter `head.bias`", R::NAME)),
         "{err}"
     );
+}
+
+/// A step must apply the hyperparameters it validated. Group predicates are
+/// arbitrary closures, so asking one a second time may get a different answer:
+/// this one answers "no" to exactly one evaluation per parameter and would put
+/// every later one into the group `invalid` configures.
+pub(crate) fn assert_a_step_resolves_each_group_once<R: Rule>(
+    build: impl Fn() -> Engine<R>,
+    invalid: impl Fn(R::Hyper) -> R::Hyper + Send + Sync + 'static,
+) {
+    let mut reference = Net::ones();
+    step_once(&mut build(), &mut reference);
+
+    let parameters = reference.snapshot().len();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mut opt = build();
+    opt.group(
+        move |_| counter.fetch_add(1, Ordering::Relaxed) >= parameters,
+        invalid,
+    );
+    let mut model = Net::ones();
+    step_once(&mut opt, &mut model);
+
+    assert_eq!(calls.load(Ordering::Relaxed), parameters);
+    assert_eq!(model.snapshot(), reference.snapshot());
+}
+
+/// Two parameters whose names trade places in the mutable walk once `swapped`.
+struct Swappable {
+    a: Param,
+    b: Param,
+    swapped: bool,
+}
+
+impl Module for Swappable {
+    fn visit(&self, v: &mut Visitor) {
+        v.param("a", &self.a);
+        v.param("b", &self.b);
+    }
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        let (a, b) = if self.swapped { ("b", "a") } else { ("a", "b") };
+        v.param(a, &mut self.a);
+        v.param(b, &mut self.b);
+    }
+}
+
+/// Hyperparameters are validated under the path the read walk reports. A
+/// mutable walk that reaches the same parameters under *other* paths is
+/// refused before anything moves.
+pub(crate) fn assert_a_renaming_mutable_walk_is_refused<R: Rule>(mut opt: Engine<R>) {
+    let mut model = Swappable {
+        a: Param::new(t(&[1.0])),
+        b: Param::new(t(&[2.0])),
+        swapped: false,
+    };
+    let grads = |model: &Swappable| {
+        let sum = model.a.get(Mode::TRAIN).add(&model.b.get(Mode::TRAIN));
+        sum.unwrap().sum_all().unwrap().backward().unwrap()
+    };
+    let weights = |model: &Swappable| (values(model.a.value()), values(model.b.value()));
+    let g = grads(&model);
+    opt.step(&mut model, g).unwrap();
+
+    model.swapped = true;
+    let (params, before) = (weights(&model), checkpoint(&opt, &model));
+    let g = grads(&model);
+    let err = opt.step(&mut model, g).unwrap_err();
+    assert!(matches!(err, Error::InvalidArg { op: "step", .. }), "{err}");
+    assert!(err.to_string().contains("walks disagree"), "{err}");
+    assert_eq!(weights(&model), params);
+    assert_eq!(checkpoint(&opt, &model), before);
+}
+
+/// Which walks of a [`Fickle`] module misreport `b`, counting from zero, and
+/// under what name (`None` leaves it out).
+type Script = fn(usize) -> Option<&'static str>;
+
+/// Two parameters, `a` and `b`, whose walks change from one call to the next.
+struct Fickle {
+    a: Param,
+    b: Param,
+    read: (Cell<usize>, Script),
+    write: (Cell<usize>, Script),
+}
+
+impl Fickle {
+    fn next((calls, script): &(Cell<usize>, Script)) -> Option<&'static str> {
+        script(calls.replace(calls.get() + 1))
+    }
+}
+
+impl Module for Fickle {
+    fn visit(&self, v: &mut Visitor) {
+        v.param("a", &self.a);
+        if let Some(name) = Fickle::next(&self.read) {
+            v.param(name, &self.b);
+        }
+    }
+    fn visit_mut(&mut self, v: &mut VisitorMut) {
+        v.param("a", &mut self.a);
+        if let Some(name) = Fickle::next(&self.write) {
+            v.param(name, &mut self.b);
+        }
+    }
+}
+
+/// One step over a [`Fickle`] module, with every parameter named `old` frozen
+/// in place by a zero learning rate. Returns the outcome, whether `a` and `b`
+/// moved, and the clocks of `a`, `b` and the optimizer.
+fn fickle_step<R: Rule>(
+    mut opt: Engine<R>,
+    still: impl Fn(R::Hyper) -> R::Hyper + Send + Sync + 'static,
+    read: Script,
+    write: Script,
+) -> (Result<()>, [bool; 2], [u64; 3]) {
+    opt.group(|path| path == "old", still);
+    let mut model = Fickle {
+        a: Param::new(t(&[1.0])),
+        b: Param::new(t(&[1.0])),
+        read: (Cell::new(0), read),
+        write: (Cell::new(0), write),
+    };
+    let sum = model.a.get(Mode::TRAIN).add(&model.b.get(Mode::TRAIN));
+    let grads = sum.unwrap().sum_all().unwrap().backward().unwrap();
+    let outcome = opt.step(&mut model, grads);
+    let moved = [&model.a, &model.b].map(|p| values(p.value()) != [1.0]);
+    let clocks = [
+        opt.param_steps(&model.a),
+        opt.param_steps(&model.b),
+        opt.steps(),
+    ];
+    (outcome, moved, clocks)
+}
+
+/// The step plans from one read-only walk and proves the mutable walk against
+/// that same plan, so a module whose walks change between calls cannot slip a
+/// parameter past validation or under another name.
+pub(crate) fn assert_unstable_walks_are_refused<R: Rule>(
+    build: impl Fn() -> Engine<R>,
+    still: impl Fn(R::Hyper) -> R::Hyper + Copy + Send + Sync + 'static,
+) {
+    let honest: Script = |_| Some("b");
+    let refused: [(&str, Script, Script); 3] = [
+        ("read walk omits b", |n| (n > 0).then_some("b"), honest),
+        (
+            "read walk renames b",
+            |n| Some(if n > 0 { "b" } else { "old" }),
+            honest,
+        ),
+        ("mutable walk omits b", honest, |n| (n > 0).then_some("b")),
+    ];
+    for (case, read, write) in refused {
+        let (outcome, moved, clocks) = fickle_step(build(), still, read, write);
+        let error = outcome.expect_err(case).to_string();
+        assert!(error.contains("walks disagree"), "{case}: {error}");
+        assert_eq!((moved, clocks), ([false; 2], [0; 3]), "{case}");
+    }
+
+    // A mutable walk that changes only once updating has begun is past the
+    // point of refusal. It must still never be reported as a finished step.
+    let late: [(&str, Script); 2] = [
+        ("commit omits b", |n| (n == 0).then_some("b")),
+        ("commit renames b", |n| {
+            Some(if n > 0 { "old" } else { "b" })
+        }),
+    ];
+    for (case, write) in late {
+        let (outcome, moved, clocks) = fickle_step(build(), still, honest, write);
+        let error = outcome.expect_err(case).to_string();
+        assert!(error.contains("partially applied"), "{case}: {error}");
+        assert_eq!((moved, clocks), ([true, false], [1, 0, 0]), "{case}");
+    }
 }
 
 /// A run checkpointed halfway and resumed by a *different* optimizer value must

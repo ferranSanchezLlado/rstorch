@@ -80,8 +80,10 @@ fn concat_values(
     let total = layout.num_elements();
     if total == 0 {
         // No elements to move: allocate the (empty) buffer and be done. This
-        // also covers a zero-sized axis anywhere in `out_dims`.
-        return Ok(Tensor::from_parts(backend.full(0, dtype, 0.0)?, layout));
+        // also covers a zero-sized axis anywhere in `out_dims`. An empty part
+        // can still be the result of a failed bounds check.
+        let empty = Tensor::from_parts(backend.full(0, dtype, 0.0)?, layout);
+        return empty.inheriting_all_checks(parts);
     }
 
     // Dense CPU inputs can be assembled in one allocation. The generic
@@ -200,6 +202,26 @@ fn first_operand<'a>(op: &'static str, tensors: &'a [&'a Tensor]) -> Result<&'a 
     })
 }
 
+/// The axis that `axis` names, once `sizes` are known to partition it.
+pub(crate) fn split_axis(
+    op: &'static str,
+    shape: &Shape,
+    sizes: &[usize],
+    axis: isize,
+) -> Result<usize> {
+    let ax = shape.resolve_axis(axis, op)?;
+    let axis_len = shape.dims()[ax];
+    let total = sizes.iter().try_fold(0usize, |sum, &n| sum.checked_add(n));
+    if total != Some(axis_len) {
+        let total = total.map_or("more than usize::MAX".to_owned(), |sum| sum.to_string());
+        return Err(Error::InvalidArg {
+            op,
+            msg: format!("split sizes sum to {total}, but axis {ax} has length {axis_len}"),
+        });
+    }
+    Ok(ax)
+}
+
 impl Tensor {
     /// The same elements under a new shape, with the same total element
     /// count (`PyTorch` `reshape` semantics).
@@ -251,13 +273,10 @@ impl Tensor {
                 Tensor::from_parts(storage, Layout::contiguous(target)?)
             }
         };
-        let src_dims: Vec<usize> = self.dims().to_vec();
-        Ok(record(
-            "reshape",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.reshape(src_dims.clone())?)])),
-        ))
+        Ok(record("reshape", out, &[self], |_| {
+            let src_dims: Vec<usize> = self.dims().to_vec();
+            move |_, g| Ok(vec![Some(g.reshape(src_dims.clone())?)])
+        }))
     }
 
     /// Swap two axes (negative indexing allowed). Zero-copy.
@@ -283,7 +302,7 @@ impl Tensor {
             out,
             &[self],
             // A transposition is its own inverse.
-            Box::new(move |g| Ok(vec![Some(g.transpose(lhs as isize, rhs as isize)?)])),
+            |_| move |_, g| Ok(vec![Some(g.transpose(lhs as isize, rhs as isize)?)]),
         ))
     }
 
@@ -317,19 +336,16 @@ impl Tensor {
         for &axis in perm {
             resolved.push(self.shape().resolve_axis(axis, "permute")?);
         }
-        // `Layout::permute` is the validation point for repeated axes; only
-        // build the inverse once it has accepted `resolved`.
+        // `Layout::permute` is the validation point for repeated axes, so the
+        // inverse built below is of an accepted permutation.
         let out = view_of(self, self.layout().permute(&resolved)?);
-        let mut inverse = vec![0isize; rank];
-        for (new_axis, &old_axis) in resolved.iter().enumerate() {
-            inverse[old_axis] = new_axis as isize;
-        }
-        Ok(record(
-            "permute",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.permute(&inverse)?)])),
-        ))
+        Ok(record("permute", out, &[self], |_| {
+            let mut inverse = vec![0isize; rank];
+            for (new_axis, &old_axis) in resolved.iter().enumerate() {
+                inverse[old_axis] = new_axis as isize;
+            }
+            move |_, g| Ok(vec![Some(g.permute(&inverse)?)])
+        }))
     }
 
     /// Drop a size-1 axis (negative indexing allowed). Zero-copy.
@@ -345,12 +361,9 @@ impl Tensor {
     pub fn squeeze(&self, axis: isize) -> Result<Tensor> {
         let ax = self.shape().resolve_axis(axis, "squeeze")?;
         let out = view_of(self, self.layout().squeeze(ax)?);
-        Ok(record(
-            "squeeze",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.unsqueeze(ax as isize)?)])),
-        ))
+        Ok(record("squeeze", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.unsqueeze(ax as isize)?)])
+        }))
     }
 
     /// Insert a size-1 axis at `axis`, an insertion position in `[-rank-1,
@@ -371,12 +384,9 @@ impl Tensor {
     pub fn unsqueeze(&self, axis: isize) -> Result<Tensor> {
         let ax = self.shape().resolve_insert_axis(axis, "unsqueeze")?;
         let out = view_of(self, self.layout().unsqueeze(ax)?);
-        Ok(record(
-            "unsqueeze",
-            out,
-            &[self],
-            Box::new(move |g| Ok(vec![Some(g.squeeze(ax as isize)?)])),
-        ))
+        Ok(record("unsqueeze", out, &[self], |_| {
+            move |_, g| Ok(vec![Some(g.squeeze(ax as isize)?)])
+        }))
     }
 
     /// Restrict `axis` to the `len` positions starting at `start` (negative
@@ -396,20 +406,17 @@ impl Tensor {
     pub fn narrow(&self, axis: isize, start: usize, len: usize) -> Result<Tensor> {
         let ax = self.shape().resolve_axis(axis, "narrow")?;
         let out = view_of(self, self.layout().narrow(ax, start, len)?);
-        let size = self.dims()[ax];
-        let src_dims: Vec<usize> = self.dims().to_vec();
-        let dtype = self.dtype();
-        let device = self.device();
-        Ok(record(
-            "narrow",
-            out,
-            &[self],
-            Box::new(move |g| {
+        Ok(record("narrow", out, &[self], |_| {
+            let size = self.dims()[ax];
+            let src_dims: Vec<usize> = self.dims().to_vec();
+            let dtype = self.dtype();
+            let device = self.device();
+            move |_, g| {
                 Ok(vec![Some(pad_with_zeros(
                     g, ax, start, size, &src_dims, dtype, &device,
                 )?)])
-            }),
-        ))
+            }
+        }))
     }
 
     /// Expand to `shape` under the NumPy/PyTorch broadcast rules: align to
@@ -432,13 +439,15 @@ impl Tensor {
     pub fn broadcast_to(&self, shape: impl Into<Shape>) -> Result<Tensor> {
         let target = shape.into();
         let out = view_of(self, self.layout().broadcast_to(&target)?);
-        let src_dims: Vec<usize> = self.dims().to_vec();
         Ok(record(
             "broadcast_to",
             out,
             &[self],
             // The transpose of a broadcast is a sum over the axes it expanded.
-            Box::new(move |g| Ok(vec![Some(g.sum_to(&src_dims)?)])),
+            |_| {
+                let src_dims: Vec<usize> = self.dims().to_vec();
+                move |_, g| Ok(vec![Some(g.sum_to(&src_dims)?)])
+            },
         ))
     }
 
@@ -496,22 +505,19 @@ impl Tensor {
         out_dims[ax] = total;
         let out = concat_values(tensors, ax, &out_dims, false)?;
 
-        let sizes: Vec<usize> = tensors.iter().map(|t| t.dims()[ax]).collect();
-        Ok(record(
-            "cat",
-            out,
-            tensors,
-            Box::new(move |g| {
+        Ok(record("cat", out, tensors, |_| {
+            let sizes: Vec<usize> = tensors.iter().map(|t| t.dims()[ax]).collect();
+            move |ctx, g| {
                 // Each input owns one contiguous run of the output along `ax`.
                 let mut start = 0usize;
                 let mut grads = Vec::with_capacity(sizes.len());
-                for &size in &sizes {
-                    grads.push(Some(g.narrow(ax as isize, start, size)?));
+                for (i, &size) in sizes.iter().enumerate() {
+                    grads.push(ctx.grad(i, || g.narrow(ax as isize, start, size))?);
                     start += size;
                 }
                 Ok(grads)
-            }),
-        ))
+            }
+        }))
     }
 
     /// Stack `tensors` along a **new** axis inserted at `axis`, an insertion
@@ -554,20 +560,14 @@ impl Tensor {
         out_dims.insert(ax, tensors.len());
         let out = concat_values(tensors, ax, &out_dims, true)?;
 
-        let count = tensors.len();
-        Ok(record(
-            "stack",
-            out,
-            tensors,
-            Box::new(move |g| {
+        Ok(record("stack", out, tensors, |_| {
+            let count = tensors.len();
+            move |ctx, g| {
                 (0..count)
-                    .map(|i| {
-                        let slice = g.narrow(ax as isize, i, 1)?;
-                        Ok(Some(slice.squeeze(ax as isize)?))
-                    })
+                    .map(|i| ctx.grad(i, || g.narrow(ax as isize, i, 1)?.squeeze(ax as isize)))
                     .collect()
-            }),
-        ))
+            }
+        }))
     }
 
     // ---- repeat / split / chunk ------------------------------------------
@@ -637,15 +637,7 @@ impl Tensor {
     /// ```
     pub fn split(&self, sizes: &[usize], axis: isize) -> Result<Vec<Tensor>> {
         const OP: &str = "split";
-        let ax = self.shape().resolve_axis(axis, OP)?;
-        let axis_len = self.dims()[ax];
-        let total: usize = sizes.iter().sum();
-        if total != axis_len {
-            return Err(Error::InvalidArg {
-                op: OP,
-                msg: format!("split sizes sum to {total}, but axis {ax} has length {axis_len}"),
-            });
-        }
+        let ax = split_axis(OP, self.shape(), sizes, axis)?;
         let mut start = 0;
         let mut out = Vec::with_capacity(sizes.len());
         for &len in sizes {

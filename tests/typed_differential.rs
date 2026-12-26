@@ -731,16 +731,12 @@ fn has_private_execution_path(source: &str) -> bool {
         .replace("super::{tensor::", "super::{__typed_internal::");
 
     let words = lexical_words(&normalized);
-    if words.contains(&"autograd")
+    words.contains(&"autograd")
         || normalized.contains("tensor::")
         || normalized
             .split(';')
             .any(|statement| statement.starts_with("use") && statement.contains("tensor"))
         || macro_invocation_contains_token(&normalized, "tensor")
-    {
-        return true;
-    }
-    false
 }
 
 fn macro_invocation_contains_token(source: &str, rejected: &str) -> bool {

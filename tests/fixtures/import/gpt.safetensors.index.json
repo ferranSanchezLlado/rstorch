@@ -1,0 +1,23 @@
+{
+  "metadata": {
+    "total_size": 1444
+  },
+  "weight_map": {
+    "transformer.wte.weight": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.ln_1.weight": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.ln_1.bias": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.attn.bias": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.attn.c_attn.weight": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.attn.c_attn.bias": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.attn.c_proj.weight": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.attn.c_proj.bias": "gpt-00001-of-00002.safetensors",
+    "transformer.h.0.ln_2.weight": "gpt-00002-of-00002.safetensors",
+    "transformer.h.0.ln_2.bias": "gpt-00002-of-00002.safetensors",
+    "transformer.h.0.mlp.c_fc.weight": "gpt-00002-of-00002.safetensors",
+    "transformer.h.0.mlp.c_fc.bias": "gpt-00002-of-00002.safetensors",
+    "transformer.h.0.mlp.c_proj.weight": "gpt-00002-of-00002.safetensors",
+    "transformer.h.0.mlp.c_proj.bias": "gpt-00002-of-00002.safetensors",
+    "transformer.ln_f.weight": "gpt-00002-of-00002.safetensors",
+    "transformer.ln_f.bias": "gpt-00002-of-00002.safetensors"
+  }
+}

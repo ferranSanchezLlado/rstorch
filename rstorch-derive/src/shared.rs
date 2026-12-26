@@ -28,6 +28,8 @@ pub(crate) enum FieldKind {
     Buffer,
     /// `Option<buffer leaf>` → emit `buffer` when `Some`.
     OptionBuffer,
+    /// A random stream → `v.rng(name, &self.field)`.
+    Rng,
     /// `Vec<M>` → indexed `v.module("field.i", &self.field[i])`.
     VecModule,
     /// `Option<M>` (M not a leaf) → emit `module` when `Some`.
@@ -43,6 +45,7 @@ pub(crate) enum FieldKind {
 pub(crate) enum FieldOverride {
     Param,
     Buffer,
+    Rng,
     Child,
     Skip,
 }
@@ -157,7 +160,7 @@ pub(crate) fn expand(
 /// Emit the per-field statement for one walk.
 ///
 /// `is_mut` selects `&mut` accessors; the visitor method names are identical
-/// across the two walks (`param`/`buffer`/`module`), so only the reference
+/// across the two walks (`param`/`buffer`/`rng`/`module`), so only the reference
 /// mutability differs.
 fn emit(kind: &FieldKind, accessor: &TokenStream, segment: &str, is_mut: bool) -> TokenStream {
     let borrow = if is_mut { quote!(&mut) } else { quote!(&) };
@@ -168,6 +171,9 @@ fn emit(kind: &FieldKind, accessor: &TokenStream, segment: &str, is_mut: bool) -
         },
         FieldKind::Buffer => quote! {
             visitor.buffer(#segment, #borrow self.#accessor);
+        },
+        FieldKind::Rng => quote! {
+            visitor.rng(#segment, #borrow self.#accessor);
         },
         FieldKind::Module => quote! {
             visitor.module(#segment, #borrow self.#accessor);
@@ -222,7 +228,7 @@ pub(crate) fn inner_of_angle(segment: &syn::PathSegment) -> Option<&Type> {
         _ => None,
     }
 }
-/// Read an explicit `#[module(param|buffer|child|skip)]` override.
+/// Read an explicit `#[module(param|buffer|rng|child|skip)]` override.
 ///
 /// The dynamic derive uses this before syntactic type inference. The typed
 /// derive intentionally keeps its stricter `#[typed_module(skip)]` grammar.
@@ -240,6 +246,8 @@ pub(crate) fn explicit_field_override(
                 FieldOverride::Param
             } else if meta.path.is_ident("buffer") {
                 FieldOverride::Buffer
+            } else if meta.path.is_ident("rng") {
+                FieldOverride::Rng
             } else if meta.path.is_ident("child") {
                 FieldOverride::Child
             } else if meta.path.is_ident("skip") {
@@ -249,7 +257,7 @@ pub(crate) fn explicit_field_override(
                     meta.path.span(),
                     format!(
                         "unknown #[{attr_name}(...)] option; supported options are \
-                         `param`, `buffer`, `child`, and `skip`"
+                         `param`, `buffer`, `rng`, `child`, and `skip`"
                     ),
                 ));
             };

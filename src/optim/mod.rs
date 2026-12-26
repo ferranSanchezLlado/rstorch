@@ -21,6 +21,7 @@
 //! [`Param::get`](crate::nn::Param::get), a [`Mode`](crate::nn::Mode) without
 //! recording, a layer left out of the graph) detectable at the very next step.
 //! Freezing is available, but only explicitly, via
+//! [`ModuleExt::freeze`](crate::nn::ModuleExt::freeze) by path or
 //! [`Param::freeze`](crate::nn::Param::freeze).
 //!
 //! The check is a *pre-pass*: the whole parameter walk is validated before the
@@ -29,45 +30,35 @@
 //!
 //! Stated precisely, because a half-guarantee is worse than none: *every*
 //! rejection this layer can diagnose — a missing gradient, a gradient whose
-//! shape/dtype/device does not match its parameter, a non-float parameter, a
-//! module that visits one parameter twice or whose two walks disagree — is
-//! raised before the first [`Param::set`](crate::nn::Param::set), and neither
+//! shape/dtype/device does not match its parameter, a moment buffer that no
+//! longer does because the parameter was converted after an earlier step, a
+//! non-float parameter, a module that visits one parameter twice or whose two
+//! walks disagree — is raised before the first [`Param::set`](crate::nn::Param::set), and neither
 //! the model nor any moment buffer or step clock moves. Once that pre-pass has
-//! passed, the only remaining failure is the backend's (an allocation failure
-//! mid-update), and *that* one can leave the update partially applied; it is
-//! reported, not swallowed, but a run must treat it as fatal rather than retry
-//! the step.
+//! passed, two failures remain: the backend's (an allocation failure
+//! mid-update), and a hand-written module whose
+//! [`visit_mut`](crate::nn::Module::visit_mut) changes between the check and the
+//! update. *Those* can leave the update partially applied; they are reported,
+//! not swallowed, but a run must treat them as fatal rather than retry the step.
 //!
 //! # Writing your own optimizer
 //!
-//! Closed extension point, on paper: `Rule`/`Engine` are `pub(crate)`
-//! (`src/optim/engine.rs`), and the generic parameter walk they run on cannot
-//! be *started* from outside:
-//! [`Module::visit_mut`](crate::nn::Module::visit_mut) and
-//! [`VisitorMut`](crate::nn::VisitorMut) are public, but the walk's sink type
-//! `LeafMut` and `VisitorMut::new` are `pub(crate)` (`src/nn/visit.rs`), so a
-//! third-party type can *be* visited without being able to visit. Neither
-//! omission actually closes it — an optimizer for *your own* model never
-//! needed a generic walk, because you already wrote the struct and can name its
-//! [`Param`](crate::nn::Param) fields directly. `examples/custom_optimizer.rs`
-//! builds RMSprop this way from [`Param::get`](crate::nn::Param::get)/
-//! [`set`](crate::nn::Param::set)/[`is_frozen`](crate::nn::Param::is_frozen),
-//! [`Grads::wrt`](crate::Grads::wrt), and
-//! [`Envelope::set_section`](crate::persist::Envelope::set_section)/
-//! [`insert_tensor`](crate::persist::Envelope::insert_tensor) for its own
-//! checkpoint state.
+//! `Rule`/`Engine`, the machinery `Sgd` and `Adam` share, are private, but the
+//! public parameter walk is enough to write an optimizer for any model:
+//! [`ModuleExt::for_each_param`](crate::nn::ModuleExt::for_each_param) and
+//! [`for_each_param_mut`](crate::nn::ModuleExt::for_each_param_mut) reach every
+//! parameter with its path, [`Grads::wrt`](crate::Grads::wrt) reads its
+//! gradient, [`Param::is_frozen`](crate::nn::Param::is_frozen) says whether to
+//! skip it, and [`Param::set`](crate::nn::Param::set) stores the new value.
+//! [`Error::missing_grad`](crate::Error::missing_grad) is for a parameter the
+//! backward pass did not reach.
+//! `examples/custom_optimizer.rs` builds RMSprop this way and saves its state
+//! in the model's checkpoint.
 //!
-//! What that recipe does **not** inherit, so nobody assumes it comes free:
-//!
-//! - **The all-or-nothing pre-pass.** `Sgd`/`Adam::step` validate every
-//!   parameter — a missing gradient, a shape/dtype/device mismatch — before
-//!   touching any of them; a rejected step leaves the model untouched. A
-//!   hand-written loop that updates parameters one at a time as it visits
-//!   them can leave a partially-stepped model on a failure partway through.
-//! - **Path-predicate parameter groups.** `AdamW::new(..).group(path_predicate,
-//!   overrides)` gives one optimizer instance different hyperparameters for
-//!   different parameters by dotted `state_dict` path. A hand-written
-//!   optimizer has no such mechanism unless it builds one.
+//! Two properties of `step` do not come for free. A hand-written optimizer has
+//! to report a missing gradient itself, and has to compute every new value
+//! before it sets the first one if a failure must leave the model untouched.
+//! The example does both.
 //!
 //! # Optimizer types
 //!
@@ -97,7 +88,8 @@
 //! The **first** matching predicate wins, and a group states only its
 //! differences from the optimizer's own hyperparameters — so
 //! [`set_lr`](Adam::set_lr) and the [`schedule`] functions keep moving every
-//! group together.
+//! group together. The closures should have no memory: they are asked in every
+//! step and sometimes when saving or loading, and are in no checkpoint.
 //!
 //! # Per-parameter step clocks
 //!
@@ -107,6 +99,10 @@
 //! bias-corrected as a *first* update. Under a global clock its near-zero
 //! moment estimate would be divided by an almost-saturated correction factor,
 //! and it would take a step several times too small.
+//!
+//! A step that skips a frozen parameter leaves its clock and moments untouched,
+//! and saving the optimizer keeps them. Once unfrozen, the parameter continues
+//! from there, as if the skipped steps had not happened.
 //!
 //! # State persistence
 //!
@@ -120,11 +116,9 @@
 //! and checks every buffer against the parameter it belongs to before it
 //! replaces any of the optimizer's own state.
 //!
-//! **Scope.** This layer owns *optimizer* state. It deliberately does not
-//! decide the model-level checkpoint surface — which sections a full checkpoint
-//! carries, how `config` + weights reconstruct a model, or where the
-//! [`Rng`](crate::Rng) section is written. Those are one decision, and
-//! inventing half of it here would be the wrong half.
+//! **Scope.** This layer owns *optimizer* state only. To save and restore a
+//! whole training run, use [`TrainState`](crate::persist::TrainState), which
+//! calls these methods.
 //! What this module guarantees is that an optimizer's state can be written into
 //! an envelope that already holds a model's tensors, and read back out of one,
 //! without the two colliding: model keys and `optim.*` keys share a file.

@@ -12,7 +12,8 @@ mod macos {
     use std::hint::black_box;
     use std::time::Duration;
 
-    use criterion::{Criterion, SamplingMode};
+    use criterion::{Criterion, SamplingMode, Throughput};
+    use rstorch::models::{DecoderTransformer, TransformerConfig};
     use rstorch::prelude::*;
 
     fn values(len: usize, scale: f32) -> Vec<f32> {
@@ -78,30 +79,37 @@ mod macos {
             bench.iter(|| finish(norm.forward(black_box(&a), Mode::EVAL).unwrap()));
         });
 
-        let lhs = tensor(&[512, 512], &device);
-        let rhs = tensor(&[512, 512], &device);
-        group.bench_function("matmul/512x512", |bench| {
-            bench.iter(|| finish(black_box(&lhs).matmul(black_box(&rhs)).unwrap()));
-        });
-
-        let table = tensor(&[2048, 128], &device).traced().unwrap();
-        let ids = Tensor::from_vec(
-            (0..128).map(|i| ((i * 37) % 2048) as i64).collect(),
-            [128],
-            &device,
-        )
-        .unwrap();
-        group.bench_function("embedding_backward/2048x128_128ids", |bench| {
-            bench.iter(|| {
-                let loss = table
-                    .index_select(0, black_box(&ids))
-                    .unwrap()
-                    .sum_all()
-                    .unwrap();
-                let grads = loss.backward().unwrap();
-                finish(grads.wrt_input(&table).unwrap());
+        // A small vocabulary repeats every index many times; a large one barely
+        // touches its table. The two stress opposite ends of `index_add`.
+        for (rows, width, picks, dtype) in [
+            (2048usize, 128usize, 128usize, DType::F32),
+            (65, 32, 1024, DType::F32),
+            (1024, 64, 256, DType::F16),
+        ] {
+            let table = tensor(&[rows, width], &device)
+                .to_dtype(dtype)
+                .unwrap()
+                .traced()
+                .unwrap();
+            let ids = Tensor::from_vec(
+                (0..picks).map(|i| ((i * 37) % rows) as i64).collect(),
+                [picks],
+                &device,
+            )
+            .unwrap();
+            let name = format!("embedding_backward/{rows}x{width}_{picks}ids_{dtype}");
+            group.bench_function(name, |bench| {
+                bench.iter(|| {
+                    let loss = table
+                        .index_select(0, black_box(&ids))
+                        .unwrap()
+                        .sum_all()
+                        .unwrap();
+                    let grads = loss.backward().unwrap();
+                    finish(grads.wrt_input(&table).unwrap());
+                });
             });
-        });
+        }
 
         let logits = tensor(&[4096, 512], &device).traced().unwrap();
         let classes = Tensor::from_vec(
@@ -133,6 +141,78 @@ mod macos {
                 );
             });
         });
+
+        for (batch, channels, side, filters) in
+            [(32usize, 1usize, 28usize, 16usize), (8, 64, 32, 64)]
+        {
+            let image = tensor(&[batch, channels, side, side], &device)
+                .traced()
+                .unwrap();
+            let weight = tensor(&[filters, channels, 3, 3], &device)
+                .traced()
+                .unwrap();
+            let name = format!("conv2d_backward/{batch}x{channels}x{side}x{side}_{filters}x3x3");
+            group.bench_function(name, |bench| {
+                bench.iter(|| {
+                    let y = image.conv2d(&weight, (1, 1), (1, 1), (1, 1)).unwrap();
+                    let grads = y.sum_all().unwrap().backward().unwrap();
+                    finish(grads.wrt_input(&image).unwrap());
+                    finish(grads.wrt_input(&weight).unwrap());
+                });
+            });
+        }
+
+        let rows = tensor(&[256, 1024], &device);
+        group.bench_function("sort/256x1024", |bench| {
+            bench.iter(|| finish(black_box(&rows).sort(-1, false).unwrap().0));
+        });
+
+        for (width, layers, context) in [(32usize, 1usize, 64usize), (128, 4, 128)] {
+            const BATCH: usize = 16;
+            const VOCAB: usize = 65;
+            let config = TransformerConfig::new(VOCAB, context, width, 4, layers)
+                .with_feed_forward_dim(4 * width);
+            let mut model = DecoderTransformer::new(config, &device, &mut Rng::seed(1)).unwrap();
+            let mut optimizer = AdamW::new(1e-3, 0.1);
+            let tokens = |shift: usize| -> Vec<i64> {
+                (0..BATCH * context)
+                    .map(|i| ((i * 7 + shift) % VOCAB) as i64)
+                    .collect()
+            };
+            let ids = Tensor::from_vec(tokens(0), [BATCH, context], &device).unwrap();
+            let targets = Tensor::from_vec(tokens(7), [BATCH * context], &device).unwrap();
+            group.bench_function(format!("lm_adamw_step/d{width}_l{layers}"), |bench| {
+                bench.iter(|| {
+                    let loss = model
+                        .logits(&ids, Mode::TRAIN)
+                        .unwrap()
+                        .reshape([BATCH * context, VOCAB])
+                        .unwrap()
+                        .cross_entropy(&targets)
+                        .unwrap();
+                    optimizer
+                        .step(&mut model, loss.backward().unwrap())
+                        .unwrap();
+                    device.synchronize().unwrap();
+                });
+            });
+        }
+
+        // Throughput is in flops, two per multiply-add: read `elem/s` as FLOPS.
+        // These rows come last because a group's throughput cannot be unset.
+        for size in [128usize, 512, 1024] {
+            let lhs = tensor(&[size, size], &device);
+            let rhs = tensor(&[size, size], &device);
+            // The transposed weight every `Linear` multiplies by.
+            let weight = rhs.transpose(0, 1).unwrap();
+            group.throughput(Throughput::Elements(2 * (size as u64).pow(3)));
+            group.bench_function(format!("matmul/{size}x{size}"), |bench| {
+                bench.iter(|| finish(black_box(&lhs).matmul(black_box(&rhs)).unwrap()));
+            });
+            group.bench_function(format!("matmul_transposed/{size}x{size}"), |bench| {
+                bench.iter(|| finish(black_box(&lhs).matmul(black_box(&weight)).unwrap()));
+            });
+        }
 
         group.finish();
     }

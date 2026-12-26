@@ -2,7 +2,7 @@
 //!
 //! This namespace is experimental and outside the dynamic 1.x stability
 //! guarantee. The engine is deliberately opt-in at runtime and defaults to
-//! eager execution. [`set_fusion`](crate::lazy::set_fusion) changes only the
+//! eager execution. [`set_fusion`] changes only the
 //! current thread and returns a guard that restores the previous setting.
 
 mod expr;
@@ -13,6 +13,7 @@ pub(crate) mod realize;
 mod switch;
 
 use crate::Result;
+use crate::backend::deferred::{self, Deferred};
 use crate::backend::{BinaryOp, CmpOp, UnaryOp};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -33,25 +34,61 @@ pub(crate) fn enabled() -> bool {
     switch::enabled()
 }
 
-/// Realize pending roots and synchronize only devices touched by them.
+/// Realize pending roots and wait for the devices touched by them.
 ///
 /// A pending tensor can outlive the guard that created it, so realization does
 /// not depend on the current thread-local switch. If every root is already
 /// backed by ordinary storage, this is a no-op; enabling fusion must not turn
 /// an otherwise asynchronous backend path into an unconditional synchronize.
+///
+/// Having waited, it reports a root that turned out to be invalid.
 pub(crate) fn flush_tensors(tensors: &[&crate::tensor::Tensor]) -> Result<()> {
     let mut devices = HashSet::new();
+    let mut roots = Vec::new();
     for tensor in tensors {
-        if !tensor.storage().is_pending() {
-            continue;
+        if tensor.storage().is_pending() {
+            roots.push((tensor.device(), tensor.storage().ready()?));
         }
-        tensor.storage().ready()?;
-        devices.insert(tensor.device());
     }
-    for device in devices {
-        device.synchronize()?;
+    for (device, root) in roots {
+        let backend = crate::backend::dispatch::backend(device);
+        // The first wait settles everything submitted so far.
+        if devices.insert(device) {
+            backend.settle(root)?;
+        } else {
+            if let Some(failure) = backend.known_failure(root) {
+                return Err(deferred::report(&*failure));
+            }
+        }
     }
     Ok(())
+}
+
+/// What reading `storage` would report, as far as that is known already, without
+/// waiting for a device or realizing anything. An expression is as invalid as the
+/// first of its operands that is.
+pub(crate) fn known_failure(storage: &Storage) -> Option<Arc<dyn Deferred>> {
+    let mut seen = HashSet::new();
+    let mut left = vec![storage.clone()];
+    while let Some(storage) = left.pop() {
+        let Storage::Pending(pending) = &storage else {
+            let known = crate::backend::dispatch::backend(storage.device()).known_failure(&storage);
+            if known.is_some() {
+                return known;
+            }
+            continue;
+        };
+        if let Some(realized) = pending.cache.get() {
+            left.push(realized.clone());
+        } else if seen.insert(Arc::as_ptr(pending)) {
+            let first = left.len();
+            pending
+                .expr
+                .for_each_operand(|operand| left.push(operand.clone()));
+            left[first..].reverse();
+        }
+    }
+    None
 }
 
 fn pending(dtype: DType, device: Device, layout: Layout, expr: LazyExpr) -> Result<Storage> {

@@ -2,6 +2,7 @@
 //! `correction` conventions, keepdim spellings, and gradients.
 
 use super::*;
+use crate::backend::for_each_test_device;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::shape::Shape;
@@ -26,6 +27,14 @@ fn close(a: &[f32], b: &[f32], tol: f32) {
     for (x, y) in a.iter().zip(b) {
         assert!((x - y).abs() <= tol, "{a:?} vs {b:?}");
     }
+}
+
+/// The gradient of `f(x).sum_all()` with respect to `x`.
+fn grad(x: &Tensor, f: impl Fn(&Tensor) -> Result<Tensor>) -> Vec<f32> {
+    let traced = x.traced().unwrap();
+    let out = f(&traced).unwrap();
+    let grads = out.sum_all().unwrap().backward().unwrap();
+    v(&grads.wrt_input(&traced).unwrap())
 }
 
 /// Re-view `x` through `layout` — the way this file's tests build
@@ -238,6 +247,61 @@ fn prod_multiplies_each_line_and_the_whole_tensor() {
     assert_eq!(p.dtype(), DType::I64);
     assert_eq!(p.to_scalar::<i64>().unwrap(), 24);
     assert_eq!(i.prod_all().unwrap().to_scalar::<i64>().unwrap(), 24);
+}
+
+/// Adding one element at a time into an `f32` total loses the low bits of
+/// every addend once the total dwarfs it: a million `0.1`s came to 100 958.
+#[test]
+fn long_f32_sums_do_not_drift() {
+    const N: usize = 1_000_000;
+    let x = Tensor::full([N], 0.1, DType::F32, &CPU).unwrap();
+    let total = N as f64 * f64::from(0.1f32);
+    let near = |what: &str, got: Tensor, want: f64| {
+        let got = got.item().unwrap();
+        assert!((got / want - 1.0).abs() < 1e-7, "{what}: {got} vs {want}");
+    };
+    near("sum", x.sum(0).unwrap(), total);
+    near("sum_all", x.sum_all().unwrap(), total);
+    near("sum_to", x.sum_to(&[1]).unwrap(), total);
+    near("mean", x.mean(0).unwrap(), f64::from(0.1f32));
+    near("mean_all", x.mean_all().unwrap(), f64::from(0.1f32));
+    near(
+        "norm",
+        x.norm(0, 2.0).unwrap(),
+        f64::from(0.1f32) * (N as f64).sqrt(),
+    );
+}
+
+/// One total from the first element to the last: rounding or overflowing
+/// between the axes would show in every one of these.
+#[test]
+fn whole_tensor_sums_round_once() {
+    let max = f32::MAX;
+    for (data, sum, mean) in [
+        ([16_777_216.0, 1.0, -16_777_216.0, 0.0], 1.0, 0.25),
+        ([max, max, -max, -max], 0.0, 0.0),
+        ([max, max, max, max], f64::INFINITY, f64::from(max)),
+    ] {
+        let x = t(&data, [2, 2]);
+        for x in [
+            x.clone(),
+            x.transpose(0, 1).unwrap(),
+            x.narrow(0, 0, 2).unwrap(),
+        ] {
+            assert_eq!(x.sum_all().unwrap().item().unwrap(), sum, "{data:?}");
+            assert_eq!(x.mean_all().unwrap().item().unwrap(), mean, "{data:?}");
+            assert_eq!(x.sum_to(&[1, 1]).unwrap().item().unwrap(), sum);
+        }
+    }
+
+    let x = t(&[1.0; 6], [2, 3]).transpose(0, 1).unwrap();
+    assert_eq!(grad(&x, Tensor::sum_all), vec![1.0; 6]);
+    assert_eq!(grad(&x, Tensor::mean_all), vec![1.0 / 6.0; 6]);
+    let scalar = t(&[4.0], ());
+    assert_eq!(grad(&scalar, Tensor::mean_all), vec![1.0]);
+
+    let empty = t(&[], [0, 3]);
+    assert_eq!(empty.sum_all().unwrap().item().unwrap(), 0.0);
 }
 
 #[test]
@@ -847,70 +911,6 @@ fn fd(f: impl Fn(&[Tensor]) -> Result<Tensor>, x: &Tensor) {
     check_grad(f, std::slice::from_ref(x), EPS, TOL).unwrap();
 }
 
-#[test]
-fn grad_sum_and_mean() {
-    let x = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].sum(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].mean(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].sum_all(), &x);
-    fd(|xs| xs[0].mean_all(), &x);
-
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].sum_keepdim(1)?.mul(&wk)?.sum_all(), &x);
-    fd(|xs| xs[0].mean_keepdim(-1)?.mul(&wk)?.sum_all(), &x);
-}
-
-#[test]
-fn grad_max_and_min_route_to_the_winners() {
-    // Distinct values: the cotangent goes to exactly one element per line
-    // (finite differences agree only away from ties).
-    let x = t(&[1.0, 5.0, 3.0, 4.0, 0.5, 2.0], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].max(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].min(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].max_all(), &x);
-    fd(|xs| xs[0].min_all(), &x);
-
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].max_keepdim(1)?.mul(&wk)?.sum_all(), &x);
-}
-
-#[test]
-fn grad_var_and_std() {
-    let x = t(&[1.0, 2.0, 4.0, 8.0, 3.0, 5.0], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].var(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].std(1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].var_all(), &x);
-    fd(|xs| xs[0].std_all(), &x);
-}
-
-#[test]
-fn grad_softmax_and_log_softmax() {
-    let x = t(&[0.3, -1.2, 2.0, 0.7, 1.1, -0.4], [2, 3]);
-    let w = weights(&[2, 3]);
-    fd(|xs| xs[0].softmax(-1)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].log_softmax(-1)?.mul(&w)?.sum_all(), &x);
-    // Along the leading axis too.
-    fd(|xs| xs[0].softmax(0)?.mul(&w)?.sum_all(), &x);
-}
-
-#[test]
-fn grad_prod_matches_finite_differences_away_from_zero() {
-    // No element is zero, so a central difference is meaningful and the
-    // leave-one-out product is finite and non-degenerate in every slot.
-    let x = t(&[1.5, -2.0, 0.5, 3.0, -1.25, 2.5], [2, 3]);
-    let w = weights(&[2]);
-    fd(|xs| xs[0].prod(1)?.mul(&w)?.sum_all(), &x);
-    let w0 = weights(&[3]);
-    fd(|xs| xs[0].prod(0)?.mul(&w0)?.sum_all(), &x);
-    fd(|xs| xs[0].prod_all(), &x);
-
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].prod_keepdim(1)?.mul(&wk)?.sum_all(), &x);
-}
-
 /// `∂∏/∂xₖ = ∏_{j≠k} xⱼ`, which is finite everywhere — a product is
 /// multilinear — including at a zero, where it is generally *not* zero.
 /// Computing it as `∏/xₖ` is `0/0` exactly there, so the leave-one-out
@@ -919,14 +919,6 @@ fn grad_prod_matches_finite_differences_away_from_zero() {
 /// difference disagrees with. Hence values.
 #[test]
 fn grad_prod_builds_the_leave_one_out_product_at_a_zero() {
-    /// The gradient of the (scalarized) output of `f` w.r.t. `x`, flattened.
-    fn grad(x: &Tensor, f: impl Fn(&Tensor) -> Result<Tensor>) -> Vec<f32> {
-        let traced = x.traced().unwrap();
-        let out = f(&traced).unwrap();
-        let grads = out.sum_all().unwrap().backward().unwrap();
-        v(&grads.wrt_input(&traced).unwrap())
-    }
-
     // No zero: every slot receives the product of the others — 3·4, 2·4, 2·3.
     assert_eq!(
         grad(&t(&[2.0, 3.0, 4.0], [3]), |x| x.prod(0)),
@@ -951,6 +943,8 @@ fn grad_prod_builds_the_leave_one_out_product_at_a_zero() {
         grad(&t(&[2.0, 3.0, 0.0, 5.0], [2, 2]), |x| x.prod(1)),
         vec![3.0, 2.0, 5.0, 0.0]
     );
+    // No lines at all.
+    assert_eq!(grad(&t(&[], [3, 0]), |x| x.prod(0)), vec![0.0; 0]);
     // The keepdim spelling goes through the same backward.
     assert_eq!(
         grad(&t(&[2.0, 0.0], [1, 2]), |x| x.prod_keepdim(1)),
@@ -958,23 +952,120 @@ fn grad_prod_builds_the_leave_one_out_product_at_a_zero() {
     );
 }
 
+/// Each gradient here is representable, or is infinite or zero itself, while a
+/// product of part of its line is out of range.
 #[test]
-fn grad_norm_flows_through_its_composition() {
-    // Every element away from zero: `|x|` has a kink there and the p-norm
-    // inherits it, so finite differences need to stay off it.
-    let x = t(&[1.5, -2.0, 0.5, 3.0, -1.25, 2.5], [2, 3]);
-    let w = weights(&[2]);
-    // p = 2 (mul + sum + sqrt) and p = 1 (abs + sum): the two special-cased
-    // routes that never touch `pow`.
-    fd(|xs| xs[0].norm(1, 2.0)?.mul(&w)?.sum_all(), &x);
-    fd(|xs| xs[0].norm(1, 1.0)?.mul(&w)?.sum_all(), &x);
-    // …and a `p` that does, twice: `|x|^p` and then the outer `^(1/p)`.
-    fd(|xs| xs[0].norm(1, 3.0)?.mul(&w)?.sum_all(), &x);
+fn grad_prod_survives_products_out_of_range() {
+    let lines: [&[f64]; 7] = [
+        &[1e-25, 1e-25, 1.0],
+        &[1e25, 1e25, 1.0],
+        &[1e30, 1e30, 1e-30, 1e-30, 2.0],
+        &[1e30, 1e30, 0.0, 1e-30, 1e-30],
+        // Out of the range of the `f64`s an ordinary line is multiplied in.
+        &[
+            1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e-38, 1e38,
+        ],
+        &[
+            1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 0.0, 0.0,
+        ],
+        &[1e-30; 12],
+    ];
+    for line in lines {
+        let n = line.len();
+        // In logarithms, which do not overflow on the way.
+        let want: Vec<f64> = (0..n)
+            .map(|k| (0..n).filter(|&i| i != k).map(|i| line[i].log10()).sum())
+            .map(|size: f64| f64::from(10f64.powf(size) as f32))
+            .collect();
+        // Next to an ordinary line of ones and twos, along either axis.
+        let mut rows: Vec<f32> = line.iter().map(|&x| x as f32).collect();
+        rows.extend((0..n).map(|i| 1.0 + (i % 2) as f32));
+        let x = t(&rows, [2, n]);
+        let rows_first = grad(&x, |x| x.prod(1));
+        let columns_first = grad(&x.transpose(0, 1).unwrap(), |x| x.prod(0));
+        for (k, want) in want.into_iter().enumerate() {
+            for got in [rows_first[k], columns_first[2 * k]].map(f64::from) {
+                let close = (got - want).abs() <= 1e-5 * want + f64::from(f32::MIN_POSITIVE);
+                assert!(got == want || close, "{line:?} at {k}: {got} vs {want}");
+            }
+            let ordinary = 2f32.powi((n / 2) as i32 - (k % 2) as i32);
+            assert_eq!(rows_first[n + k], ordinary);
+            assert_eq!(columns_first[2 * k + 1], ordinary);
+        }
+    }
+}
 
-    let w0 = weights(&[3]);
-    fd(|xs| xs[0].norm(0, 2.0)?.mul(&w0)?.sum_all(), &x);
-    let wk = weights(&[2, 1]);
-    fd(|xs| xs[0].norm_keepdim(-1, 2.0)?.mul(&wk)?.sum_all(), &x);
+/// The whole tensor is one line, whatever its shape and layout.
+#[test]
+fn prod_all_survives_products_out_of_range() {
+    let check = |values: [f32; 4], product: f32, gradient: [f32; 4]| {
+        let x = t(&values, [2, 2]);
+        // The same elements in the same order, from a layout with gaps.
+        let padded = Tensor::cat(&[&x, &x.zeros_like().unwrap()], 1).unwrap();
+        let shapes = [
+            x.reshape([4]).unwrap(),
+            x.unsqueeze(1).unwrap(),
+            padded.narrow(1, 0, 2).unwrap(),
+            x,
+        ];
+        for x in shapes {
+            let got = x.prod_all().unwrap().item().unwrap();
+            close(&[got as f32 / product], &[1.0], 1e-5);
+            for (got, want) in grad(&x, Tensor::prod_all).into_iter().zip(gradient) {
+                let equal = got == want || (got / want - 1.0).abs() < 1e-5;
+                assert!(equal, "{values:?} as {:?}: {got} vs {want}", x.dims());
+            }
+        }
+    };
+    check(
+        [1e25, 1e25, 1e-25, 1.0],
+        1e25,
+        [1.0, 1.0, f32::INFINITY, 1e25],
+    );
+    check([1e25, 1e25, 1e-25, 1e-25], 1.0, [1e-25, 1e-25, 1e25, 1e25]);
+    check([1e-25, 1e25, 1e25, 1e-25], 1.0, [1e25, 1e-25, 1e-25, 1e25]);
+}
+
+#[test]
+fn prod_of_a_long_line_is_not_lost_on_the_way() {
+    // The product of the first half is 1e-60, past the range of F32.
+    let x = t(&[vec![0.01f32; 30], vec![100.0; 30]].concat(), [60]);
+    type Product = fn(&Tensor) -> Result<Tensor>;
+    let cases: [(DType, Product); 5] = [
+        (DType::F16, |x| x.prod(0)),
+        (DType::BF16, |x| x.prod(0)),
+        (DType::F16, |x| x.prod_all()),
+        (DType::BF16, |x| x.prod_all()),
+        (DType::F32, |x| x.prod_all()),
+    ];
+    for (dtype, product) in cases {
+        let x = x.to_dtype(dtype).unwrap();
+        let product = product(&x).unwrap().item().unwrap();
+        // Rounding 0.01 before it is multiplied thirty times is most of it.
+        assert!((0.8..1.2).contains(&product), "{dtype}: {product}");
+    }
+}
+
+/// `√` has an infinite slope at zero, but the norm of a zero line and the
+/// spread of a constant one are minima: their (sub)gradient there is zero, and
+/// a neighbouring ordinary line is unaffected.
+#[test]
+fn grad_of_norm_and_std_is_zero_at_the_singular_point() {
+    let x = t(&[0.0, 0.0, 3.0, 4.0], [2, 2]);
+    for p in [2.0, 3.0, 0.5] {
+        let g = grad(&x, |x| x.norm(1, p));
+        assert_eq!(g[..2], [0.0, 0.0], "p = {p}");
+        assert!(g[2] > 0.0 && g[3] > 0.0, "p = {p}: {g:?}");
+    }
+    close(&grad(&x, |x| x.norm(1, 2.0)), &[0.0, 0.0, 0.6, 0.8], 1e-6);
+    let zeros = t(&[0.0; 4], [2, 2]);
+    assert_eq!(grad(&zeros, |x| x.norm_all(2.0)), vec![0.0; 4]);
+
+    let x = t(&[5.0, 5.0, 1.0, 3.0], [2, 2]);
+    let half = 0.5f32.sqrt();
+    close(&grad(&x, |x| x.std(1)), &[0.0, 0.0, -half, half], 1e-6);
+    let constant = t(&[5.0; 4], [2, 2]);
+    assert_eq!(grad(&constant, |x| x.std_all()), vec![0.0; 4]);
 }
 
 #[test]
@@ -991,4 +1082,40 @@ fn grad_flows_through_a_reduction_chain() {
         },
         &x,
     );
+}
+
+#[test]
+fn logsumexp_has_the_range_of_its_result() {
+    let inf = f64::INFINITY;
+    for_each_test_device(|device| {
+        let of = |values: &[f32]| {
+            let x = Tensor::from_vec(values.to_vec(), [1, values.len()], &device).unwrap();
+            let x = x.traced().unwrap();
+            let y = x.logsumexp(1).unwrap();
+            assert_eq!(y.dims(), [1]);
+            let grads = y.backward().unwrap();
+            let grad = grads.wrt_input(&x).unwrap().to_vec::<f32>().unwrap();
+            (y.sum_all().unwrap().item().unwrap(), grad)
+        };
+        // Any of these overflows or underflows without the shift.
+        for at in [1000.0, -1000.0, 0.0] {
+            let (y, grad) = of(&[at, at]);
+            assert!(
+                (y - (f64::from(at) + 2f64.ln())).abs() < 1e-4,
+                "{device}: {y}"
+            );
+            assert!(grad.iter().all(|g| (g - 0.5).abs() < 1e-6), "{device}");
+        }
+        assert_eq!(of(&[f32::NEG_INFINITY; 2]), (-inf, vec![0.0, 0.0]));
+        assert_eq!(of(&[f32::INFINITY, 1.0]).0, inf);
+        assert!(of(&[f32::NAN, 1.0]).0.is_nan());
+    });
+    let empty = Tensor::zeros([2, 0], DType::F32, &Device::Cpu).unwrap();
+    assert!(matches!(
+        empty.logsumexp(1),
+        Err(Error::InvalidArg {
+            op: "logsumexp",
+            ..
+        })
+    ));
 }

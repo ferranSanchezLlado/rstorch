@@ -19,11 +19,19 @@
 //! |---|---|
 //! | `typed` | Experimental compile-time checked tensor wrappers |
 //! | `rayon` | Parallel CPU kernels |
-//! | `hub` | Dataset downloads |
+//! | `accelerate` | Apple's Accelerate BLAS under CPU matmul and convolution; a no-op off macOS |
+//! | `hub` | Dataset downloads, and files from any Hugging Face Hub repository |
 //! | `metal` | The macOS Metal backend |
 //! | `cuda` | Native NVIDIA CUDA on Linux and Windows |
 //! | `wgpu` | Portable native WebGPU |
-//! | `testing` | The finite-difference gradient helper |
+//! | `testing` | Test helpers: a finite-difference gradient check, and a `CountingAllocator` a test binary can install |
+//!
+//! CPU matmul and convolution are designed and tested to give the same bits for
+//! any thread count on one machine, with or without `rayon`. This is not part of
+//! the compatibility promise: it relies on how the `matrixmultiply` dependency
+//! works internally, and results may change in the last bits between machines and
+//! between versions of either crate. `accelerate` gives it up altogether, because
+//! Apple's library picks its own kernels and threads.
 //!
 //! The `rstorch::lazy` namespace is an experimental deferred executor and is
 //! disabled unless enabled at runtime.
@@ -54,6 +62,7 @@ pub(crate) mod storage;
 
 // ---- subsystems ----------------------------------------------------------
 pub mod data;
+pub mod func;
 /// Experimental runtime control for deferred and fused element-wise execution.
 pub mod lazy;
 pub mod models;
@@ -70,13 +79,14 @@ pub mod text;
 pub mod typed;
 
 // ---- root re-exports: the design's flat vocabulary ----------------------
-pub use autograd::Grads;
+pub use autograd::{BackwardCtx, BackwardOptions, Grads};
 pub use device::Device;
 pub use dtype::{DType, Element};
 pub use error::{Error, Result};
 pub use rng::Rng;
 pub use shape::Shape;
 pub use tensor::Tensor;
+pub use tensor::ops::loss::{CrossEntropyOptions, Reduction};
 
 /// Derive an implementation of [`nn::Module`] — see the [`rstorch_derive`]
 /// crate docs for the loud-by-default field-classification rule and

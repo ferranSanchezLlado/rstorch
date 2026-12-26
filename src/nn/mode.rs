@@ -13,8 +13,11 @@
 /// | eval behavior with parameter recording | [`Mode::EVAL`]`.recorded()` |
 /// | train behavior without parameter recording | [`Mode::TRAIN`]`.frozen()` |
 ///
-/// Freezing a subtree is per-`Param` (`Param::freeze`), not a `Mode` side
-/// effect.
+/// `Mode::TRAIN.frozen()` applies to one forward pass and does not freeze
+/// anything: an optimizer step still expects a gradient for every parameter. To
+/// stop training part of a model, use
+/// [`ModuleExt::freeze`](crate::nn::ModuleExt::freeze) (or
+/// [`Param::freeze`](crate::nn::Param::freeze) on a parameter you own).
 ///
 /// # Examples
 ///

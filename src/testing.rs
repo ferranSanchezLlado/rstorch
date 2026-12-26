@@ -4,6 +4,7 @@
 //! objectives. The module is public behind the `testing` feature so downstream
 //! projects can reuse it, but it is not part of the stable runtime API.
 
+use crate::autograd::BackwardOptions;
 use crate::backend::dispatch;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
@@ -15,8 +16,26 @@ use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 #[cfg(feature = "testing")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// A [`System`]-backed allocator that feeds [`allocation_stats`].
+///
+/// The library never installs it: a program has exactly one global allocator,
+/// and that choice belongs to the final binary. A test binary that wants the
+/// counters declares it itself; without that, every counter stays at zero.
+///
+/// ```
+/// use rstorch::testing::{CountingAllocator, allocation_stats};
+///
+/// #[global_allocator]
+/// static ALLOCATOR: CountingAllocator = CountingAllocator;
+///
+/// let before = allocation_stats().allocations;
+/// let values = vec![1u8; 64];
+/// assert!(allocation_stats().allocations > before);
+/// # drop(values);
+/// ```
 #[cfg(feature = "testing")]
-struct CountingAllocator;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CountingAllocator;
 
 #[cfg(feature = "testing")]
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -28,10 +47,8 @@ static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "testing")]
-#[global_allocator]
-static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
-
-#[cfg(feature = "testing")]
+// SAFETY: every method forwards to `System` unchanged and only updates atomic
+// counters around the call, so `System`'s guarantees carry over.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
         // SAFETY: delegated unchanged to the process allocator.
@@ -55,24 +72,21 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // SAFETY: delegated unchanged to the process allocator.
         unsafe { System.dealloc(ptr, layout) };
         DEALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
-            Some(live.saturating_sub(layout.size()))
-        });
+        LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: AllocLayout, new_size: usize) -> *mut u8 {
         // SAFETY: delegated unchanged to the process allocator.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-            let live = LIVE_BYTES.load(Ordering::Relaxed);
-            let adjusted = if new_size >= layout.size() {
-                live.saturating_add(new_size - layout.size())
+            // One atomic adjustment by the difference: a load and a separate
+            // store would drop whatever another thread recorded in between.
+            if new_size >= layout.size() {
+                record_alloc(new_size - layout.size());
             } else {
-                live.saturating_sub(layout.size() - new_size)
-            };
-            LIVE_BYTES.store(adjusted, Ordering::Relaxed);
-            update_peak(adjusted);
+                ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+                LIVE_BYTES.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
         }
         new_ptr
     }
@@ -96,7 +110,7 @@ fn update_peak(live: usize) {
     }
 }
 
-/// Allocation counters collected by the optional testing allocator.
+/// Allocation counters collected by [`CountingAllocator`].
 #[cfg(feature = "testing")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocationStats {
@@ -354,6 +368,98 @@ where
     Ok(())
 }
 
+/// [`check_grad`] one order up: check the second derivatives of `f` at `inputs`
+/// against central finite differences of its first ones.
+///
+/// `f` may have an output of any shape. The function that is checked is a fixed
+/// weighted sum of all its first-order gradients, computed by a backward pass
+/// that [creates a graph](crate::BackwardOptions::with_create_graph). Those
+/// gradients are first compared with the ordinary ones, since a rule may take
+/// a different route to them. `eps` and
+/// `tol` are as for [`check_grad`], and `F64` inputs are advisable, since the
+/// noise of the first derivative adds to that of the difference.
+///
+/// # Errors
+///
+/// As [`check_grad`], and [`Error::InvalidArg`] (`op: "check_second_grad"`) if
+/// the two kinds of first-order gradient differ by more than `tol`.
+pub fn check_second_grad<F>(f: F, inputs: &[Tensor], eps: f64, tol: f64) -> Result<()>
+where
+    F: Fn(&[Tensor]) -> Result<Tensor>,
+{
+    /// Weights with no symmetry for an error to hide behind.
+    fn weights(like: &Tensor, phase: f64) -> Result<Tensor> {
+        let values: Vec<f64> = (0..like.num_elements())
+            .map(|i| (1.3 * i as f64 + phase).cos() + 0.4)
+            .collect();
+        from_f64_vec(&values, like)
+    }
+    let create_graph = BackwardOptions::new().with_create_graph(true);
+    let mut traced = inputs.to_vec();
+    for input in traced.iter_mut().filter(|t| t.dtype().is_float()) {
+        *input = input.traced()?;
+    }
+    let y = f(&traced)?;
+    let (plain, recorded) = (y.backward()?, y.backward_with(&create_graph)?);
+    for (i, input) in traced.iter().enumerate() {
+        let (Ok(plain), Ok(recorded)) = (plain.wrt_input(input), recorded.wrt_input(input)) else {
+            continue;
+        };
+        let (plain, recorded) = (to_f64_vec(&plain)?, to_f64_vec(&recorded)?);
+        for (j, (p, r)) in plain.iter().zip(&recorded).enumerate() {
+            let agree = p == r || (p - r).abs() <= tol * p.abs().max(1.0);
+            if !agree {
+                return Err(Error::InvalidArg {
+                    op: "check_second_grad",
+                    msg: format!(
+                        "input {i} element {j}: the gradient is {p}, but {r} when a graph is \
+                         created"
+                    ),
+                });
+            }
+        }
+    }
+    let weighted_gradients = |inputs: &[Tensor]| -> Result<Tensor> {
+        // Already traced by the analytic pass of `check_grad`, not by the
+        // numeric one.
+        let traced = inputs
+            .iter()
+            .map(|t| match t.node() {
+                None if t.dtype().is_float() => t.traced(),
+                _ => Ok(t.clone()),
+            })
+            .collect::<Result<Vec<Tensor>>>()?;
+        let y = f(&traced)?;
+        let options = create_graph.clone().with_cotangent(weights(&y, 0.2)?);
+        let grads = y.backward_with(&options)?;
+        // `f` may change the dtype on the way, so the terms need not share one.
+        let is_f64 = |t: &Tensor| t.dtype() == DType::F64;
+        let wide = if is_f64(&y) || traced.iter().any(is_f64) {
+            DType::F64
+        } else {
+            DType::F32
+        };
+        let term = |values: Tensor| values.sum_all()?.to_dtype(wide);
+        let mut total = Tensor::zeros((), wide, &y.device())?;
+        for (i, input) in traced.iter().enumerate() {
+            if !input.dtype().is_float() {
+                continue;
+            }
+            // Keeps the total traced when `f` is linear.
+            total = total.add(&term(input.mul_scalar(0.0)?)?)?;
+            if let Ok(gradient) = grads.wrt_input(input) {
+                let weights = weights(&gradient, 1.0 + i as f64)?;
+                total = total.add(&term(gradient.mul(&weights)?)?)?;
+            }
+        }
+        Ok(total)
+    };
+    check_grad(weighted_gradients, inputs, eps, tol)
+}
+
+#[cfg(test)]
+mod ops;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +500,30 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("check_grad"), "{msg}");
         assert!(msg.contains("analytic"), "{msg}");
+    }
+
+    #[test]
+    fn a_rule_that_is_wrong_only_at_second_order_is_rejected() {
+        // Both rules return the right first derivative of x³. One reads a
+        // captured copy of x, so its own derivative misses a term.
+        let cube = |honest: bool| {
+            move |i: &[Tensor]| {
+                let captured = i[0].detach();
+                Tensor::with_differentiable_gradient(
+                    "cube",
+                    &captured.pow(3.0)?,
+                    &[&i[0]],
+                    move |_, inputs, g| {
+                        let x = if honest { &inputs[0] } else { &captured };
+                        Ok(vec![Some(x.mul(x)?.mul_scalar(3.0)?.mul(g)?)])
+                    },
+                )
+            }
+        };
+        let x = Tensor::from_vec(vec![0.5f64, -1.25], [2], &CPU).unwrap();
+        let inputs = std::slice::from_ref(&x);
+        check_second_grad(cube(true), inputs, 1e-4, 1e-6).unwrap();
+        check_second_grad(cube(false), inputs, 1e-4, 1e-6).unwrap_err();
     }
 
     #[test]

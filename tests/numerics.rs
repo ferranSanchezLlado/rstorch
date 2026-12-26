@@ -2,15 +2,17 @@
 //! oracles.
 //!
 //! The suite covers tied-parameter accumulation, exact identities for
-//! activations and reductions, masking and empty-axis policies, and gradients
-//! for the less common tensor operations.
+//! activations and reductions, masking and empty-axis policies, and exact
+//! gradients at special points. The finite differences of every operation's
+//! gradient are in the table of `src/testing/ops.rs`.
 //!
 //! These are integration tests because they exercise the public API and the
 //! finite-difference helper used by downstream code.
 
-use rstorch::nn::{Mode, Param};
+use rstorch::nn::{Forward, Linear, Mode, ModuleExt, Param};
+use rstorch::optim::Sgd;
 use rstorch::testing::check_grad;
-use rstorch::{Device, Error, Result, Tensor};
+use rstorch::{DType, Device, Error, Result, Rng, Tensor};
 
 const CPU: Device = Device::Cpu;
 
@@ -340,19 +342,8 @@ fn analytic_empty_reduction_policy() {
 }
 
 // ===========================================================================
-// 3. Finite-difference coverage
+// 3. Gradients at special points
 // ===========================================================================
-
-/// A [`wsum`](wsum)-style scalar readout for a `Vec<Tensor>`-producing op
-/// (`split`/`chunk`/`sort`/`topk`), so every output slice contributes
-/// distinctly and a gradient landing in the wrong slice is a wrong number.
-fn wsum_all(xs: &[Tensor]) -> Result<Tensor> {
-    let mut total = Tensor::zeros((), rstorch::DType::F32, &CPU)?;
-    for x in xs {
-        total = total.add(&wsum(x)?)?;
-    }
-    Ok(total)
-}
 
 #[test]
 fn grad_clamp_zero_outside_the_range_one_inside() {
@@ -368,30 +359,6 @@ fn grad_clamp_zero_outside_the_range_one_inside() {
         .backward()
         .unwrap();
     assert_eq!(v(&grads.wrt_input(&xt).unwrap()), vec![0.0, 1.0, 1.0, 0.0]);
-}
-
-#[test]
-fn grad_pow_matches_finite_differences() {
-    let x = t(&[0.5, 1.5, 2.5], [3]);
-    check_grad(
-        |xs| xs[0].pow(3.0)?.mul(&xs[0])?.sum_all(),
-        &[x],
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-}
-
-#[test]
-fn grad_recip_matches_finite_differences() {
-    let x = t(&[0.5, 1.5, -2.5], [3]);
-    check_grad(|xs| wsum(&xs[0].recip()?), &[x], 1e-4, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_erf_matches_finite_differences() {
-    let x = t(&[-1.0, 0.0, 0.5, 1.5], [4]);
-    check_grad(|xs| wsum(&xs[0].erf()?), &[x], 1e-3, 1e-2).unwrap();
 }
 
 #[test]
@@ -418,132 +385,6 @@ fn non_differentiable_unaries_report_zero_gradient() {
 }
 
 #[test]
-fn grad_prod_matches_finite_differences_away_from_zero() {
-    // Away from zero, `prod`'s documented `out / x` formula is exact.
-    let x = t(&[1.5, 2.0, -0.5, 3.0], [4]);
-    check_grad(|xs| xs[0].prod(0), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_norm_matches_finite_differences() {
-    let x = t(&[3.0, -4.0, 1.0, 2.0], [4]);
-    check_grad(|xs| xs[0].norm(0, 2.0), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_cumsum_matches_finite_differences() {
-    let x = t(&[1.0, 2.0, 3.0, 4.0], [4]);
-    check_grad(|xs| wsum(&xs[0].cumsum(0)?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_tril_triu_matches_finite_differences() {
-    let x = t(
-        &(0..9).map(|i| 1.0 + i as f32 * 0.3).collect::<Vec<_>>(),
-        [3, 3],
-    );
-    check_grad(
-        |xs| wsum(&xs[0].tril(0)?),
-        std::slice::from_ref(&x),
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-    check_grad(|xs| wsum(&xs[0].triu(1)?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_repeat_sums_the_tiled_copies() {
-    let x = t(&[1.0, 2.0], [2]);
-    check_grad(
-        |xs| wsum(&xs[0].repeat(&[3])?),
-        std::slice::from_ref(&x),
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-    // Exact check: d/dx sum(repeat(x, 3)) = 3 for every element.
-    let xt = x.traced().unwrap();
-    let grads = xt
-        .repeat(&[3])
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .backward()
-        .unwrap();
-    assert_eq!(v(&grads.wrt_input(&xt).unwrap()), vec![3.0, 3.0]);
-}
-
-#[test]
-fn grad_flip_matches_finite_differences() {
-    let x = t(&[1.0, 2.0, 3.0, 4.0], [4]);
-    check_grad(|xs| wsum(&xs[0].flip(0)?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_take_along_dim_matches_finite_differences() {
-    let x = t(&[1.0, 2.0, 3.0, 4.0], [2, 2]);
-    let idx = Tensor::from_vec(vec![1i64, 0], [2, 1], &CPU).unwrap();
-    check_grad(|xs| wsum(&xs[0].take_along_dim(1, &idx)?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_sort_and_topk_values_match_finite_differences() {
-    let x = t(&[3.0, 1.2, 4.0, 1.7, 5.0], [5]);
-    check_grad(
-        |xs| wsum_all(&[xs[0].sort(0, false)?.0]),
-        std::slice::from_ref(&x),
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-    check_grad(
-        |xs| wsum_all(&[xs[0].topk(3, 0, true)?.0]),
-        &[x],
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-}
-
-#[test]
-fn grad_split_and_chunk_route_the_cotangent_to_the_right_slice() {
-    let x = t(&[1.0, 2.0, 3.0, 4.0, 5.0], [5]);
-    check_grad(
-        |xs| wsum_all(&xs[0].split(&[2, 3], 0)?),
-        std::slice::from_ref(&x),
-        1e-3,
-        1e-2,
-    )
-    .unwrap();
-    check_grad(|xs| wsum_all(&xs[0].chunk(2, 0)?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_silu_matches_finite_differences() {
-    let x = t(&[-1.0, 0.0, 0.5, 2.0], [4]);
-    check_grad(|xs| wsum(&xs[0].silu()?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_leaky_relu_matches_finite_differences() {
-    let x = t(&[-1.0, -0.1, 0.1, 2.0], [4]);
-    check_grad(|xs| wsum(&xs[0].leaky_relu(0.1)?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_softplus_matches_finite_differences() {
-    let x = t(&[-3.0, -0.5, 0.5, 3.0], [4]);
-    check_grad(|xs| wsum(&xs[0].softplus()?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
-fn grad_elu_matches_finite_differences() {
-    let x = t(&[-2.0, -0.3, 0.3, 2.0], [4]);
-    check_grad(|xs| wsum(&xs[0].elu(1.0)?), &[x], 1e-3, 1e-2).unwrap();
-}
-
-#[test]
 fn one_hot_is_not_differentiable() {
     // `one_hot` takes an integral input, so it never enters the graph — the
     // same contract as `argmax`/`argmin`.
@@ -561,4 +402,63 @@ fn analytic_silu_and_softplus_and_elu_match_hand_computed_values() {
     let neg_one = t(&[-1.0], [1]);
     let want = (-1.0f32).exp() - 1.0;
     assert!((v(&neg_one.elu(1.0).unwrap())[0] - want).abs() < 1e-6);
+}
+
+// ===========================================================================
+// Singular points
+// ===========================================================================
+
+/// One all-zero row used to turn the whole weight into NaN on the first step,
+/// behind a perfectly finite loss.
+#[test]
+fn a_step_through_a_zero_row_leaves_the_weights_finite() {
+    let x = t(&[0.0, 0.0, 1.0, -2.0], [2, 2]);
+    let mut layer = Linear::new(2, 2, &CPU, &mut Rng::seed(0))
+        .unwrap()
+        .without_bias();
+    let mut sgd = Sgd::new(0.1);
+    let h = layer.forward(&x, Mode::TRAIN).unwrap();
+    let loss = h
+        .norm(1, 2.0)
+        .unwrap()
+        .add(&h.std(1).unwrap())
+        .unwrap()
+        .sum_all()
+        .unwrap();
+    assert!(loss.item().unwrap().is_finite());
+    sgd.step(&mut layer, loss.backward().unwrap()).unwrap();
+    for (path, value) in layer.state_dict().unwrap() {
+        assert!(v(&value).iter().all(|w| w.is_finite()), "{path}: {value:?}");
+    }
+}
+
+// ===========================================================================
+// F64
+// ===========================================================================
+
+#[test]
+fn f64_losses_and_layers_match_finite_differences() {
+    let t64 = |data: &[f64], shape: [usize; 2]| Tensor::from_vec(data.to_vec(), shape, &CPU);
+    let logits = t64(&[1.0, -0.5, 2.0, 0.25, 1.5, -1.0], [2, 3]).unwrap();
+    let labels = Tensor::from_vec(vec![2i64, 0], [2], &CPU).unwrap();
+    let padded = Tensor::from_vec(vec![2i64, -100], [2], &CPU).unwrap();
+
+    // Tolerances only double precision can meet.
+    let (eps, tol) = (1e-5, 1e-8);
+    let x = std::slice::from_ref(&logits);
+    check_grad(|i| i[0].cross_entropy(&labels), x, eps, tol).unwrap();
+    check_grad(
+        |i| i[0].cross_entropy_ignore_index(&padded, -100),
+        x,
+        eps,
+        tol,
+    )
+    .unwrap();
+
+    let mut layer = Linear::new(3, 2, &CPU, &mut Rng::seed(0)).unwrap();
+    layer.to_dtype(DType::F64).unwrap();
+    let out = layer.forward(&logits, Mode::TRAIN).unwrap();
+    assert_eq!(out.dtype(), DType::F64);
+    let grads = out.cross_entropy(&labels.clamp(0.0, 1.0).unwrap()).unwrap();
+    assert_eq!(grads.backward().unwrap().len(), 2);
 }

@@ -24,6 +24,7 @@
 
 use super::nn::{self, Module, RuntimeModuleAdapter, TypedStateDict, stable_state};
 use crate::nn::ModuleExt as _;
+use crate::persist::train_state::reject_reserved_names;
 use crate::persist::{Envelope, Expected, Limits, LoadOptions};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -88,6 +89,7 @@ fn reject_reserved_paths<'a>(paths: impl Iterator<Item = &'a str>, op: &'static 
 pub fn save_model_state<M: Module + ?Sized>(model: &mut M, envelope: &mut Envelope) -> Result<()> {
     let state = stable_state(model, "typed::persist::save_model_state")?;
     reject_reserved_paths(state.paths(), "typed::persist::save_model_state")?;
+    reject_reserved_names(envelope, state.paths(), "typed::persist::save_model_state")?;
     let adapter = RuntimeModuleAdapter::new(model);
     let staged = adapter
         .state_dict()?
@@ -161,6 +163,7 @@ fn load_model_state_impl<M: Module + ?Sized>(
 ) -> Result<()> {
     let state = stable_state(model, "typed::persist::load_model_state")?;
     reject_reserved_paths(state.paths(), "typed::persist::load_model_state")?;
+    reject_reserved_names(envelope, state.paths(), "typed::persist::load_model_state")?;
     let current = {
         let adapter = RuntimeModuleAdapter::new(model);
         adapter.state_dict()?
@@ -177,15 +180,12 @@ fn load_model_state_impl<M: Module + ?Sized>(
         .collect::<BTreeMap<_, _>>();
     let staged = crate::persist::stage(&schema, &model_tensors, options)?;
 
-    let mut replacements = current;
+    let mut replacements = crate::nn::StateDict::new();
     for (path, host) in staged.into_entries() {
-        let device = replacements
-            .get(&path)
-            .expect("staged path came from the target schema")
-            .device();
+        let device = current[path.as_str()].device();
         replacements.insert(path, crate::checkpoint::from_host_tensor(&host, &device)?)?;
     }
-    RuntimeModuleAdapter::new(model).load_state_dict(&replacements)
+    crate::nn::load_partial_state_dict(&mut RuntimeModuleAdapter::new(model), &replacements)
 }
 
 /// Saves only typed model state through [`Envelope::save`].
@@ -473,6 +473,35 @@ mod tests {
             .unwrap();
         assert!(load_model_state(&mut target, &plain_sgd, &LoadOptions::strict()).is_err());
         assert_eq!(values(&target), before);
+    }
+
+    /// One parameter under a path of the family that training files reserve.
+    struct Marked(TypedParam<Tensor1<2, f32>>);
+
+    impl Module for Marked {
+        fn visit(&self, visitor: &mut TypedVisitor<'_>) {
+            visitor.param("@app.w", &self.0);
+        }
+
+        fn visit_mut(&mut self, visitor: &mut TypedVisitorMut<'_>) {
+            visitor.param("@app.w", &mut self.0);
+        }
+    }
+
+    #[test]
+    fn a_path_with_an_at_sign_stays_out_of_training_files_only() {
+        let ctx = DeviceCtx::cpu().unwrap();
+        let mut marked = Marked(model(5.0, &ctx).weight);
+        let mut plain = Envelope::new();
+        save_model_state(&mut marked, &mut plain).unwrap();
+        load_model_state(&mut marked, &plain, &LoadOptions::strict()).unwrap();
+
+        let mut training = plain;
+        training.set_section("train_state", "version=1\n").unwrap();
+        let before = training.clone();
+        assert!(save_model_state(&mut marked, &mut training).is_err());
+        assert_eq!(training, before);
+        assert!(load_model_state(&mut marked, &training, &LoadOptions::strict()).is_err());
     }
 
     #[test]

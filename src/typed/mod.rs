@@ -27,8 +27,8 @@
 //!
 //! # Placement contract
 //!
-//! A [`Placement`](crate::typed::Placement) marker is bound to a runtime
-//! [`Device`] through [`DeviceCtx`](crate::typed::DeviceCtx). The registry is process-lifetime and
+//! A [`Placement`] marker is bound to a runtime
+//! [`Device`] through [`DeviceCtx`]. The registry is process-lifetime and
 //! keyed by `TypeId::of::<P>()`. Binding the same marker/device pair is
 //! idempotent; binding a marker to a *different* device is
 //! [`Error::InvalidArg`], because a marker that silently re-pointed would make
@@ -59,9 +59,9 @@
 //! fail, so that every named typed operation has the same `Result` shape and
 //! callers never learn which ones happen to be infallible today.
 //! Shape-preserving methods return `Self`; movement and casts go through the
-//! associated output contracts in [`ops`](crate::typed::ops).
+//! associated output contracts in [`ops`].
 //!
-//! [`TypedGradsExt`](crate::typed::TypedGradsExt) is implemented for
+//! [`TypedGradsExt`] is implemented for
 //! [`crate::Grads`]; its deliberately unique method name avoids
 //! inherent-method overloading. It reuses the input's canonical binding and
 //! wraps without copying or changing graph identity.
@@ -218,8 +218,9 @@ impl<const N: usize> Placement for Cuda<N> {
 
 /// A fixed portable WebGPU logical placement with adapter ordinal `N`.
 ///
-/// WGPU currently provides F32 compute and lossless I64/Bool storage for the
-/// operations that support those dtypes. Adapters exposing `SHADER_F16` also
+/// WGPU currently provides F32 compute, exact I64 elementwise arithmetic,
+/// comparisons and casts, and lossless I64/Bool storage for the operations
+/// that support those dtypes. Adapters exposing `SHADER_F16` also
 /// provide native F16 operations; unsupported dtype/operation pairs return
 /// [`Error::Unsupported`].
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]

@@ -138,6 +138,22 @@ fn conv2d_backward_matches_the_cpu_across_stride_padding_and_dilation() {
             padding: (0, 1),
             dilation: (2, 2),
         },
+        // More channels than one 32-wide tile of the product kernel, and enough
+        // output positions that it sums the weight gradient in parts.
+        Case {
+            input: [4, 33, 16, 17],
+            weight: [34, 33, 3, 3],
+            stride: (1, 1),
+            padding: (1, 1),
+            dilation: (1, 1),
+        },
+        Case {
+            input: [4, 34, 31, 33],
+            weight: [33, 34, 3, 2],
+            stride: (2, 1),
+            padding: (2, 1),
+            dilation: (1, 2),
+        },
     ];
 
     for (index, case) in cases.iter().enumerate() {
@@ -160,6 +176,21 @@ fn conv2d_backward_matches_the_cpu_across_stride_padding_and_dilation() {
         assert_close("input grad", index, &cpu_input, &metal_input);
         assert_close("weight grad", index, &cpu_weight, &metal_weight);
     }
+}
+
+/// Nothing to sum over is a gradient of zeros, not a dispatch over an empty depth.
+#[test]
+fn an_empty_batch_has_a_zero_weight_gradient() {
+    if !gpu::available() {
+        return;
+    }
+    let input = Tensor::zeros([0, 2, 5, 5], DType::F32, &METAL).unwrap();
+    let weight = Tensor::ones([3, 2, 3, 3], DType::F32, &METAL).unwrap();
+    let weight = weight.traced().unwrap();
+    let output = input.conv2d(&weight, (1, 1), (1, 1), (1, 1)).unwrap();
+    let grads = output.sum_all().unwrap().backward().unwrap();
+    let grad = grads.wrt_input(&weight).unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(grad, [0.0; 54]);
 }
 
 #[test]

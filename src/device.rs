@@ -45,8 +45,8 @@ impl Device {
     /// or Windows when the `cuda` feature is enabled, the highest-ranked
     /// eligible WGPU adapter when the `wgpu` feature is enabled, and finally
     /// [`Device::Cpu`]. Metal availability includes runtime shader
-    /// compilation, command-queue creation, and validation-buffer allocation;
-    /// a Metal ordinal that fails any of those steps is skipped. WGPU adapter
+    /// compilation and command-queue creation; a Metal ordinal that fails
+    /// either of those steps is skipped. WGPU adapter
     /// type and backend are driver-reported; automatic selection excludes
     /// adapters reported as `Cpu`, while other software classification is
     /// backend-dependent. WGPU ranking prefers a discrete GPU over an
@@ -78,9 +78,14 @@ impl Device {
     /// soon as its work is queued, and a backend otherwise synchronizes only at
     /// a host boundary ([`Tensor::to_vec`](crate::Tensor::to_vec),
     /// [`to_scalar`](crate::Tensor::to_scalar), [`item`](crate::Tensor::item)).
+    /// The exceptions are a call that finds no memory left, which waits for work
+    /// in flight to free some, one that is too far ahead of the device (on CUDA and
+    /// WGPU by 256 index checks that have not been read back, on Metal by as many
+    /// command buffers as its queue holds or the bookkeeping for them), and a
+    /// derivative that is on another device than the value it is of.
     /// A GPU backend can therefore be many dispatches behind the calls that
-    /// appear to have produced its tensors — Metal accumulates encoded work in
-    /// one command buffer and commits it in batches. This is the explicit
+    /// appear to have produced its tensors — Metal and WGPU accumulate encoded
+    /// work in one command buffer and submit it in batches. This is the explicit
     /// flush for the cases where the waiting *is* the point rather than a side
     /// effect of reading values back: timing a kernel, or forcing a deferred
     /// error to surface now.
@@ -90,9 +95,9 @@ impl Device {
     /// - [`Cpu`](Device::Cpu): a **documented no-op** returning `Ok(())`. A CPU
     ///   kernel has finished by the time it returns, so nothing is ever queued.
     /// - Metal: commits the open command buffer and waits for every submitted
-    ///   one, then collects deferred bounds verdicts.
-    /// - CUDA: synchronizes the stream, then collects deferred bounds verdicts.
-    /// - WGPU: polls the device until the queue has drained.
+    ///   one.
+    /// - CUDA: synchronizes the stream.
+    /// - WGPU: submits the open batch and waits until the queue has drained.
     ///
     /// A device-wide synchronize does not discover pending lazy tensors because
     /// those expressions are owned by their tensor handles; call
@@ -102,16 +107,68 @@ impl Device {
     /// # Errors
     ///
     /// Returns [`Error::Backend`](crate::Error::Backend) if the device cannot
-    /// be reached or the drained work failed.
+    /// be reached or could not run the drained work, and
+    /// [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for an index
+    /// out of range that it came across, as explained below. Either is the first
+    /// failure that no call has returned yet, wherever on the device it
+    /// happened and whether or not its result still exists. It is returned here
+    /// once, and any others found by then are regarded as reported with it. A
+    /// lost device fails every call.
     ///
-    /// On Metal and CUDA it also returns
-    /// [`Error::IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a
-    /// deferred bounds check — an earlier `index_select`/`gather` with an
-    /// out-of-range index, whose verdict this flush is the first to read.
-    /// WGPU cannot do that: a pending verdict is attached to the storage that
-    /// carries it rather than to the device, so there is no device-wide set to
-    /// read here, and it surfaces at the host read of the tensor that carries
-    /// it instead.
+    /// Up to 1024 failures are kept for this, in order. If there were more, the
+    /// next one reported after those is an [`Error::Backend`](crate::Error::Backend)
+    /// that says so, even if each of their tensors has been read in the meantime.
+    ///
+    /// # Deferred failures
+    ///
+    /// The accelerators find an index out of range in an `index_select`,
+    /// `gather`, embedding or `cross_entropy` while they run, so the call
+    /// succeeds and the failure belongs to its result, on every one of them
+    /// alike:
+    ///
+    /// - Every read of that tensor, and of any tensor computed from it, returns
+    ///   the same error, as often as it is read: `to_vec`, `to_scalar`, `item`,
+    ///   [`Tensor::realize`](crate::Tensor::realize), a `to_device` that moves
+    ///   it, or saving it, which fails before the file is touched. A `to_device`
+    ///   to where it already is reads nothing, and returns a tensor with the
+    ///   same failure.
+    /// - No other tensor on the device becomes invalid.
+    ///
+    /// On Metal and CUDA, a read that finds nothing wrong with its own tensor
+    /// does what this method does as well: it returns the first failure on the
+    /// device that no call has returned yet, once. The tensor is fine, and the
+    /// next read of it says so. Any host read is therefore a fence for all the
+    /// work before it, also for that of other threads. On WGPU only this method
+    /// is.
+    ///
+    /// What is reported for the device is reported to whoever asks first. That
+    /// can be another thread, or on Metal and CUDA even a `format!` of a healthy
+    /// tensor, and leaves `Ok` for this method to return. Read or
+    /// [realize](crate::Tensor::realize) a result to find out about that result.
+    ///
+    /// The CPU looks at the indices first and fails the call itself.
+    ///
+    /// # Training
+    ///
+    /// Before it changes anything, an optimizer step refuses a gradient, a
+    /// parameter or a moment that is *known* to be invalid when it looks. It does
+    /// not wait to find out, so a step on a bad batch usually comes too early and
+    /// goes through, and a later one is refused. How much later depends on when
+    /// the host learns of it. On Metal that is as the work completes, so it
+    /// depends on how far ahead of the device the loop is. CUDA and WGPU keep it
+    /// until something reads from the device, or until 256 index checks are
+    /// waiting: a loop that reads nothing back and goes on to use indices is
+    /// stopped after that many, and one that does neither is not stopped at all.
+    ///
+    /// Realizing the loss before the step keeps the step from happening, on every
+    /// device, at the price of waiting for it. It does not undo what the forward
+    /// pass did: the running statistics of a `BatchNorm2d` in training mode have
+    /// been updated from the bad batch by then.
+    ///
+    /// To recover, restore the model with its buffers, and after a step that went
+    /// through the optimizer as well (`load_state`, or a new one): momentum and
+    /// Adam's moments came from the same gradient, and would pass the failure back
+    /// to a restored model.
     ///
     /// # Examples
     ///

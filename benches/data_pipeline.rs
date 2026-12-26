@@ -7,6 +7,9 @@
 //! - The **tensor** lanes ([`TensorDataset`]) are one `index_select` per batch
 //!   on the whole split — the idiom for data that already lives in tensors,
 //!   and what `fixtures/tests/mnist_mlp.rs` uses.
+//! - The `prefetch` group is the opposite case: a batch that is slow to build,
+//!   between training steps that would otherwise wait for it. See
+//!   [`bench_prefetch`].
 //! - The `collate` group isolates the two collation primitives at one batch's
 //!   shape so the epoch cost above can be attributed instead of guessed. See
 //!   [`bench_collate`].
@@ -15,6 +18,7 @@
 //! the network. Throughput is reported in samples per second over a full epoch.
 
 use std::hint::black_box;
+use std::time::Duration;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use rstorch::prelude::*;
@@ -127,6 +131,56 @@ fn bench_dataloader(c: &mut Criterion) {
     group.finish();
 }
 
+/// Batches that take [`BATCH_TIME`](Self::BATCH_TIME) to build. Sleeping stands
+/// in for the decoding or I/O, so the rows do not depend on how fast or how busy
+/// the machine is.
+struct SlowDataset;
+
+impl SlowDataset {
+    const BATCHES: usize = 16;
+    const BATCH_TIME: Duration = Duration::from_millis(4);
+    const STEP_TIME: Duration = Duration::from_millis(2);
+}
+
+impl Dataset for SlowDataset {
+    type Batch = Vec<usize>;
+
+    fn len(&self) -> usize {
+        Self::BATCHES
+    }
+
+    fn batch(&self, indices: &[usize]) -> Result<Vec<usize>> {
+        std::thread::sleep(Self::BATCH_TIME);
+        Ok(indices.to_vec())
+    }
+}
+
+/// An epoch of 16 training steps of 2 ms on batches of 4 ms.
+///
+/// The plain loader cannot take less than 16 × (4 + 2) = 96 ms. One worker
+/// overlaps the two, for about 16 × 4 = 64 ms, and enough workers to keep up
+/// leave little more than the steps themselves, 32 ms.
+fn bench_prefetch(c: &mut Criterion) {
+    fn train(batches: impl Iterator<Item = Result<Vec<usize>>>) {
+        for batch in batches {
+            black_box(batch.expect("bench batch"));
+            std::thread::sleep(SlowDataset::STEP_TIME);
+        }
+    }
+
+    let mut group = c.benchmark_group("prefetch");
+    group.sample_size(10);
+    let serial = DataLoader::new(SlowDataset, 1);
+    group.bench_function("slow_epoch/serial", |b| b.iter(|| train(serial.batches())));
+    for workers in [1, 4] {
+        let loader = DataLoader::new(SlowDataset, 1).prefetch(workers, 2 * workers);
+        group.bench_function(format!("slow_epoch/{workers}_workers"), |b| {
+            b.iter(|| train(loader.batches()));
+        });
+    }
+    group.finish();
+}
+
 /// **New in v3.** The two collation primitives, isolated at one batch's shape.
 ///
 /// An epoch above is `SAMPLES / BATCH_SIZE` calls to `Dataset::batch`, and every
@@ -193,5 +247,5 @@ fn bench_collate(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_dataloader, bench_collate);
+criterion_group!(benches, bench_dataloader, bench_prefetch, bench_collate);
 criterion_main!(benches);

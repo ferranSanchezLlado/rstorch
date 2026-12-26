@@ -190,6 +190,43 @@ fn rand_is_in_unit_interval_and_reproducible() {
     assert_eq!(b.to_vec::<f32>().unwrap(), values);
 }
 
+/// A draw is the `f64` sample rounded to the dtype, as it always was, except
+/// where that rounding would reach `1.0`.
+#[test]
+fn rand_never_rounds_up_to_one() {
+    let mut capped = 0;
+    for (dtype, below) in [
+        (DType::F16, 1.0 - 2f64.powi(-11)),
+        (DType::BF16, 1.0 - 2f64.powi(-8)),
+        (DType::F32, 1.0 - 2f64.powi(-24)),
+        (DType::F64, 1.0 - 2f64.powi(-53)),
+    ] {
+        assert_eq!(below_one(dtype), below, "{dtype}");
+        let stored = Tensor::full([1], below, dtype, &CPU).unwrap();
+        assert_eq!(stored.item().unwrap(), below, "{dtype}");
+
+        let x = Tensor::rand([100_000], dtype, &CPU, &mut Rng::seed(0)).unwrap();
+        let x = x.to_dtype(DType::F64).unwrap().to_vec::<f64>().unwrap();
+        let mut rng = Rng::seed(0);
+        for got in x {
+            let draw = rng.uniform(0.0, 1.0);
+            let rounded = match dtype {
+                DType::F16 => half::f16::from_f64(draw).to_f64(),
+                DType::BF16 => half::bf16::from_f64(draw).to_f64(),
+                DType::F32 => f64::from(draw as f32),
+                _ => draw,
+            };
+            if rounded == 1.0 {
+                assert_eq!(got, below, "{dtype}: {draw}");
+                capped += 1;
+            } else {
+                assert_eq!(got, rounded, "{dtype}: {draw}");
+            }
+        }
+    }
+    assert!(capped > 100, "the seed should reach the cap: {capped}");
+}
+
 #[test]
 fn randn_is_roughly_standard_normal() {
     let mut rng = Rng::seed(7);
@@ -459,11 +496,11 @@ fn to_dtype_casts_explicitly_and_never_promotes_implicitly() {
             .unwrap(),
         vec![1.8984375, -1.8984375, 0.0]
     );
-    // F64 cast scope remains deferred and loud.
-    assert!(matches!(
-        f.to_dtype(DType::F64),
-        Err(Error::Unsupported { op: "to_dtype", .. })
-    ));
+    let wide = f.to_dtype(DType::F64).unwrap();
+    assert_eq!(
+        wide.to_vec::<f64>().unwrap(),
+        vec![f64::from(1.9f32), f64::from(-1.9f32), 0.0]
+    );
 }
 
 #[test]
@@ -771,4 +808,77 @@ fn sum_to_rejects_shapes_that_never_broadcast() {
         b.sum_to(&[1]),
         Err(Error::Unsupported { op: "reduce", .. })
     ));
+}
+
+/// An element count that fits in `usize` but in no allocator must come back as
+/// an error: the default allocation path aborts the whole process instead.
+#[test]
+fn constructors_report_an_unallocatable_size() {
+    fn assert_refused(what: &str, result: Result<Tensor>) {
+        assert!(
+            matches!(result, Err(Error::Backend { .. })),
+            "{what}: {:?}",
+            result.map(|t| t.shape().clone())
+        );
+    }
+
+    let huge = [usize::MAX / 8];
+    let floats = [DType::F16, DType::BF16, DType::F32, DType::F64];
+    for dtype in floats.into_iter().chain([DType::I64, DType::Bool]) {
+        assert_refused("zeros", Tensor::zeros(huge, dtype, &CPU));
+        assert_refused("ones", Tensor::ones(huge, dtype, &CPU));
+        if dtype != DType::Bool {
+            assert_refused("arange", Tensor::arange(0.0, 1e18, 1.0, dtype, &CPU));
+        }
+    }
+
+    {
+        let _guard = crate::lazy::set_fusion(true);
+        let deferred = Tensor::zeros(huge, DType::F32, &CPU).unwrap();
+        assert_refused("deferred zeros", deferred.realize().map(|()| deferred));
+    }
+
+    let mut rng = Rng::seed(0);
+    for dtype in floats {
+        assert_refused("rand", Tensor::rand(huge, dtype, &CPU, &mut rng));
+        assert_refused("randn", Tensor::randn(huge, dtype, &CPU, &mut rng));
+    }
+    assert!(crate::nn::Linear::new(1, usize::MAX / 8, &CPU, &mut rng).is_err());
+    assert_eq!(
+        rng.state(),
+        Rng::seed(0).state(),
+        "a refused draw must not consume randomness"
+    );
+}
+
+/// Whether an oversized shape is refused must not depend on where its zero
+/// sits: the element count is zero either way, but products over the remaining
+/// axes, which strides and kernels do compute, overflow.
+#[test]
+fn a_zero_axis_does_not_hide_an_overflowing_shape() {
+    let mut rng = Rng::seed(0);
+    for shape in [
+        [usize::MAX, 2, 0],
+        [usize::MAX, 0, 2],
+        [0, usize::MAX, 2],
+        [2, usize::MAX, 0],
+    ] {
+        for result in [
+            Tensor::zeros(shape, DType::F32, &CPU),
+            Tensor::rand(shape, DType::F32, &CPU, &mut rng),
+            Tensor::randn(shape, DType::F32, &CPU, &mut rng),
+            Tensor::from_vec(Vec::<f32>::new(), shape, &CPU),
+            Tensor::zeros([1, 1, 1], DType::F32, &CPU).and_then(|t| t.broadcast_to(shape)),
+            Tensor::zeros([0], DType::F32, &CPU).and_then(|t| t.reshape(shape)),
+        ] {
+            assert!(result.is_err(), "{shape:?}");
+        }
+    }
+
+    // Ordinary empty shapes, and a large axis that overflows nothing, are fine.
+    for shape in [[0, 3, 2], [3, 2, 0], [usize::MAX, 1, 0]] {
+        let empty = Tensor::zeros(shape, DType::F32, &CPU).unwrap();
+        assert_eq!(empty.num_elements(), 0);
+        assert!(empty.to_vec::<f32>().unwrap().is_empty());
+    }
 }

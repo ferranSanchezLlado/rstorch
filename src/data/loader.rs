@@ -1,14 +1,17 @@
 //! [`DataLoader`]: the one loader — order and batching, and
 //! nothing else.
 //!
-//! There is no `Sampler` trait and no family of collators: the batch is
-//! whatever the [`Dataset`] says it is, so the loader's entire job is choosing
-//! item positions and grouping them. `new(ds, 64)`, optionally
-//! `.shuffle(seed)`, then [`batches`](DataLoader::batches).
+//! There is no family of collators: the batch is whatever the [`Dataset`] says
+//! it is, so the loader's entire job is choosing item positions and grouping
+//! them. `new(ds, 64)`, optionally `.shuffle(seed)` or
+//! [`.with_sampler(..)`](DataLoader::with_sampler), then
+//! [`batches`](DataLoader::batches).
 
 use crate::data::dataset::Dataset;
+use crate::data::sampler::{Sampler, SequentialSampler, ShuffledSampler};
 use crate::error::Result;
-use crate::rng::Rng;
+use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::sync::Arc;
 
 /// Batches a [`Dataset`] in order, or in a seeded shuffled order.
 ///
@@ -39,14 +42,16 @@ use crate::rng::Rng;
 ///
 /// # Determinism
 ///
-/// The order is a pure function of `(seed, epoch, dataset length)`: no global
-/// RNG, no interior mutability, nothing consumed by iterating. Two loaders
-/// built with the same seed over datasets of the same length visit positions
-/// in the same order, and [`batches`](DataLoader::batches) can be called
+/// The order is a pure function of the sampler (for a shuffle, its seed), the
+/// epoch and the dataset length: no global RNG, no interior mutability,
+/// nothing consumed by iterating. Two loaders built with the same seed over
+/// datasets of the same length visit positions in the same order, and [`batches`](DataLoader::batches) can be called
 /// repeatedly for the same order every time. A fresh permutation per epoch is
 /// [`batches_for_epoch`](DataLoader::batches_for_epoch), which is also what
 /// makes an interrupted run resumable: epoch 7's order does not depend on
-/// epochs 0–6 having been walked.
+/// epochs 0–6 having been walked. [`batches_from`](DataLoader::batches_from)
+/// starts in the middle of an epoch, so an epoch and a batch number are all
+/// there is to save.
 ///
 /// # Multiple loaders over one dataset
 ///
@@ -56,8 +61,8 @@ use crate::rng::Rng;
 pub struct DataLoader<D> {
     dataset: D,
     batch_size: usize,
-    /// `None` = sequential order; `Some(seed)` = shuffled from that seed.
-    seed: Option<u64>,
+    /// The marker traits keep a loader exactly as shareable as its dataset.
+    sampler: Arc<dyn Sampler + Send + Sync + UnwindSafe + RefUnwindSafe>,
     drop_last: bool,
 }
 
@@ -83,7 +88,7 @@ impl<D: Dataset> DataLoader<D> {
         DataLoader {
             dataset,
             batch_size,
-            seed: None,
+            sampler: Arc::new(SequentialSampler),
             drop_last: false,
         }
     }
@@ -94,7 +99,8 @@ impl<D: Dataset> DataLoader<D> {
     /// The permutation is a full Fisher–Yates shuffle of `0..len` driven by
     /// [`Rng`](crate::Rng) — every item appears exactly once per epoch, which
     /// is what training expects and what sampling *with* replacement would
-    /// not give. Calling it twice keeps the last seed.
+    /// not give. This is [`with_sampler`](DataLoader::with_sampler) with a
+    /// [`ShuffledSampler`]; the last of the two to be called wins.
     ///
     /// ```
     /// # use rstorch::data::{DataLoader, TensorDataset};
@@ -114,8 +120,29 @@ impl<D: Dataset> DataLoader<D> {
     /// # }
     /// ```
     #[must_use]
-    pub fn shuffle(mut self, seed: u64) -> DataLoader<D> {
-        self.seed = Some(seed);
+    pub fn shuffle(self, seed: u64) -> DataLoader<D> {
+        self.with_sampler(ShuffledSampler::new(seed))
+    }
+
+    /// Let `sampler` choose which items an epoch visits and in what order.
+    ///
+    /// The built-in ones cover the usual cases: a
+    /// [`SubsetSampler`](crate::data::SubsetSampler) for a train/validation
+    /// split and a [`WeightedSampler`](crate::data::WeightedSampler) for
+    /// unbalanced classes. Implement [`Sampler`] for anything else.
+    ///
+    /// The sampler must be [`UnwindSafe`] and [`RefUnwindSafe`], so that a
+    /// loader over a dataset that is both stays both, and can still cross
+    /// [`catch_unwind`](std::panic::catch_unwind), whatever sampler it holds.
+    /// Plain data qualifies. A [`Tensor`](crate::Tensor) does not, so a sampler
+    /// that holds one does not compile: read its values out when building the
+    /// sampler and keep those.
+    #[must_use]
+    pub fn with_sampler(
+        mut self,
+        sampler: impl Sampler + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) -> DataLoader<D> {
+        self.sampler = Arc::new(sampler);
         self
     }
 
@@ -144,13 +171,15 @@ impl<D: Dataset> DataLoader<D> {
     }
 
     /// How many batches one epoch yields: `ceil(len / batch_size)` normally,
-    /// `len / batch_size` under [`drop_last(true)`](DataLoader::drop_last).
+    /// `len / batch_size` under [`drop_last(true)`](DataLoader::drop_last),
+    /// where `len` is the number of items the epoch visits: the dataset's
+    /// length unless a [sampler](DataLoader::with_sampler) says otherwise.
     ///
     /// This is exactly the length reported by the
     /// [`Batches`] iterator, so it can size a progress bar or a loss buffer
     /// without walking the epoch.
     pub fn num_batches(&self) -> usize {
-        let len = self.dataset.len();
+        let len = self.sampler.num_positions(self.dataset.len());
         if self.drop_last {
             len / self.batch_size
         } else {
@@ -168,10 +197,10 @@ impl<D: Dataset> DataLoader<D> {
     }
 
     /// The batches of epoch `epoch`, reshuffled for each epoch when a seed is
-    /// set (and identical for every epoch when one is not).
+    /// set (and identical for every epoch in dataset order).
     ///
     /// This is the multi-epoch loop, and it is stateless: epoch `n`'s order
-    /// depends only on `(seed, n, len)`, so a run resumed from a checkpoint at
+    /// depends only on `(sampler, n, len)`, so a run resumed from a checkpoint at
     /// epoch `n` sees exactly the order it would have seen without the
     /// interruption.
     ///
@@ -192,65 +221,85 @@ impl<D: Dataset> DataLoader<D> {
     /// # }
     /// ```
     pub fn batches_for_epoch(&self, epoch: u64) -> Batches<'_, D> {
-        let order = self.order(epoch);
-        // With `drop_last`, stop at the last whole batch instead of trimming
-        // the order itself, so the dropped positions stay inspectable.
-        let end = if self.drop_last {
-            self.num_batches() * self.batch_size
-        } else {
-            order.len()
-        };
+        self.batches_from(epoch, 0)
+    }
+
+    /// The batches of epoch `epoch` from batch number `batch` on, for a run
+    /// that stopped after `batch` batches of it.
+    ///
+    /// They are exactly the ones the uninterrupted epoch would have ended with,
+    /// random [transforms](crate::data::transforms) included, and the batches
+    /// before them are not built. Build the loader as before, with the same
+    /// seeds and batch size over the same data; a loader has no other state.
+    /// If `batch` is [`num_batches`](DataLoader::num_batches) or more, the epoch
+    /// is over and nothing is left.
+    ///
+    /// ```
+    /// # use rstorch::data::{DataLoader, TensorDataset};
+    /// # use rstorch::{DType, Device, Result, Tensor};
+    /// # fn main() -> Result<()> {
+    /// # let x = Tensor::arange(0.0, 10.0, 1.0, DType::F32, &Device::Cpu)?;
+    /// let loader = DataLoader::new(TensorDataset::new(x.clone(), x)?, 2).shuffle(0);
+    /// let third = loader.batches_for_epoch(1).nth(2).unwrap()?.0;
+    ///
+    /// let mut resumed = loader.batches_from(1, 2);
+    /// assert_eq!(resumed.len(), 3);
+    /// assert_eq!(resumed.next().unwrap()?.0.to_vec::<f32>()?, third.to_vec::<f32>()?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn batches_from(&self, epoch: u64, batch: usize) -> Batches<'_, D> {
+        let plan = self.plan(epoch);
         Batches {
             dataset: &self.dataset,
+            next: batch.min(plan.num_batches()),
+            plan,
+        }
+    }
+
+    /// Which item positions make up each batch of epoch `epoch`.
+    pub(super) fn plan(&self, epoch: u64) -> Plan {
+        let mut order = self.sampler.positions(self.dataset.len(), epoch);
+        if self.drop_last {
+            order.truncate(order.len() / self.batch_size * self.batch_size);
+        }
+        Plan {
+            epoch,
             order,
             batch_size: self.batch_size,
-            next: 0,
-            end,
         }
     }
 
-    /// The item positions of one epoch, in visiting order: `0..len` when
-    /// unshuffled, a Fisher–Yates permutation of it when a seed is set.
-    fn order(&self, epoch: u64) -> Vec<usize> {
-        let len = self.dataset.len();
-        let mut order: Vec<usize> = (0..len).collect();
-        if let Some(seed) = self.seed {
-            let mut rng = Rng::seed(epoch_seed(seed, epoch));
-            // Fisher-Yates, top down: swap each position with a uniform pick
-            // from the not-yet-placed prefix.
-            for i in (1..len).rev() {
-                let j = below(&mut rng, i as u64 + 1) as usize;
-                order.swap(i, j);
-            }
+    /// The same loader over `wrap(dataset)`, which must keep its length.
+    pub(super) fn map_dataset<E>(self, wrap: impl FnOnce(D) -> E) -> DataLoader<E> {
+        DataLoader {
+            dataset: wrap(self.dataset),
+            batch_size: self.batch_size,
+            sampler: self.sampler,
+            drop_last: self.drop_last,
         }
-        order
     }
 }
 
-/// Derive epoch `epoch`'s generator seed from the loader's seed.
-///
-/// The golden-ratio multiple decorrelates neighboring epochs before
-/// [`Rng::seed`] diffuses the result through splitmix64, so epoch 0 and epoch
-/// 1 are unrelated streams rather than one stream a step apart.
-fn epoch_seed(seed: u64, epoch: u64) -> u64 {
-    seed ^ epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+/// One epoch's visiting order, cut into batches numbered from zero.
+#[derive(Debug)]
+pub(super) struct Plan {
+    pub(super) epoch: u64,
+    order: Vec<usize>,
+    batch_size: usize,
 }
 
-/// A uniform integer in `0..bound` (`bound > 0`), without the modulo bias of
-/// `next_u64() % bound`.
-///
-/// Lemire's multiply-shift: take the high 64 bits of `word * bound` as the
-/// result and reject the leftover low window that would otherwise be counted
-/// twice. Rejection is per-draw and vanishingly rare for the small bounds a
-/// shuffle uses.
-fn below(rng: &mut Rng, bound: u64) -> u64 {
-    debug_assert!(bound > 0, "below: bound must be nonzero");
-    let threshold = bound.wrapping_neg() % bound;
-    loop {
-        let product = u128::from(rng.next_u64()) * u128::from(bound);
-        if (product as u64) >= threshold {
-            return (product >> 64) as u64;
-        }
+impl Plan {
+    pub(super) fn num_batches(&self) -> usize {
+        self.order.len().div_ceil(self.batch_size)
+    }
+
+    /// The item positions of batch `number`, which must be below
+    /// [`num_batches`](Self::num_batches).
+    pub(super) fn indices(&self, number: usize) -> &[usize] {
+        let start = number * self.batch_size;
+        let end = (start + self.batch_size).min(self.order.len());
+        &self.order[start..end]
     }
 }
 
@@ -261,34 +310,37 @@ fn below(rng: &mut Rng, bound: u64) -> u64 {
 /// [`Dataset::batch`] surfaces as an `Err` **item** — the loop can log and
 /// continue, or `?` out of the epoch, and iteration is not poisoned either
 /// way.
+///
+/// `nth` passes over batches without building them. `skip` may still build the
+/// last one it skips, so to start late use
+/// [`batches_from`](DataLoader::batches_from).
 #[derive(Debug)]
 pub struct Batches<'a, D> {
     dataset: &'a D,
-    /// This epoch's full visiting order (all `len` positions).
-    order: Vec<usize>,
-    batch_size: usize,
-    /// Cursor into `order`.
+    plan: Plan,
+    /// The number of the next batch to be yielded.
     next: usize,
-    /// One past the last position to be yielded: `order.len()`, or the last
-    /// whole-batch boundary under `drop_last`.
-    end: usize,
 }
 
 impl<D: Dataset> Iterator for Batches<'_, D> {
     type Item = Result<D::Batch>;
 
     fn next(&mut self) -> Option<Result<D::Batch>> {
-        if self.next >= self.end {
+        if self.next == self.plan.num_batches() {
             return None;
         }
-        let stop = (self.next + self.batch_size).min(self.end);
-        let indices = &self.order[self.next..stop];
-        self.next = stop;
-        Some(self.dataset.batch(indices))
+        let indices = self.plan.indices(self.next);
+        self.next += 1;
+        Some(self.dataset.batch_for_epoch(self.plan.epoch, indices))
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Result<D::Batch>> {
+        self.next = self.next.saturating_add(n).min(self.plan.num_batches());
+        self.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = (self.end - self.next).div_ceil(self.batch_size);
+        let remaining = self.plan.num_batches() - self.next;
         (remaining, Some(remaining))
     }
 }
@@ -301,6 +353,7 @@ impl<D: Dataset> std::iter::FusedIterator for Batches<'_, D> {}
 mod tests {
     use super::*;
     use crate::data::dataset::{TensorDataset, VecDataset};
+    use crate::data::sampler::SubsetSampler;
     use crate::device::Device;
     use crate::dtype::DType;
     use crate::error::Error;
@@ -569,17 +622,36 @@ mod tests {
     }
 
     #[test]
-    fn below_is_in_range_and_covers_it() {
-        let mut rng = Rng::seed(5);
-        let mut seen = [0usize; 3];
-        for _ in 0..3000 {
-            let value = below(&mut rng, 3);
-            assert!(value < 3);
-            seen[value as usize] += 1;
-        }
-        // A bound of 1 is degenerate but legal.
-        assert_eq!(below(&mut rng, 1), 0);
-        assert!(seen.iter().all(|count| *count > 800), "{seen:?}");
+    fn a_sampler_decides_the_length_and_order_of_an_epoch() {
+        let ds = tensor_dataset(10);
+        let loader = DataLoader::new(&ds, 2).with_sampler(SubsetSampler::new([7, 7, 0, 3, 9]));
+        assert_eq!(loader.num_batches(), 3);
+        assert_eq!(loader.batches().len(), 3);
+        assert_eq!(
+            delivered(loader.batches()),
+            vec![vec![7, 7], vec![0, 3], vec![9]]
+        );
+        assert_eq!(flat(loader.drop_last(true).batches()), [7, 7, 0, 3]);
+
+        // A position the dataset does not have is the dataset's error.
+        let loader = DataLoader::new(&ds, 1).with_sampler(SubsetSampler::new([0, 10]));
+        let outcomes: Vec<_> = loader.batches().collect();
+        assert!(outcomes[0].is_ok());
+        assert!(matches!(outcomes[1], Err(Error::IndexOutOfBounds { .. })));
+    }
+
+    /// The sampler is a trait object, which would quietly take these from
+    /// every loader if its bounds did not ask for them.
+    #[test]
+    fn a_loader_is_as_shareable_as_its_dataset() {
+        fn check<T: Send + Sync + UnwindSafe + RefUnwindSafe>(_: &T) {}
+        check(&DataLoader::new(
+            Failing {
+                len: 1,
+                fail_from: 1,
+            },
+            1,
+        ));
     }
 
     // ---- error propagation and composition -------------------------------

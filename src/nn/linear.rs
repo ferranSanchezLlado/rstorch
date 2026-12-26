@@ -7,6 +7,7 @@
 //! avoid the transpose but make every checkpoint incompatible with the
 //! conventional layout, which is the worse trade.
 
+use crate::backend::cpu::host::try_from_fn;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
@@ -73,6 +74,7 @@ impl Linear {
     /// — a zero `in_features` has no Kaiming bound, and a layer with no
     /// outputs is a construction mistake rather than a degenerate case worth
     /// supporting — or if the weight's element count overflows `usize`.
+    /// [`Error::Backend`] if the host cannot allocate that many elements.
     pub fn new(
         in_features: usize,
         out_features: usize,
@@ -100,9 +102,7 @@ impl Linear {
         // row-major order (as `Tensor::rand` does) so a given seed reproduces
         // the same weights on every backend.
         let bound = (6.0 / in_features as f64).sqrt();
-        let values: Vec<f32> = (0..count)
-            .map(|_| rng.uniform(-bound, bound) as f32)
-            .collect();
+        let values = try_from_fn(OP, count, |_| rng.uniform(-bound, bound) as f32)?;
 
         Ok(Linear {
             weight: Param::new(Tensor::from_vec(

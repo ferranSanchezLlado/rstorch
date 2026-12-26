@@ -19,6 +19,9 @@
 //! one had ever shipped — none has. Section *values* are opaque strings here —
 //! the `optim`/`nn` layers decide their own encoding; the envelope only
 //! guarantees they round-trip verbatim.
+//!
+//! [`TrainState`](crate::persist::TrainState) fills one in with everything a
+//! training run needs to continue.
 
 use crate::error::{Error, Result};
 use crate::persist::host_tensor::HostTensor;
@@ -195,7 +198,7 @@ impl Envelope {
         if magic != Some(MAGIC) {
             return Err(Error::persistence(format!(
                 "not an rstorch checkpoint: magic {magic:?} (expected {MAGIC:?}); \
-                     use load_safetensors for a plain safetensors file"
+                     use load_safetensors or WeightImporter for a plain safetensors file"
             )));
         }
 

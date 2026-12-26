@@ -17,8 +17,8 @@
 //! `#[track_caller]` location on the operator sugar mean something, and it
 //! stays true if execution is ever deferred. The *execution* errors —
 //! [`Error::Unsupported`] and [`Error::Backend`] — surface at or before the
-//! next materialization instead: backends batch work (Metal encodes dispatches
-//! into a command buffer and flushes on a threshold), so a kernel failure can
+//! next materialization instead: backends batch work (Metal and WGPU encode
+//! dispatches into a command buffer and flush on a threshold), so a failure can
 //! be observed at a later `to_vec`, device transfer, save, or explicit
 //! [`Device::synchronize`](crate::Device::synchronize) rather than at the
 //! operation that queued it. Both carry `op`, so the failing operation is named
@@ -28,10 +28,15 @@
 //! index lives. An out-of-range *argument* is metadata and reports at the call
 //! site. An out-of-range *element of an index tensor* can only be found by
 //! looking at the data: the CPU backend reads it on the host and reports
-//! immediately, while Metal, CUDA and WGPU validate on device and collect the
-//! verdict at the next host boundary, so the error arrives from the following
-//! transfer. No wrong value is observable in between — the host cannot see a
-//! result without passing the check.
+//! immediately, while Metal, CUDA and WGPU validate on device. There the error
+//! belongs to the result: every read of it, or of anything computed from it,
+//! returns the error. If no call has returned it yet, so does the next read of a
+//! healthy tensor on Metal and CUDA, once; a tensor with a failure of its own
+//! reports that instead. No wrong value is observable, because the host cannot
+//! see a result without passing the check.
+//! Parameters and optimizer state updated from such a result are invalid with
+//! it: restore both, as [`Device::synchronize`](crate::Device::synchronize)
+//! explains.
 //!
 //! Variant set ownership: this initial set is
 //! deliberately small; later additions are appends. The enum is
@@ -189,6 +194,37 @@ pub enum Error {
         op: &'static str,
     },
 
+    /// A backward pass run with
+    /// [`BackwardOptions::with_anomaly_detection`](crate::BackwardOptions::with_anomaly_detection)
+    /// met a NaN or an infinity.
+    #[error("{op}: non-finite gradient at `{node}`: {msg}")]
+    #[non_exhaustive]
+    NonFiniteGrad {
+        /// The backward method that was called.
+        op: &'static str,
+        /// Where in the graph it was, by the name of the method that recorded
+        /// the operation (e.g. `"ln"`). `"Param::get"` and `"traced"` stand
+        /// for a parameter and for a traced input.
+        node: &'static str,
+        /// Which gradient it was: one the operation's backward rule computed,
+        /// or the sum of those that reached its output.
+        msg: String,
+    },
+
+    /// A backward pass went through the gradient of an operation whose backward
+    /// rule is first-order only: one attached with
+    /// [`Tensor::with_gradient`](crate::Tensor::with_gradient). The gradient
+    /// itself was computed; how it depends on the operation's inputs is not
+    /// known.
+    #[error(
+        "{op}: its gradient cannot be differentiated again (the backward rule is first-order only; define it with Tensor::with_differentiable_gradient)"
+    )]
+    #[non_exhaustive]
+    NotDifferentiable {
+        /// The name the operation was given.
+        op: &'static str,
+    },
+
     /// The optimizer found no gradient for a non-frozen parameter.
     ///
     /// `op` is the public method that reported the missing gradient.
@@ -306,11 +342,12 @@ const _: () = {
 /// [`Error::Unsupported`] and [`Error::IndexOutOfBounds`] — which the module
 /// docs place in the *execution* half and straddling both respectively, but
 /// which a layer declining a dtype or rejecting an index argument raises just
-/// as directly — plus the three message-carrying wrappers.
-/// [`Error::NotTraced`], [`Error::MissingGrad`] and [`Error::Backend`] have no
-/// constructor on purpose: they report on the autograd engine and on backend
-/// internals, which only this crate owns. [`Error::Io`] is built with
-/// `From<std::io::Error>`.
+/// as directly — plus [`Error::MissingGrad`], which an optimizer written
+/// outside the crate reports like the built-in ones, and the three
+/// message-carrying wrappers. [`Error::NotTraced`], [`Error::NonFiniteGrad`],
+/// [`Error::NotDifferentiable`] and [`Error::Backend`] have no constructor on
+/// purpose: they report on the autograd engine and on backend internals, which
+/// only this crate owns. [`Error::Io`] is built with `From<std::io::Error>`.
 impl Error {
     /// Two shapes were incompatible for `op`.
     pub fn shape_mismatch(op: &'static str, lhs: impl Into<Shape>, rhs: impl Into<Shape>) -> Error {
@@ -369,6 +406,15 @@ impl Error {
     /// copying through the host: a missing kernel is loud, never silent.
     pub fn unsupported(op: &'static str, device: Device, dtype: DType) -> Error {
         Error::Unsupported { op, device, dtype }
+    }
+
+    /// `op` needs a gradient for the non-frozen parameter at the dotted path
+    /// `path`, and the backward pass produced none.
+    pub fn missing_grad(op: &'static str, path: impl Into<String>) -> Error {
+        Error::MissingGrad {
+            op,
+            path: path.into(),
+        }
     }
 
     /// A scalar or argument precondition of `op` was violated. The catch-all
@@ -453,6 +499,8 @@ impl Error {
             | Error::IndexOutOfBounds { op: slot, .. }
             | Error::Unsupported { op: slot, .. }
             | Error::NotTraced { op: slot }
+            | Error::NotDifferentiable { op: slot }
+            | Error::NonFiniteGrad { op: slot, .. }
             | Error::MissingGrad { op: slot, .. }
             | Error::InvalidArg { op: slot, .. }
             | Error::Backend { op: slot, .. } => *slot = op,
@@ -556,6 +604,23 @@ mod tests {
             e.to_string(),
             "backward: tensor is not traced \
              (no autograd graph; did you forget Mode::TRAIN or Param::get?)"
+        );
+
+        let e = Error::NonFiniteGrad {
+            op: "backward_with",
+            node: "ln",
+            msg: "the gradient it computed for input 0".to_string(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "backward_with: non-finite gradient at `ln`: the gradient it computed for input 0"
+        );
+
+        let e = Error::NotDifferentiable { op: "round_ste" };
+        assert_eq!(
+            e.to_string(),
+            "round_ste: its gradient cannot be differentiated again (the backward rule is \
+             first-order only; define it with Tensor::with_differentiable_gradient)"
         );
 
         let e = Error::MissingGrad {
@@ -742,6 +807,11 @@ mod tests {
         assert_eq!(
             Error::unsupported("erf", Device::Cpu, DType::Bool).to_string(),
             "erf: unsupported on cpu for dtype bool"
+        );
+        assert_eq!(
+            Error::missing_grad("step", "fc1.weight").to_string(),
+            "step: missing gradient for non-frozen parameter `fc1.weight` \
+             (was it used under a recording Mode?)"
         );
         assert_eq!(
             Error::invalid_arg("dropout", "p must be in [0, 1)").to_string(),

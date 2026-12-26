@@ -17,6 +17,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::persist::host_tensor::HostTensor;
 use crate::persist::options::{LoadOptions, MissingPolicy, UnexpectedPolicy};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One entry of the target's expected schema: its path and the dtype/dims a
@@ -136,6 +137,20 @@ pub fn stage(
     loaded: &BTreeMap<String, HostTensor>,
     options: &LoadOptions,
 ) -> Result<StagedTensors> {
+    validate(schema, loaded, options)?;
+    let entries = schema
+        .iter()
+        .filter_map(|exp| Some((exp.path.clone(), loaded.get(&exp.path)?.clone())))
+        .collect();
+    Ok(StagedTensors { entries })
+}
+
+/// The checks of [`stage`] without its copy of every tensor.
+pub(crate) fn validate<T: Borrow<HostTensor>>(
+    schema: &[Expected],
+    loaded: &BTreeMap<String, T>,
+    options: &LoadOptions,
+) -> Result<()> {
     let mut expected_paths = BTreeSet::new();
     for expected in schema {
         if expected.path.is_empty() || expected.path.split('.').any(str::is_empty) {
@@ -172,10 +187,10 @@ pub fn stage(
         }
         UnexpectedPolicy::Allow => {}
     }
-    let mut entries = Vec::with_capacity(schema.len());
     for exp in schema {
         match loaded.get(&exp.path) {
             Some(tensor) => {
+                let tensor = tensor.borrow();
                 if tensor.dtype() != exp.dtype {
                     return Err(Error::persistence(format!(
                         "tensor `{}` dtype mismatch: file has {}, target expects {}",
@@ -192,7 +207,6 @@ pub fn stage(
                         exp.dims
                     )));
                 }
-                entries.push((exp.path.clone(), tensor.clone()));
             }
             None => match options.missing {
                 MissingPolicy::Reject => {
@@ -206,8 +220,7 @@ pub fn stage(
             },
         }
     }
-
-    Ok(StagedTensors { entries })
+    Ok(())
 }
 
 #[cfg(test)]

@@ -40,8 +40,8 @@
 //! capture rule is satisfied trivially and no `Arc` cycle
 //! through the output node can form.
 
-use super::{same_device, same_dtype};
-use crate::autograd::record;
+use super::{gradient_from, same_device, same_dtype, widened};
+use crate::autograd::{Saved, record};
 use crate::backend::dispatch;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
@@ -128,34 +128,91 @@ impl Tensor {
     /// # Ok::<(), rstorch::Error>(())
     /// ```
     pub fn matmul(&self, rhs: &Tensor) -> Result<Tensor> {
-        same_device("matmul", self, rhs)?;
-        same_dtype("matmul", self, rhs)?;
-        let layout = Layout::contiguous(output_shape(self, rhs)?)?;
-        let backend = dispatch::backend(self.device());
-        let storage = if layout.num_elements() == 0 {
-            backend.full(0, self.dtype(), 0.0)?
-        } else {
-            backend.matmul(self.ready_view()?, rhs.ready_view()?)?
-        };
-        let out = Tensor::from_parts(storage, layout);
-
-        let (a_dims, b_dims) = (self.dims().to_vec(), rhs.dims().to_vec());
-        let (a, b) = (self.detach(), rhs.detach());
-        Ok(record(
-            "matmul",
-            out,
-            &[self, rhs],
-            Box::new(move |g| {
-                // Each product lands at the output's broadcast batch shape;
-                // `sum_to` folds the batch axes this operand did not have (or
-                // held at 1) back down, which is the transpose of the forward
-                // broadcast.
-                let da = g.matmul(&b.transpose(-2, -1)?)?.sum_to(&a_dims)?;
-                let db = a.transpose(-2, -1)?.matmul(g)?.sum_to(&b_dims)?;
-                Ok(vec![Some(da), Some(db)])
-            }),
-        ))
+        record_matmul(product(self, rhs)?, self, rhs, None)
     }
+
+    /// `self @ rhs / divisor`, which divides before it multiplies, forward and
+    /// backward. A product of `F16` values can overflow where its quotient does
+    /// not, and so can the gradient of a product.
+    pub(crate) fn matmul_divided(&self, rhs: &Tensor, divisor: f64) -> Result<Tensor> {
+        let out = product(&self.detach().div_scalar(divisor)?, rhs)?;
+        record_matmul(out, self, rhs, Some(divisor))
+    }
+}
+
+/// The untraced forward of `lhs @ rhs`.
+fn product(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    same_device("matmul", lhs, rhs)?;
+    same_dtype("matmul", lhs, rhs)?;
+    let layout = Layout::contiguous(output_shape(lhs, rhs)?)?;
+    let backend = dispatch::backend(lhs.device());
+    if layout.num_elements() == 0 {
+        let empty = Tensor::from_parts(backend.full(0, lhs.dtype(), 0.0)?, layout);
+        return empty.inheriting_all_checks(&[lhs, rhs]);
+    }
+    let storage = backend.matmul(lhs.ready_view()?, rhs.ready_view()?)?;
+    Ok(Tensor::from_parts(storage, layout))
+}
+
+/// `out`, which is `lhs @ rhs` over `divisor`, with its gradient.
+fn record_matmul(out: Tensor, lhs: &Tensor, rhs: &Tensor, divisor: Option<f64>) -> Result<Tensor> {
+    Ok(record("matmul", out, &[lhs, rhs], |ctx| {
+        let (a_dims, b_dims) = (lhs.dims().to_vec(), rhs.dims().to_vec());
+        // Each product reads only the *other* operand, so an untraced side
+        // costs neither its own product nor the memory of its partner.
+        let a = ctx.needs(1).then(|| Saved::input(0, lhs));
+        let b = ctx.needs(0).then(|| Saved::input(1, rhs));
+        move |ctx, g| {
+            let g = &match divisor {
+                Some(divisor) => g.div_scalar(divisor)?,
+                None => g.clone(),
+            };
+            // Each product lands at the output's broadcast batch shape;
+            // `sum_to` folds the batch axes this operand did not have (or held
+            // at 1) back down, which is the transpose of the forward broadcast.
+            let broadcast_from = |dims| {
+                let [batch, operand] = [g.dims(), dims].map(|d: &[usize]| &d[..d.len() - 2]);
+                (batch != operand).then_some(dims)
+            };
+            let da = match &b {
+                Some(b) => ctx.grad(0, || {
+                    gradient_from(g, &b.get(ctx), broadcast_from(&a_dims), |g, b| {
+                        g.matmul(&b.transpose(-2, -1)?)
+                    })
+                })?,
+                None => None,
+            };
+            let reduced = g.dtype().accumulation_dtype() != g.dtype();
+            let on_cpu = g.device() == crate::Device::Cpu;
+            let db = match &a {
+                // One matrix for the whole batch, the weight of a layer: the
+                // batch is more rows of a single product, which sums over them.
+                // A product for each member would be the largest tensor of the
+                // backward pass, and `F32`. It is formed in `F32` all the same,
+                // where the CPU has a fast kernel. An accelerator is faster with
+                // the batched product.
+                Some(a) if reduced && b_dims.len() == 2 && g.rank() > 2 && on_cpu => {
+                    ctx.grad(1, || {
+                        let rows = |x: &Tensor| {
+                            let (width, batch) = x.dims().split_last().expect("a matrix");
+                            x.reshape([batch.iter().product(), *width])
+                        };
+                        widened(&rows(g)?, |g| {
+                            let a = rows(&a.get(ctx))?.to_dtype(g.dtype())?;
+                            a.transpose(0, 1)?.matmul(g)
+                        })
+                    })?
+                }
+                Some(a) => ctx.grad(1, || {
+                    gradient_from(g, &a.get(ctx), broadcast_from(&b_dims), |g, a| {
+                        a.transpose(-2, -1)?.matmul(g)
+                    })
+                })?,
+                None => None,
+            };
+            Ok(vec![da, db])
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -439,42 +496,6 @@ mod tests {
 
     const EPS: f64 = 1e-3;
     const TOL: f64 = 1e-4;
-
-    #[test]
-    fn grad_matmul_2d() {
-        let a = iota([2, 3]);
-        let b = iota([3, 2]);
-        for flat in 0..4 {
-            check_grad(
-                move |xs| pick(&xs[0].matmul(&xs[1])?, flat),
-                &[a.clone(), b.clone()],
-                EPS,
-                TOL,
-            )
-            .unwrap();
-        }
-    }
-
-    #[test]
-    fn grad_matmul_batched() {
-        let a = iota([2, 2, 3]);
-        let b = iota([2, 3, 2]);
-        check_grad(|xs| pick(&xs[0].matmul(&xs[1])?, 5), &[a, b], EPS, TOL).unwrap();
-    }
-
-    #[test]
-    fn grad_matmul_broadcast_batch_is_summed_back() {
-        // The lhs is a bare matrix reused across the batch: its gradient is
-        // the sum over the batch axis (the `sum_to` path).
-        let a = iota([2, 3]);
-        let b = iota([2, 3, 2]);
-        check_grad(|xs| pick(&xs[0].matmul(&xs[1])?, 3), &[a, b], EPS, TOL).unwrap();
-
-        // …and symmetrically, with a size-1 batch axis on the right.
-        let a = iota([2, 2, 3]);
-        let b = iota([1, 3, 2]);
-        check_grad(|xs| pick(&xs[0].matmul(&xs[1])?, 6), &[a, b], EPS, TOL).unwrap();
-    }
 
     #[test]
     fn grad_matmul_through_a_transposed_operand() {

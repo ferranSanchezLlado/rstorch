@@ -26,13 +26,47 @@
 //! ordered after it by the backend. **Synchronization happens only at host
 //! boundaries** — [`transfer_out`](BackendOps::transfer_out) (and the
 //! `to_vec`/`to_scalar`/`item` tensor methods built on it) — and at the
-//! explicit flush, [`synchronize`](BackendOps::synchronize) (behind
+//! explicit flushes, [`synchronize`](BackendOps::synchronize) and
+//! [`settle`](BackendOps::settle) (behind
 //! [`Device::synchronize`](crate::Device::synchronize) and
-//! [`Tensor::realize`](crate::Tensor::realize)), which performs the same wait
+//! [`Tensor::realize`](crate::Tensor::realize)), which perform the same wait
 //! without the host copy. This is what
 //! lets a GPU backend batch command-buffer encoding and defer the sync that
 //! would otherwise make a GPU path train slower than CPU. The CPU backend is trivially
 //! synchronous and satisfies the contract vacuously.
+//!
+//! # Deferred failures
+//!
+//! What goes wrong on the device (an index out of range, a command buffer that
+//! could not run) is only known later, so the call that caused it succeeds. On
+//! every backend that does this, the failure belongs to the **result**:
+//!
+//! - It is attached to the storage of the result and to every storage computed
+//!   from it, and to those that take it over by
+//!   [`inherit_checks`](BackendOps::inherit_checks). No other storage is
+//!   affected.
+//! - Every [`transfer_out`](BackendOps::transfer_out) and
+//!   [`settle`](BackendOps::settle) of an affected storage returns it. Reporting
+//!   it does not clear it. The contents are never handed out.
+//! - Of several failures, a storage reports the one of its first failed operand,
+//!   in operand order, and only then one of its own.
+//! - [`synchronize`](BackendOps::synchronize) returns the first failure that no
+//!   call has returned yet, whether or not an affected storage is still alive,
+//!   and regards the others as reported with it. The storages keep theirs.
+//! - On a backend whose `READS_REPORT_FOR_THE_DEVICE` is set, a `transfer_out` or
+//!   `settle` that finds nothing wrong with its own storage does that as well.
+//!   Version 1 of the crate promises it for Metal and CUDA. Without that promise
+//!   the constant could be `false` everywhere, as it is on WGPU.
+//! - A bounds check that failed on operands that were already invalid is not a
+//!   failure of its own.
+//!
+//! A result that is made without running a kernel, because it has no elements or
+//! does not depend on the values, still depends on the operands' validity:
+//! [`inherit_checks`](BackendOps::inherit_checks) is for those.
+//!
+//! What can be decided without waiting, such as a buffer that cannot be
+//! allocated, is an error of the call itself. A device that is lost fails every
+//! call from then on.
 
 // The table-driven op × dtype harness that validates any backend
 // against the CPU reference (`conformance::run_device`). Test-only: its callers
@@ -41,11 +75,32 @@
 #[cfg(test)]
 pub(crate) mod conformance;
 pub(crate) mod conv_geometry;
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+))]
+mod conv_product;
 pub(crate) mod cpu;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub(crate) mod cuda;
+// Compiled without an accelerator too, because the op layer and the optimizers
+// speak of what it defines, but then nothing is ever deferred.
+#[cfg_attr(
+    not(any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+        all(feature = "wgpu", not(target_arch = "wasm32"))
+    )),
+    allow(dead_code)
+)]
+pub(crate) mod deferred;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) mod metal;
+#[cfg(any(
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    all(feature = "wgpu", not(target_arch = "wasm32"))
+))]
+mod validation;
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub(crate) mod wgpu;
 // The parallelism switch. Always compiled — the `rayon` feature is
@@ -174,6 +229,16 @@ pub(crate) enum UnaryOp {
     /// Error function `erf(x)`: the primitive [`Gelu`](UnaryOp::Gelu) is
     /// built from, exposed on its own.
     Erf,
+    /// `ln(1 + exp(x))`, accurate in both tails.
+    Softplus,
+    /// `exp(x) - 1`, accurate near zero.
+    Expm1,
+    /// `ln(1 + x)`, accurate near zero.
+    Log1p,
+    /// Sine of an angle in radians.
+    Sin,
+    /// Cosine of an angle in radians.
+    Cos,
 }
 
 /// Element-wise comparisons; every variant produces a [`Bool`](DType::Bool)
@@ -326,21 +391,43 @@ pub(crate) trait BackendOps: Send + Sync {
     fn transfer_out(&self, x: View<'_>) -> Result<CpuStorage>;
 
     /// Block until every operation previously submitted on this device has
-    /// completed, then report anything the drained work turned up — a command
-    /// buffer that failed, or a deferred bounds check that fired.
+    /// completed, then report the first deferred failure that no call has
+    /// returned yet, and only once.
     ///
-    /// This is the wait half of [`transfer_out`](BackendOps::transfer_out)
-    /// without its host copy, and it is the seam behind
-    /// [`Device::synchronize`](crate::Device::synchronize) and
-    /// [`Tensor::realize`](crate::Tensor::realize). A backend that executes
-    /// synchronously has nothing in flight, so `Ok(())` is the honest
+    /// This is the seam behind
+    /// [`Device::synchronize`](crate::Device::synchronize). A backend that
+    /// executes synchronously has nothing in flight, so `Ok(())` is the honest
     /// implementation there — but a backend that batches must actually drain.
     fn synchronize(&self) -> Result<()>;
+
+    /// Wait as [`synchronize`](BackendOps::synchronize) does, then report what
+    /// reading `x` would report. This is
+    /// [`transfer_out`](BackendOps::transfer_out) without its host copy, and the
+    /// seam behind [`Tensor::realize`](crate::Tensor::realize).
+    fn settle(&self, _x: &Storage) -> Result<()> {
+        self.synchronize()
+    }
 
     /// Materialize `x` into a fresh contiguous device buffer of the same
     /// dtype and shape (the public `contiguous()` and the copy branch of
     /// `reshape`).
     fn copy_strided(&self, x: View<'_>) -> Result<Storage>;
+
+    /// What reading `x` would report, as far as that is known already. Never
+    /// waits, so `None` does not mean that `x` is valid. Looking at it does not
+    /// report it.
+    fn known_failure(&self, _x: &Storage) -> Option<std::sync::Arc<dyn deferred::Deferred>> {
+        None
+    }
+
+    /// `value` such that reading it also reports any deferred failure that
+    /// reading `source` would, or `None` if it already does. For a value whose
+    /// validity depends on `source` although it is not computed from it.
+    ///
+    /// Only a backend that defers failures has anything to do.
+    fn inherit_checks(&self, _value: &Storage, _source: &Storage) -> Result<Option<Storage>> {
+        Ok(None)
+    }
 
     /// Copy `src` into an equally shaped region of an existing destination.
     /// This construction-only primitive is the device-resident assembly path
@@ -358,11 +445,10 @@ pub(crate) trait BackendOps: Send + Sync {
     /// `f64` and narrowed by the kernel.
     fn full(&self, len: usize, dtype: DType, value: f64) -> Result<Storage>;
 
-    /// Cast `x` to dtype `to`. Implemented lanes are `F32↔I64`, `F32↔Bool`,
-    /// `I64↔Bool`, plus F16/BF16 with F32, each other, I64, and Bool. F64
-    /// conversion remains outside the current cast scope. An unimplemented
-    /// lane is [`Error::Unsupported`](crate::Error::Unsupported), never a
-    /// silent reinterpretation.
+    /// Cast `x` to dtype `to`. The CPU converts between every pair of dtypes;
+    /// an accelerator converts between the ones it stores. Any other lane is
+    /// [`Error::Unsupported`](crate::Error::Unsupported), never a silent
+    /// reinterpretation.
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage>;
 
     /// Element-wise binary op over two **pre-broadcast, shape-identical**
@@ -395,6 +481,25 @@ pub(crate) trait BackendOps: Send + Sync {
     /// The empty-reduction policy is enforced by the op
     /// layer before calling.
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage>;
+
+    /// The sum of every element of `x`, or their mean, as one element.
+    ///
+    /// Optional, like [`cumsum`](BackendOps::cumsum): a backend that keeps this
+    /// default has the op layer [`reduce`](BackendOps::reduce) axis by axis,
+    /// which rounds to the accumulation dtype between axes.
+    fn total(&self, x: View<'_>, _mean: bool) -> Result<Storage> {
+        Err(crate::Error::unsupported("reduce", x.device(), x.dtype()))
+    }
+
+    /// Running total of `x` along `axis` (pre-resolved), in `x`'s shape:
+    /// inclusive prefix sums, or suffix sums when `reverse`.
+    ///
+    /// Optional, like [`fused`](BackendOps::fused): a backend without a scan
+    /// kernel keeps this default and the op layer composes the scan from its
+    /// other entry points. Only the CPU has one today.
+    fn cumsum(&self, x: View<'_>, _axis: usize, _reverse: bool) -> Result<Storage> {
+        Err(crate::Error::unsupported("cumsum", x.device(), x.dtype()))
+    }
 
     /// Index-producing reduction (`argmax`/`argmin`) along `axis`, returning
     /// an [`I64`](DType::I64) tensor.
@@ -457,10 +562,10 @@ pub(crate) trait BackendOps: Send + Sync {
     /// backward for free. The sort is **stable** — equal elements keep their
     /// source order in both directions — and NaN orders above every number.
     ///
-    /// Only the CPU backend implements this. Every accelerator returns
+    /// All but WGPU implement this. That returns
     /// [`Error::Unsupported`](crate::Error::Unsupported) rather than round-trip
-    /// through the host, which makes [`sort`](crate::Tensor::sort) and
-    /// [`topk`](crate::Tensor::topk) CPU-only today. `Bool` is declined too:
+    /// through the host, so [`sort`](crate::Tensor::sort) and
+    /// [`topk`](crate::Tensor::topk) are unavailable there. `Bool` is declined too:
     /// the CPU kernel goes through the numeric dispatch, which has no
     /// accumulator type for `Bool`. That is an accumulation gap, not an
     /// ordering one — booleans do order.
@@ -505,24 +610,30 @@ impl BackendOps for CpuBackend {
         cpu::host::copy_into(src, dst, dst_layout)
     }
     fn full(&self, len: usize, dtype: DType, value: f64) -> Result<Storage> {
-        Ok(cpu::host::full(len, dtype, value))
+        cpu::host::full(len, dtype, value)
     }
     fn cast(&self, x: View<'_>, to: DType) -> Result<Storage> {
-        cpu::host::cast(x, to)
+        Ok(cpu::host::cast(x, to))
     }
     fn binary(&self, op: BinaryOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note(op);
         cpu::elementwise::binary(op, lhs, rhs)
     }
     fn binary_scalar(&self, op: BinaryOp, x: View<'_>, scalar: f64) -> Result<Storage> {
         cpu::elementwise::binary_scalar(op, x, scalar)
     }
     fn unary(&self, op: UnaryOp, x: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note(op);
         cpu::elementwise::unary(op, x)
     }
     fn compare(&self, op: CmpOp, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
         cpu::elementwise::compare(op, lhs, rhs)
     }
     fn where_cond(&self, cond: View<'_>, on_true: View<'_>, on_false: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note("where_cond");
         cpu::elementwise::where_cond(cond, on_true, on_false)
     }
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f64) -> Result<Storage> {
@@ -531,10 +642,18 @@ impl BackendOps for CpuBackend {
     fn reduce(&self, op: ReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         cpu::reduce::reduce(op, x, axis)
     }
+    fn total(&self, x: View<'_>, mean: bool) -> Result<Storage> {
+        cpu::reduce::total(x, mean)
+    }
+    fn cumsum(&self, x: View<'_>, axis: usize, reverse: bool) -> Result<Storage> {
+        cpu::reduce::cumsum(x, axis, reverse)
+    }
     fn arg_reduce(&self, op: ArgReduceOp, x: View<'_>, axis: usize) -> Result<Storage> {
         cpu::reduce::arg_reduce(op, x, axis)
     }
     fn matmul(&self, lhs: View<'_>, rhs: View<'_>) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note("matmul");
         cpu::matmul::matmul(lhs, rhs)
     }
     fn index_select(&self, x: View<'_>, axis: usize, indices: View<'_>) -> Result<Storage> {
@@ -565,10 +684,110 @@ impl BackendOps for CpuBackend {
         cpu::index::arg_sort(x, axis, descending)
     }
     fn conv(&self, op: ConvOp, inputs: &[View<'_>], params: &Conv2dParams) -> Result<Storage> {
+        #[cfg(test)]
+        launches::note(op);
         cpu::conv::conv(op, inputs, params)
     }
     fn fused(&self, op: FusedOp, inputs: &[View<'_>], scalars: &[f64]) -> Result<Vec<Storage>> {
+        #[cfg(test)]
+        launches::note(format_args!("{op:?}{scalars:?}"));
         cpu::fused::fused(op, inputs, scalars)
+    }
+}
+
+/// Run a numerics test on the CPU and on each accelerator this build has,
+/// unless its `RSTORCH_SKIP_*_TESTS` variable is set. Metal runs take the
+/// hardware lane, because other tests there count what crosses the host.
+#[cfg(test)]
+pub(crate) fn for_each_test_device(test: impl Fn(Device)) {
+    test(Device::Cpu);
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(_lane) = metal::tests::hardware_lane() {
+        test(Device::Metal(0));
+    }
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    if wgpu::tests::adapter_available() {
+        test(Device::Wgpu(0));
+    }
+}
+
+/// Failures for a test to inject into an accelerator's context, which has to be
+/// one of its own.
+#[cfg(all(
+    test,
+    any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+        all(feature = "wgpu", not(target_arch = "wasm32"))
+    )
+))]
+pub(crate) mod faults {
+    use std::sync::Mutex;
+
+    /// The first of 100 ordinals that stand for device 0 with a context of their
+    /// own, so that a test can break it without disturbing the others.
+    pub(crate) const PRIVATE_ORDINAL: usize = 1000;
+
+    pub(crate) fn physical_ordinal(ordinal: usize) -> usize {
+        if (PRIVATE_ORDINAL..PRIVATE_ORDINAL + 100).contains(&ordinal) {
+            0
+        } else {
+            ordinal
+        }
+    }
+
+    /// Lets some events of one kind fail: `(passes, failures)` still to come.
+    #[derive(Default)]
+    pub(crate) struct Fault(Mutex<(usize, usize)>);
+
+    impl Fault {
+        /// Let `passes` events pass and the `failures` after them fail.
+        pub(crate) fn arm(&self, passes: usize, failures: usize) {
+            *self.0.lock().unwrap() = (passes, failures);
+        }
+
+        /// Let all further events pass. Returns whether any was still to fail.
+        pub(crate) fn disarm(&self) -> bool {
+            std::mem::take(&mut *self.0.lock().unwrap()).1 != 0
+        }
+
+        /// Whether this event fails.
+        pub(crate) fn strikes(&self) -> bool {
+            let mut left = self.0.lock().unwrap();
+            if left.0 > 0 {
+                left.0 -= 1;
+                return false;
+            }
+            let fails = left.1 > 0;
+            left.1 = left.1.saturating_sub(1);
+            fails
+        }
+    }
+}
+
+/// A record of the CPU kernels one thread launches, so a test can prove that a
+/// kernel did *not* run. Covers the entry points a backward rule may skip.
+#[cfg(test)]
+pub(crate) mod launches {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn note(kernel: impl std::fmt::Debug) {
+        LOG.with_borrow_mut(|log| {
+            if let Some(log) = log {
+                log.push(format!("{kernel:?}").trim_matches('"').to_string());
+            }
+        });
+    }
+
+    /// Run `f`, returning its value and the kernels it launched, in order.
+    pub(crate) fn during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        LOG.set(Some(Vec::new()));
+        let value = f();
+        (value, LOG.take().unwrap_or_default())
     }
 }
 

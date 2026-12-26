@@ -104,7 +104,8 @@ jobs:
       - name: Test the Metal suites
         run: >
           cargo test --locked --features metal
-          --test metal_training --test metal_fused_parity --test metal_conv_backward
+          --test metal_training --test metal_workloads --test metal_fused_parity --test metal_conv_backward
+          --test recurrent --test generation
       # Separate invocation: a `cargo test` filter applies to every selected
       # target, and the conformance table only runs from the in-crate test
       # `backend::metal::tests::required_backend_table_matches_cpu`. A filter
@@ -117,6 +118,10 @@ jobs:
           cargo test --locked --features metal --lib backend::metal:: -- --nocapture \
             | tee "$RUNNER_TEMP/metal-lib.log"
           grep -qE 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/metal-lib.log"
+      # The only release job that links Accelerate: elsewhere the feature is a
+      # no-op.
+      - name: Test the CPU backend on Accelerate
+        run: cargo test --locked --features accelerate --lib backend::cpu
       # docs.rs renders `aarch64-apple-darwin` (`[package.metadata.docs.rs]`),
       # and that render is the one that can fail on the `metal` cfg surface.
       # The Linux docs step in `verify` never compiles those items.
@@ -187,8 +192,9 @@ jobs:
       - name: Test the WGPU integration suites
         run: >
           cargo test --locked --features wgpu
-          --test wgpu_training --test wgpu_fused_parity
+          --test wgpu_training --test wgpu_workloads --test wgpu_fused_parity
           --test wgpu_conv_backward --test wgpu_f16
+          --test recurrent --test generation
       # `wgpu_f16` is not skipped: it asks the adapter for `SHADER_F16` and
       # asserts native F16 results when the feature is present and a loud
       # `Error::Unsupported` when it is not, so it is meaningful either way on

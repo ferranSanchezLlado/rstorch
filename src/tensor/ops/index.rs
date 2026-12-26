@@ -11,7 +11,7 @@
 //! plus the ops built on them and the index/mask builders that feed them:
 //! [`take_along_dim`](Tensor::take_along_dim) and
 //! [`flip`](Tensor::flip) (both `index_select`/`gather` in disguise, so both
-//! inherit a scatter-accumulate backward), the CPU-only
+//! inherit a scatter-accumulate backward), the
 //! [`sort`](Tensor::sort)/[`topk`](Tensor::topk) pair over the `arg_sort`
 //! kernel, the non-differentiable builders
 //! [`tril`](Tensor::tril)/[`triu`](Tensor::triu)/[`one_hot`](Tensor::one_hot),
@@ -27,7 +27,7 @@
 //! Python-style wrap.
 
 use super::{require_dtype, same_device};
-use crate::autograd::{self, BackwardFn};
+use crate::autograd;
 use crate::backend::{CmpOp, View, dispatch};
 use crate::device::Device;
 use crate::dtype::DType;
@@ -48,8 +48,8 @@ fn check_index_operand(op: &'static str, data: &Tensor, indices: &Tensor) -> Res
 /// zero tensor of `shape` with the upstream gradient's slices accumulated
 /// back at `indices` (backend `index_add`).
 ///
-/// Not a differentiable op — it runs *inside* a backward closure, on an
-/// already-computed cotangent.
+/// The adjoint of `index_select`, which is therefore its own gradient. Recorded
+/// for the sake of a backward pass that creates a graph.
 fn index_add_into_zeros(
     shape: &Shape,
     dtype: DType,
@@ -65,17 +65,18 @@ fn index_add_into_zeros(
         indices.ready_view()?,
         src.ready_view()?,
     )?;
-    Ok(Tensor::from_parts(
-        storage,
-        Layout::contiguous(shape.clone())?,
-    ))
+    let out = Tensor::from_parts(storage, Layout::contiguous(shape.clone())?);
+    Ok(autograd::record("index_add", out, &[src], |_| {
+        let indices = indices.clone();
+        move |_, g| Ok(vec![Some(g.index_select(axis as isize, &indices)?)])
+    }))
 }
 
 /// The cotangent of a [`gather`](Tensor::gather) input: a fresh zero tensor
 /// of `shape` with the upstream gradient scattered back element-wise through
 /// `indices` (backend `scatter_add`); duplicate destinations accumulate.
 ///
-/// Not a differentiable op — see [`index_add_into_zeros`].
+/// Recorded with `gather` as its gradient, like [`index_add_into_zeros`].
 fn scatter_add_into_zeros(
     shape: &Shape,
     dtype: DType,
@@ -91,10 +92,11 @@ fn scatter_add_into_zeros(
         indices.ready_view()?,
         src.ready_view()?,
     )?;
-    Ok(Tensor::from_parts(
-        storage,
-        Layout::contiguous(shape.clone())?,
-    ))
+    let out = Tensor::from_parts(storage, Layout::contiguous(shape.clone())?);
+    Ok(autograd::record("scatter_add", out, &[src], |_| {
+        let indices = indices.clone();
+        move |_, g| Ok(vec![Some(g.gather(axis as isize, &indices)?)])
+    }))
 }
 
 impl Tensor {
@@ -122,7 +124,8 @@ impl Tensor {
     ///   rank 1 (use [`gather`](Tensor::gather) for a same-rank index grid).
     /// - [`IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a negative
     ///   index or one at/past the axis size. Indices are validated before
-    ///   any element is read.
+    ///   any element is read; an accelerator reports it when the result is
+    ///   [read](crate::Device::synchronize).
     ///
     /// # Gradient
     ///
@@ -160,17 +163,18 @@ impl Tensor {
         )?;
         let out = Tensor::from_parts(storage, Layout::contiguous(out_dims)?);
 
-        let shape = self.shape().clone();
-        let dtype = self.dtype();
-        let device = self.device();
-        // The index set is a constant of the backward: capture it detached so
-        // the closure never holds a graph.
-        let idx = indices.detach();
-        let backward: BackwardFn = Box::new(move |g| {
-            let grad = index_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
-            Ok(vec![Some(grad)])
-        });
-        Ok(autograd::record(OP, out, &[self], backward))
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let shape = self.shape().clone();
+            let dtype = self.dtype();
+            let device = self.device();
+            // The index set is a constant of the backward: capture it detached so
+            // the closure never holds a graph.
+            let idx = indices.detach();
+            move |_, g| {
+                let grad = index_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
+                Ok(vec![Some(grad)])
+            }
+        }))
     }
 
     /// Gather individual elements along `axis` through a **same-rank**
@@ -197,7 +201,8 @@ impl Tensor {
     ///   larger than the source on any axis other than `axis` (it may be
     ///   smaller, as `PyTorch` allows).
     /// - [`IndexOutOfBounds`](crate::Error::IndexOutOfBounds) for a negative
-    ///   index or one at/past `dims()[axis]`.
+    ///   index or one at/past `dims()[axis]`, on an accelerator when the result
+    ///   is [read](crate::Device::synchronize).
     ///
     /// # Gradient
     ///
@@ -243,15 +248,16 @@ impl Tensor {
         )?;
         let out = Tensor::from_parts(storage, Layout::contiguous(indices.shape().clone())?);
 
-        let shape = self.shape().clone();
-        let dtype = self.dtype();
-        let device = self.device();
-        let idx = indices.detach();
-        let backward: BackwardFn = Box::new(move |g| {
-            let grad = scatter_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
-            Ok(vec![Some(grad)])
-        });
-        Ok(autograd::record(OP, out, &[self], backward))
+        Ok(autograd::record(OP, out, &[self], |_| {
+            let shape = self.shape().clone();
+            let dtype = self.dtype();
+            let device = self.device();
+            let idx = indices.detach();
+            move |_, g| {
+                let grad = scatter_add_into_zeros(&shape, dtype, device, axis, &idx, g)?;
+                Ok(vec![Some(grad)])
+            }
+        }))
     }
 
     // ---- index and mask builders ----------------------------------------
@@ -350,18 +356,26 @@ impl Tensor {
     /// As [`index_range`](Self::index_range): [`Error::InvalidArg`] if `t`
     /// is not exactly representable as an `f64` range bound.
     pub fn causal_mask(t: usize, device: &Device) -> Result<Tensor> {
+        Tensor::causal_mask_from(0, t, device)
+    }
+
+    /// The rows `start..t` of [`causal_mask`](Tensor::causal_mask), without
+    /// building the ones before them: what queries that follow `start` cached
+    /// positions need.
+    pub(crate) fn causal_mask_from(start: usize, t: usize, device: &Device) -> Result<Tensor> {
         let positions = Tensor::index_range(t, device)?;
-        let square = Shape::from([t, t]);
+        let rows = positions.layout().narrow(0, start, t - start)?;
+        let shape = Shape::from([t - start, t]);
         // Query index down the rows, key index across the columns: two
         // zero-copy stride-0 views of the same `[t]` buffer.
-        let queries = positions.layout().unsqueeze(1)?.broadcast_to(&square)?;
-        let keys = positions.layout().unsqueeze(0)?.broadcast_to(&square)?;
+        let queries = rows.unsqueeze(1)?.broadcast_to(&shape)?;
+        let keys = positions.layout().unsqueeze(0)?.broadcast_to(&shape)?;
         let storage = dispatch::backend(*device).compare(
             CmpOp::Gt,
             View::ready(positions.storage(), &keys)?,
             View::ready(positions.storage(), &queries)?,
         )?;
-        Ok(Tensor::from_parts(storage, Layout::contiguous(square)?))
+        Ok(Tensor::from_parts(storage, Layout::contiguous(shape)?))
     }
 
     // ---- triangular masks, one-hot, flip, sort -----------------------
@@ -436,6 +450,9 @@ impl Tensor {
         let col_idx = Tensor::index_range(cols, &device)?
             .reshape([1, cols])?
             .broadcast_to([rows, cols])?;
+        // Past the corners every diagonal means the same thing, so clamping
+        // there loses nothing and keeps `row + diagonal` from wrapping.
+        let diagonal = diagonal.clamp(-(rows as isize), cols as isize);
         let shifted = row_idx.add_scalar(diagonal as f64)?;
         let keep = if lower {
             col_idx.le(&shifted)?
@@ -535,14 +552,13 @@ impl Tensor {
     ///
     /// # Errors
     /// [`Error::InvalidAxis`] if `axis` is out of range, or
-    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on any
-    /// device other than [`Cpu`](crate::Device::Cpu). `Bool` is not a matter
-    /// of order — booleans do order — but of accumulation: the CPU kernel goes
-    /// through the numeric dispatch, which has no accumulator type for `Bool`
-    /// and declines there rather than inventing one. The device restriction is
-    /// that only the CPU backend implements the underlying permutation kernel;
-    /// no accelerator does yet, and none round-trips through the host behind
-    /// the caller's back.
+    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on
+    /// WGPU. `Bool` is not a matter of order — booleans do order — but of
+    /// accumulation: the CPU kernel goes through the numeric dispatch, which
+    /// has no accumulator type for `Bool` and declines there rather than
+    /// inventing one. The device restriction is that the WGPU backend does not
+    /// implement the underlying permutation kernel, and does
+    /// not round-trip through the host behind the caller's back.
     pub fn sort(&self, axis: isize, descending: bool) -> Result<(Tensor, Tensor)> {
         const OP: &str = "sort";
         let ax = self.shape().resolve_axis(axis, OP)?;
@@ -561,11 +577,10 @@ impl Tensor {
     /// # Errors
     /// [`Error::InvalidAxis`] if `axis` is out of range,
     /// [`Error::InvalidArg`] if `k` exceeds the axis size, or
-    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on any
-    /// device other than [`Cpu`](crate::Device::Cpu), for the reasons
-    /// [`sort`](Tensor::sort) gives: `Bool` has no accumulator type in the CPU
-    /// numeric dispatch, and only the CPU backend implements the permutation
-    /// kernel both ops are built on.
+    /// [`Error::Unsupported`] for [`Bool`](crate::DType::Bool) and on
+    /// WGPU, for the reasons [`sort`](Tensor::sort) gives: `Bool` has no
+    /// accumulator type in the CPU numeric dispatch, and WGPU does not
+    /// implement the permutation kernel both ops are built on.
     ///
     /// ```
     /// # use rstorch::{Device, Tensor};
@@ -817,6 +832,24 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    fn triangular_masks_accept_extreme_diagonals() {
+        let x = t_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]);
+        let all = x.to_vec::<f32>().unwrap();
+        let none = vec![0.0f32; 6];
+        for (diagonal, lower, upper) in [
+            (isize::MAX, &all, &none),
+            (3, &all, &none),
+            (-2, &none, &all),
+            (isize::MIN, &none, &all),
+        ] {
+            let tril = x.tril(diagonal).unwrap().to_vec::<f32>().unwrap();
+            let triu = x.triu(diagonal).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(&tril, lower, "tril({diagonal})");
+            assert_eq!(&triu, upper, "triu({diagonal})");
+        }
+    }
+
+    #[test]
     fn index_range_and_index_vec_build_i64_vectors() {
         let r = Tensor::index_range(5, &CPU).unwrap();
         assert_eq!(r.dims(), &[5]);
@@ -892,32 +925,6 @@ mod tests {
     }
 
     #[test]
-    fn index_select_backward_matches_finite_differences() {
-        // Out of order, and row 1 is never selected — its gradient is checked
-        // against zero, not skipped.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [3, 2]);
-        let idx = ids(&[2, 0], [2]);
-        crate::testing::check_grad(
-            |inputs| wsum(&inputs[0].index_select(0, &idx)?),
-            &[x],
-            EPS,
-            TOL,
-        )
-        .unwrap();
-
-        // Selecting along a trailing axis, where the gathered stride is 1.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [2, 3]);
-        let idx = ids(&[2, 0, 2], [3]);
-        crate::testing::check_grad(
-            |inputs| wsum(&inputs[0].index_select(1, &idx)?),
-            &[x],
-            EPS,
-            TOL,
-        )
-        .unwrap();
-    }
-
-    #[test]
     fn index_select_backward_accumulates_repeated_indices() {
         // Row 1 twice, under *different* weights (0.25 and 0.75): its
         // gradient is their sum, 1.0. A backward that overwrote instead of
@@ -942,22 +949,6 @@ mod tests {
             .unwrap();
         let g = grads.wrt_input(&traced).unwrap().to_vec::<f32>().unwrap();
         assert_eq!(g, vec![0.0, 1.0, 1.25]);
-    }
-
-    #[test]
-    fn gather_backward_matches_finite_differences() {
-        // Repeated column indices inside a row: the scatter-add has to sum
-        // two cotangents into the same source element.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [2, 3]);
-        let idx = ids(&[2, 0, 2, 1, 1, 1], [2, 3]);
-        crate::testing::check_grad(|inputs| wsum(&inputs[0].gather(1, &idx)?), &[x], EPS, TOL)
-            .unwrap();
-
-        // …and along the leading axis, with a narrower index than the source.
-        let x = t_f32(&[1.0, -2.0, 3.0, 0.5, -1.5, 2.5], [3, 2]);
-        let idx = ids(&[2, 0, 2, 2], [2, 2]);
-        crate::testing::check_grad(|inputs| wsum(&inputs[0].gather(0, &idx)?), &[x], EPS, TOL)
-            .unwrap();
     }
 
     // ------------------------------------------------------------------
